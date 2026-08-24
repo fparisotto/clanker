@@ -1,6 +1,11 @@
 use anyhow::{Context, bail};
 
 use crate::{ChatMessage, ChatRole, Tool, ToolCall, ToolFunction, ToolType};
+use grep_regex::RegexMatcher;
+use grep_searcher::Searcher;
+use grep_searcher::sinks::UTF8;
+use ignore::WalkBuilder;
+use ignore::overrides::OverrideBuilder;
 
 const TOOL_READ_FILE: &str = "read_file";
 const TOOL_LIST_DIR: &str = "list_dir";
@@ -57,19 +62,25 @@ pub fn all_supported_tools() -> Vec<Tool> {
     let grep = Tool {
         tool_type: ToolType::Function,
         function: ToolFunction {
-            description: "Grep for a text in a file".to_owned(),
+            description:
+                "Search for a pattern (regex) in a glob (to filter target files) at a givem root dir, execute deep search by default"
+                    .to_owned(),
             name: TOOL_GREP.to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
-                "required": ["path", "text"],
+                "required": ["root", "glob", "regex"],
                 "properties": {
-                    "path": {
+                    "root": {
                       "type": "string",
-                      "description": "The relative file path from the repository root."
+                      "description": "Root directory for the search to start"
                     },
-                    "text": {
+                    "glob": {
                       "type": "string",
-                      "description": "The text to be search for"
+                      "description": "Glob pattern to filter target files",
+                    },
+                    "regex": {
+                      "type": "string",
+                      "description": "Regex pattern to match text to search on"
                     },
                 }
             }),
@@ -191,27 +202,127 @@ pub async fn tool_call_list_dir(tool_call: &ToolCall) -> anyhow::Result<String> 
 
 pub async fn tool_call_grep(tool_call: &ToolCall) -> anyhow::Result<String> {
     let args = &tool_call.function.arguments;
-    let path_str = args
-        .get("path")
+    let root = args
+        .get("root")
         .and_then(|v| v.as_str())
-        .context("Missing or invalid 'path' argument (must be a string)")?;
+        .context("Missing or invalid 'root' argument (must be a string)")?;
 
-    let text = args
-        .get("text")
+    let glob = args
+        .get("glob")
         .and_then(|v| v.as_str())
-        .context("Missing or invalid 'text' argument (must be a string)")?;
+        .context("Missing or invalid 'glob' argument (must be a string)")?;
 
-    let canonical_path = tokio::fs::canonicalize(&path_str)
-        .await
-        .with_context(|| format!("File not found: {}", path_str))?;
+    let regex = args
+        .get("regex")
+        .and_then(|v| v.as_str())
+        .context("Missing or invalid 'regex' argument (must be a string)")?;
 
-    let content = tokio::fs::read_to_string(&canonical_path).await?;
+    let matcher = RegexMatcher::new(regex)?;
 
+    let mut override_builder = OverrideBuilder::new(root);
+    override_builder.add(glob)?;
+    let overrides = override_builder.build()?;
+
+    let walker = WalkBuilder::new(root)
+        .overrides(overrides)
+        .hidden(true)
+        .git_ignore(true)
+        .build();
+
+    let mut searcher = Searcher::new();
     let mut output = String::new();
-    for (i, line) in content.lines().enumerate() {
-        if line.contains(text) {
-            output.push_str(&format!("{:4} | {}\n", i, line));
+
+    for entry_result in walker {
+        let entry = match entry_result {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        if entry.file_type().is_some_and(|ft| ft.is_file()) {
+            let path = entry.path();
+            let mut file_output =
+                format!("{}\n", path.to_path_buf().into_string().expect("file path"));
+            let _ = searcher.search_path(
+                &matcher,
+                path,
+                UTF8(|lnum, line| {
+                    file_output.push_str(&format!("{lnum}:{}\n", line.trim_end()));
+                    Ok(true)
+                }),
+            );
+            output.push_str(&format!("{file_output}\n"));
         }
     }
+
     Ok(output)
+}
+
+#[cfg(test)]
+mod test {
+    use std::collections::HashMap;
+
+    use crate::FunctionCall;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_tool_call_list_dir() -> anyhow::Result<()> {
+        let mut arguments = HashMap::new();
+        arguments.insert("path".to_owned(), serde_json::Value::String(".".to_owned()));
+        let tool_call = ToolCall {
+            id: "call1".to_owned(),
+            function: FunctionCall {
+                name: TOOL_LIST_DIR.to_owned(),
+                description: None,
+                arguments,
+            },
+        };
+        let result = tool_call_list_dir(&tool_call).await?;
+        println!("{result}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_read_file() -> anyhow::Result<()> {
+        let mut arguments = HashMap::new();
+        arguments.insert(
+            "path".to_owned(),
+            serde_json::Value::String("Cargo.toml".to_owned()),
+        );
+        let tool_call = ToolCall {
+            id: "call1".to_owned(),
+            function: FunctionCall {
+                name: TOOL_READ_FILE.to_owned(),
+                description: None,
+                arguments,
+            },
+        };
+        let result = tool_call_grep(&tool_call).await?;
+        println!("{result}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_grep() -> anyhow::Result<()> {
+        let mut arguments = HashMap::new();
+        arguments.insert("root".to_owned(), serde_json::Value::String(".".to_owned()));
+        arguments.insert(
+            "glob".to_owned(),
+            serde_json::Value::String("Cargo.*".to_owned()),
+        );
+        arguments.insert(
+            "regex".to_owned(),
+            serde_json::Value::String("grep".to_owned()),
+        );
+        let tool_call = ToolCall {
+            id: "call1".to_owned(),
+            function: FunctionCall {
+                name: TOOL_READ_FILE.to_owned(),
+                description: None,
+                arguments,
+            },
+        };
+        let result = tool_call_grep(&tool_call).await?;
+        println!("{result}");
+        Ok(())
+    }
 }
