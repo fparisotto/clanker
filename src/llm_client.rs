@@ -1,8 +1,11 @@
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use reqwest::{IntoUrl, Url};
 use reqwest::{Request, Response};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware, Middleware, Next, Result};
 use serde_json::Value;
+use tokio_util::codec::{FramedRead, LinesCodec};
+use tokio_util::io::StreamReader;
 
 use crate::{ChatRequest, ChatResponse, ModelDetail, ModelTag, Models};
 
@@ -94,5 +97,37 @@ impl LLMClient {
         }
         let chat_response = serde_json::from_value(value)?;
         Ok(chat_response)
+    }
+
+    pub async fn chat_streaming(&self, request: ChatRequest) -> anyhow::Result<()> {
+        let response = self
+            .http_client
+            .post(self.url.join("/api/chat")?)
+            .header("Accept", "text/event-stream")
+            .json(&request)
+            .send()
+            .await?
+            .error_for_status()?;
+
+        let byte_stream = response
+            .bytes_stream()
+            .map(|res| res.map_err(std::io::Error::other));
+
+        let reader = StreamReader::new(byte_stream);
+        let mut lines = FramedRead::new(reader, LinesCodec::new());
+
+        lines.map(|e| {
+            match e {
+                Ok(line) => ,
+                Err(_) => todo!(),
+            }
+        })
+
+        while let Some(line) = lines.next().await {
+            let line = line?;
+            println!("{line}");
+        }
+
+        Ok(())
     }
 }
