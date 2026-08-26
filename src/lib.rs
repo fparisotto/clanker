@@ -192,7 +192,7 @@ pub struct ChatResponse {
     pub created_at: DateTime<Utc>,
     pub message: ChatMessage,
     pub done: bool,
-    pub done_reason: String,
+    pub done_reason: Option<String>,
     pub total_duration: Option<u64>,
     pub load_duration: Option<u64>,
     pub promp_eval_count: Option<u64>,

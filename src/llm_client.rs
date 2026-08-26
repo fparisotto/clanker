@@ -1,5 +1,8 @@
+use std::pin::Pin;
+
+use anyhow::anyhow;
 use async_trait::async_trait;
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use reqwest::{IntoUrl, Url};
 use reqwest::{Request, Response};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware, Middleware, Next, Result};
@@ -76,9 +79,9 @@ impl LLMClient {
             .await?
             .error_for_status()?;
         let value = response.json::<Value>().await?;
-        if self.debug {
-            println!("<-- Body:\n{}", serde_json::to_string_pretty(&value)?);
-        }
+        // if self.debug {
+        //     println!("<-- Body:\n{}", serde_json::to_string_pretty(&value)?);
+        // }
         let model_detail = serde_json::from_value(value)?;
         Ok(model_detail)
     }
@@ -99,35 +102,34 @@ impl LLMClient {
         Ok(chat_response)
     }
 
-    pub async fn chat_streaming(&self, request: ChatRequest) -> anyhow::Result<()> {
+    pub async fn chat_streaming(
+        &self,
+        request: ChatRequest,
+    ) -> anyhow::Result<Pin<Box<dyn Stream<Item = anyhow::Result<ChatResponse>> + Send>>> {
         let response = self
             .http_client
             .post(self.url.join("/api/chat")?)
-            .header("Accept", "text/event-stream")
             .json(&request)
             .send()
             .await?
             .error_for_status()?;
-
         let byte_stream = response
             .bytes_stream()
-            .map(|res| res.map_err(std::io::Error::other));
-
+            .map(|result| result.map_err(std::io::Error::other));
         let reader = StreamReader::new(byte_stream);
-        let mut lines = FramedRead::new(reader, LinesCodec::new());
-
-        lines.map(|e| {
-            match e {
-                Ok(line) => ,
-                Err(_) => todo!(),
+        let lines = FramedRead::new(reader, LinesCodec::new());
+        let stream = lines.filter_map(|entry| async move {
+            match entry {
+                Ok(line) => {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        return None;
+                    }
+                    Some(serde_json::from_str::<ChatResponse>(line).map_err(|e| anyhow!(e)))
+                }
+                Err(err) => Some(Err(anyhow!(err))),
             }
-        })
-
-        while let Some(line) = lines.next().await {
-            let line = line?;
-            println!("{line}");
-        }
-
-        Ok(())
+        });
+        Ok(Box::pin(stream))
     }
 }
