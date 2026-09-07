@@ -83,7 +83,7 @@ pub async fn execute(
                 } else {
                     for tool_call in &response.tool_calls {
                         debug!("CALLING TOOL_CALL: {:?}", tool_call);
-                        let tool_call_response = handle_tool_call(tool_call).await?;
+                        let tool_call_response = handle_tool_call(tool_call).await;
                         debug!("TOOL_CALL RESPONSE: {:?}", response);
                         state.push_message(tool_call_response);
                     }

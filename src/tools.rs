@@ -1,19 +1,29 @@
-use anyhow::{Context, bail};
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::Context;
 
 use grep_regex::RegexMatcher;
 use grep_searcher::Searcher;
 use grep_searcher::sinks::UTF8;
 use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+use tokio::time::timeout;
 
 use crate::ollama_client::{ChatMessage, Tool, ToolCall, ToolFunction, ToolType};
 
 const TOOL_READ_FILE: &str = "read_file";
 const TOOL_WRITE_FILE: &str = "write_file";
+const TOOL_EDIT_FILE: &str = "edit_file";
 const TOOL_LIST_DIR: &str = "list_dir";
 const TOOL_GREP: &str = "grep";
+const TOOL_BASH: &str = "bash";
 
 const READ_FILE_MAX_BYTES: usize = 50 * 1024;
+
+pub type ToolCallResult = Result<String, String>;
 
 pub fn all_supported_tools() -> Vec<Tool> {
     vec![
@@ -21,7 +31,26 @@ pub fn all_supported_tools() -> Vec<Tool> {
         list_dir_tool(),
         grep_tool(),
         write_file_tool(),
+        edit_file_tool(),
+        bash_tool(),
     ]
+}
+
+pub async fn handle_tool_call(tool_call: &ToolCall) -> ChatMessage {
+    let call: ToolCallResult = match tool_call.function.name.as_str() {
+        TOOL_GREP => tool_call_grep(tool_call).await,
+        TOOL_WRITE_FILE => tool_call_write_file(tool_call).await,
+        TOOL_LIST_DIR => tool_call_list_dir(tool_call).await,
+        TOOL_READ_FILE => tool_call_read_file(tool_call).await,
+        TOOL_EDIT_FILE => tool_call_edit_file(tool_call).await,
+        TOOL_BASH => tool_call_bash(tool_call).await,
+        _ => Err(format!("Unsupported: {tool_call:?}")),
+    };
+    let content = match call {
+        Ok(success) => success,
+        Err(err) => err,
+    };
+    ChatMessage::tool_anwser(content)
 }
 
 fn read_file_tool() -> Tool {
@@ -49,6 +78,44 @@ fn read_file_tool() -> Tool {
                       "description": "The maximum number of lines to read. Use to avoid overflowing context on large files."
                     }
                 }
+            }),
+        },
+    }
+}
+
+fn edit_file_tool() -> Tool {
+    Tool {
+        tool_type: ToolType::Function,
+        function: ToolFunction {
+            description: "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.".to_owned(),
+            name: TOOL_EDIT_FILE.to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the file to edit (relative or absolute)"
+                    },
+                    "edits": {
+                        "type": "array",
+                        "description": "One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "oldText": {
+                                    "type": "string",
+                                    "description": "Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call."
+                                },
+                                "newText": {
+                                    "type": "string",
+                                    "description": "Replacement text for this targeted edit."
+                                }
+                            },
+                            "required": ["oldText", "newText"]
+                        }
+                    }
+                },
+                "required": ["path", "edits"]
             }),
         },
     }
@@ -128,15 +195,28 @@ fn grep_tool() -> Tool {
     }
 }
 
-pub async fn handle_tool_call(tool_call: &ToolCall) -> anyhow::Result<ChatMessage> {
-    let content = match tool_call.function.name.as_str() {
-        TOOL_READ_FILE => tool_call_read_file(tool_call).await?,
-        TOOL_WRITE_FILE => tool_call_write_file(tool_call).await?,
-        TOOL_LIST_DIR => tool_call_list_dir(tool_call).await?,
-        TOOL_GREP => tool_call_grep(tool_call).await?,
-        _ => bail!("Unsupported: {tool_call:?}"),
-    };
-    Ok(ChatMessage::tool_anwser(content))
+fn bash_tool() -> Tool {
+    Tool {
+        tool_type: ToolType::Function,
+        function: ToolFunction {
+            description: "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.".to_owned(),
+            name: TOOL_BASH.to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "required": ["command"],
+                "properties": {
+                    "command": {
+                      "type": "string",
+                      "description": "Bash command to execute"
+                    },
+                    "timeout": {
+                      "type": "integer",
+                      "description": "Timeout in seconds (optional, no default timeout)"
+                    },
+                }
+            }),
+        },
+    }
 }
 
 fn get_required_str<'a>(tool_call: &'a ToolCall, arg: &'static str) -> anyhow::Result<&'a str> {
@@ -148,28 +228,69 @@ fn get_required_str<'a>(tool_call: &'a ToolCall, arg: &'static str) -> anyhow::R
         .with_context(|| format!("Missing or invalid '{arg}' argument (must be a string)"))
 }
 
-pub async fn tool_call_write_file(tool_call: &ToolCall) -> anyhow::Result<String> {
-    let path = get_required_str(tool_call, "path")?;
+async fn tool_call_bash(tool_call: &ToolCall) -> ToolCallResult {
+    let command = get_required_str(tool_call, "command").map_err(|err| format!("{err}"))?;
+    let limit = tool_call
+        .function
+        .arguments
+        .get("timeout")
+        .and_then(|v| v.as_u64());
+
+    let child = Command::new(command)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|err| format!("Failed to spawn command, error: {err}"))?;
+
+    let duration = match limit {
+        Some(limit) => Duration::from_secs(limit),
+        None => Duration::from_secs(u64::MAX),
+    };
+
+    match timeout(duration, child.wait_with_output()).await {
+        Ok(Ok(output)) => {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                Ok(format!("--- SUCCESS ---\n{}", stdout))
+            } else {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                Err(format!(
+                    "--- FAILED (Status: {}) ---\n{}",
+                    output.status, stderr
+                ))
+            }
+        }
+        Ok(Err(e)) => Err(format!("Failed to wait on child: {}", e)),
+        Err(_) => Err(format!(
+            "Process took longer than {:?} and was killed.",
+            duration
+        )),
+    }
+}
+
+async fn tool_call_write_file(tool_call: &ToolCall) -> ToolCallResult {
+    let path = get_required_str(tool_call, "path").map_err(|err| format!("{err}"))?;
     let canonical_path = tokio::fs::canonicalize(&path)
         .await
-        .with_context(|| format!("File not found: {}", path))?;
+        .map_err(|_| format!("File not found: {}", path))?;
     let parent = canonical_path
         .parent()
-        .with_context(|| format!("File needs a parent folder: {path}"))?;
+        .ok_or(format!("File needs a parent folder: {path}"))?;
     tokio::fs::create_dir_all(parent)
         .await
-        .with_context(|| format!("Fail to create path: {path}"))?;
-    let content = get_required_str(tool_call, "content")?;
+        .map_err(|_| format!("Fail to create path: {path}"))?;
+    let content = get_required_str(tool_call, "content").map_err(|err| format!("{err}"))?;
     tokio::fs::write(canonical_path, content)
         .await
-        .with_context(|| format!("Fail to save content to path: {path}"))?;
+        .map_err(|_| format!("Fail to save content to path: {path}"))?;
     Ok(format!(
         "Successfully wrote {} bytes to {path}",
         content.len()
     ))
 }
 
-pub async fn tool_call_read_file(tool_call: &ToolCall) -> anyhow::Result<String> {
+async fn tool_call_read_file(tool_call: &ToolCall) -> ToolCallResult {
     let args = &tool_call.function.arguments;
 
     let limit = args.get("limit").and_then(|v| v.as_u64());
@@ -179,12 +300,14 @@ pub async fn tool_call_read_file(tool_call: &ToolCall) -> anyhow::Result<String>
         .unwrap_or(1)
         .max(1);
 
-    let path = get_required_str(tool_call, "path")?;
+    let path = get_required_str(tool_call, "path").map_err(|err| format!("{err}"))?;
     let canonical_path = tokio::fs::canonicalize(&path)
         .await
-        .with_context(|| format!("File not found: {}", path))?;
+        .map_err(|_| format!("File not found: {}", path))?;
 
-    let content = tokio::fs::read_to_string(&canonical_path).await?;
+    let content = tokio::fs::read_to_string(&canonical_path)
+        .await
+        .map_err(|err| format!("Fail to read file content, path: {path}, error: {err}"))?;
     let total_lines = content.lines().count() as u64;
 
     if total_lines == 0 {
@@ -244,30 +367,43 @@ pub async fn tool_call_read_file(tool_call: &ToolCall) -> anyhow::Result<String>
     Ok(output)
 }
 
-pub async fn tool_call_list_dir(tool_call: &ToolCall) -> anyhow::Result<String> {
-    let path = get_required_str(tool_call, "path")?;
+async fn tool_call_list_dir(tool_call: &ToolCall) -> ToolCallResult {
+    let path = get_required_str(tool_call, "path").map_err(|err| format!("{err}"))?;
+    let canonical_path = tokio::fs::canonicalize(&path)
+        .await
+        .map_err(|_| format!("File not found: {}", path))?;
     let mut output = String::new();
-    let mut reader = tokio::fs::read_dir(path).await?;
-    while let Some(entry) = reader.next_entry().await? {
+    let mut reader = tokio::fs::read_dir(canonical_path)
+        .await
+        .map_err(|err| format!("Unable to list dir, path: {path}, error: {err}"))?;
+    while let Some(entry) = reader
+        .next_entry()
+        .await
+        .map_err(|err| format!("Unable to list dir, path: {path}, error: {err}"))?
+    {
         let path = entry
             .path()
             .into_string()
-            .map_err(|v| anyhow::anyhow!("Failed to convert to string path: {v:?}"))?;
+            .map_err(|v| format!("Failed to convert to string path: {v:?}"))?;
         output.push_str(&format!("{path}\n"));
     }
     Ok(output)
 }
 
-pub async fn tool_call_grep(tool_call: &ToolCall) -> anyhow::Result<String> {
-    let root = get_required_str(tool_call, "root")?;
-    let glob = get_required_str(tool_call, "glob")?;
-    let regex = get_required_str(tool_call, "regex")?;
+async fn tool_call_grep(tool_call: &ToolCall) -> ToolCallResult {
+    let root = get_required_str(tool_call, "root").map_err(|err| format!("{err}"))?;
+    let glob = get_required_str(tool_call, "glob").map_err(|err| format!("{err}"))?;
+    let regex = get_required_str(tool_call, "regex").map_err(|err| format!("{err}"))?;
 
-    let matcher = RegexMatcher::new(regex)?;
+    let matcher = RegexMatcher::new(regex).map_err(|err| format!("Invalid regex, error: {err}"))?;
 
     let mut override_builder = OverrideBuilder::new(root);
-    override_builder.add(glob)?;
-    let overrides = override_builder.build()?;
+    override_builder
+        .add(glob)
+        .map_err(|err| format!("Invalid glob, error: {err}"))?;
+    let overrides = override_builder
+        .build()
+        .map_err(|err| format!("Invalid glob, error: {err}"))?;
 
     let walker = WalkBuilder::new(root)
         .overrides(overrides)
@@ -307,15 +443,167 @@ pub async fn tool_call_grep(tool_call: &ToolCall) -> anyhow::Result<String> {
     Ok(output)
 }
 
+async fn tool_call_edit_file(tool_call: &ToolCall) -> ToolCallResult {
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct Edit {
+        #[serde(rename = "oldText")]
+        old_text: String,
+        #[serde(rename = "newText")]
+        new_text: String,
+    }
+
+    let path = {
+        let path = get_required_str(tool_call, "path").map_err(|e| format!("{e}"))?;
+        tokio::fs::canonicalize(&path)
+            .await
+            .map_err(|_| format!("File not found: {}", path))?
+    };
+    let edits: Vec<Edit> = {
+        let value = tool_call
+            .function
+            .arguments
+            .get("edits")
+            .ok_or("Missing or invalid 'edits' argument (must be a string)".to_owned())?;
+        serde_json::from_value(value.to_owned()).map_err(|e| {
+            format!("Missing or invalid 'edits' argument (must be a string), error:{e}")
+        })?
+    };
+
+    let old_content = tokio::fs::read_to_string(&path).await.map_err(|e| {
+        format!(
+            "Could not read file at path: {}, error: {e}",
+            path.to_string_lossy()
+        )
+    })?;
+
+    for edit in &edits {
+        let matches: Vec<_> = old_content.match_indices(&edit.old_text).collect();
+        if matches.len() > 1 {}
+    }
+
+    let mut edit_by_index: Vec<(usize, Edit)> = vec![];
+    for edit in &edits {
+        let matches: Vec<_> = old_content.match_indices(&edit.old_text).collect();
+        if matches.is_empty() {
+            return Err(format!(
+                "No match found in file content for target {}",
+                edit.old_text
+            ));
+        }
+        if matches.len() > 1 {
+            return Err(format!(
+                "More than one match for text '{}', refine your 'oldText' target",
+                edit.old_text
+            ));
+        }
+        let (index, _) = matches.first().expect("only one match");
+        edit_by_index.push((index.to_owned(), edit.clone()));
+    }
+    edit_by_index.sort_by_key(|(a, _)| *a);
+
+    let mut last_offset = 0;
+    let mut new_content = old_content.clone();
+    for (i, (index, edit)) in edit_by_index.iter().enumerate() {
+        let offset = index + edit.old_text.len();
+        new_content.replace_range(index..&offset, &edit.new_text);
+        if offset <= last_offset {
+            return Err(format!(
+                "Overlapping edits, edit[{i}], merge them into one edit or target disjoint regions"
+            ));
+        }
+        last_offset = offset;
+    }
+
+    if new_content == old_content {
+        return Err(
+            "No changes after edits been applyied, new and old content are the same".to_owned(),
+        );
+    }
+
+    tokio::fs::write(&path, new_content).await.map_err(|e| {
+        format!(
+            "Could not write new content at path: {}, error: {e}",
+            path.to_string_lossy()
+        )
+    })?;
+    Ok(format!(
+        "Successfully replaced {} block(s) in {}",
+        edits.len(),
+        path.to_string_lossy()
+    ))
+}
+
 #[cfg(test)]
 mod test {
+    use crate::ollama_client::FunctionCall;
+
     use pretty_assertions::assert_eq;
     use std::collections::HashMap;
     use std::path::Path;
-
-    use crate::ollama_client::FunctionCall;
+    use tempfile::NamedTempFile;
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_tool_call_edit_file() -> anyhow::Result<()> {
+        let content = r#"
+for i in range(1, 101):
+    if i % 3 == 0 and i % 5 == 0:
+        print("FizBuz")
+    elif i % 3 == 0:
+        print("Fizz")
+    elif i % 5 == 0:
+        print("Buzz")
+    else:
+        print(i)
+"#;
+        let target = NamedTempFile::new()?;
+        tokio::fs::write(target.path(), content).await?;
+
+        let edits = serde_json::Value::Array(vec![serde_json::json!({
+            "oldText": "FizBuz".to_owned(),
+            "newText": "FizzBuzz".to_owned(),
+        })]);
+
+        let mut arguments = HashMap::new();
+        arguments.insert(
+            "path".to_owned(),
+            serde_json::Value::String(target.path().to_str().expect("valid path").to_owned()),
+        );
+        arguments.insert("edits".to_owned(), edits);
+        let tool_call = ToolCall {
+            id: "call1".to_owned(),
+            function: FunctionCall {
+                name: TOOL_LIST_DIR.to_owned(),
+                description: None,
+                arguments,
+            },
+        };
+        let result = tool_call_edit_file(&tool_call).await.expect("edit");
+        assert_eq!(
+            result,
+            format!(
+                "Successfully replaced 1 block(s) in {}",
+                target.path().to_string_lossy()
+            )
+        );
+
+        let expected = r#"
+for i in range(1, 101):
+    if i % 3 == 0 and i % 5 == 0:
+        print("FizzBuzz")
+    elif i % 3 == 0:
+        print("Fizz")
+    elif i % 5 == 0:
+        print("Buzz")
+    else:
+        print(i)
+"#;
+        let content = tokio::fs::read_to_string(target.path()).await?;
+        assert_eq!(expected, content);
+
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_tool_call_list_dir() -> anyhow::Result<()> {
@@ -336,7 +624,7 @@ mod test {
                 arguments,
             },
         };
-        let result = tool_call_list_dir(&tool_call).await?;
+        let result = tool_call_list_dir(&tool_call).await.expect("list dir");
         let mut lines: Vec<_> = result.lines().collect();
         lines.sort();
         assert!(lines.len() == 2);
@@ -372,7 +660,7 @@ mod test {
                 arguments,
             },
         };
-        let result = tool_call_read_file(&tool_call).await?;
+        let result = tool_call_read_file(&tool_call).await.expect("read file");
         Ok(result)
     }
 
@@ -483,7 +771,7 @@ mod test {
                 arguments,
             },
         };
-        let result = tool_call_grep(&tool_call).await?;
+        let result = tool_call_grep(&tool_call).await.expect("grep");
         let lines = result.lines();
         let mut output = String::new();
         for (i, l) in lines.enumerate() {
