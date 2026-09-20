@@ -1,0 +1,9 @@
+- [x] llamacpp
+- [x] system prompt
+- [x] AGENTS.md
+- [ ] context management / compression
+- [ ] colors
+- [ ] root dir
+- [ ] tool permission
+- [ ] web fetch and search tools
+- [ ] skill support
