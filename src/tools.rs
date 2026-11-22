@@ -15,12 +15,12 @@ use tokio::time::timeout;
 
 use crate::llamacpp_client::{ChatCompletionTool, FunctionTool};
 
-const TOOL_READ_FILE: &str = "read_file";
-const TOOL_WRITE_FILE: &str = "write_file";
-const TOOL_EDIT_FILE: &str = "edit_file";
-const TOOL_LIST_DIR: &str = "list_dir";
-const TOOL_GREP: &str = "grep";
-const TOOL_SHELL: &str = "shell";
+pub(crate) const TOOL_READ_FILE: &str = "read_file";
+pub(crate) const TOOL_WRITE_FILE: &str = "write_file";
+pub(crate) const TOOL_EDIT_FILE: &str = "edit_file";
+pub(crate) const TOOL_LIST_DIR: &str = "list_dir";
+pub(crate) const TOOL_GREP: &str = "grep";
+pub(crate) const TOOL_SHELL: &str = "shell";
 
 const READ_FILE_MAX_BYTES: usize = 50 * 1024;
 const SHELL_DEFAULT_TIMEOUT_SECS: u64 = 120;

@@ -1,6 +1,7 @@
 use anyhow::Context;
-use clanker::agent::{self, AgentState, Output, build_system_prompt};
-use clanker::llamacpp_client::{ChatMessage, LlamaCppClient, Model, StreamOptions};
+use clanker::agent::{self, AgentState, CompactionReport, Output, build_system_prompt};
+use clanker::compaction::CompactionSettings;
+use clanker::llamacpp_client::{ChatMessage, LlamaCppClient, Model, RequestOptions, StreamOptions};
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
 use reqwest::Url;
@@ -50,6 +51,21 @@ struct Options {
 
     #[arg(long, default_value = "false")]
     show_summary: bool,
+
+    #[arg(long)]
+    context_window: Option<usize>,
+
+    #[arg(long)]
+    reserve_tokens: Option<usize>,
+
+    #[arg(long)]
+    keep_recent_tokens: Option<usize>,
+
+    #[arg(long, default_value = "false")]
+    no_auto_compact: bool,
+
+    #[command(flatten)]
+    request: RequestOptions,
 }
 
 #[tokio::main]
@@ -103,8 +119,39 @@ async fn props(client: LlamaCppClient) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn compaction_settings(
+    client: &LlamaCppClient,
+    options: &Options,
+) -> anyhow::Result<CompactionSettings> {
+    let context_window = match options.context_window {
+        Some(tokens) => tokens,
+        None => {
+            let props = client
+                .props()
+                .await
+                .context("Fail to read the context window from /props, use --context-window")?;
+            usize::try_from(props.default_generation_settings.n_ctx)?
+        }
+    };
+    let mut settings = CompactionSettings::for_context_window(context_window);
+    settings.auto = !options.no_auto_compact;
+    if let Some(tokens) = options.reserve_tokens {
+        settings.reserve_tokens = tokens;
+    }
+    if let Some(tokens) = options.keep_recent_tokens {
+        settings.keep_recent_tokens = tokens;
+    }
+    debug!("Compaction settings: {settings:?}");
+    Ok(settings)
+}
+
 async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow::Result<()> {
-    let state = new_state(model).await?;
+    let state = new_state(
+        model,
+        options.request.clone(),
+        compaction_settings(&client, &options).await?,
+    )
+    .await?;
 
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
@@ -114,7 +161,11 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
     let mut reader = BufReader::new(stdin);
 
     loop {
-        print!("> ");
+        let usage = {
+            let state = state.lock().await;
+            context_usage(state.context_tokens(), state.context_window())
+        };
+        print!("{usage} > ");
         io::stdout().flush()?;
 
         let mut input = String::new();
@@ -126,6 +177,21 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
         let input = input.trim();
 
         if input.is_empty() {
+            continue;
+        }
+
+        let compact_focus = match input.strip_prefix("/compact") {
+            Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
+                Some(rest.trim())
+            }
+            _ => None,
+        };
+        if let Some(focus) = compact_focus {
+            match agent::compact(&state, &client, (!focus.is_empty()).then_some(focus)).await {
+                Ok(Some(report)) => print_compaction(&report),
+                Ok(None) => println!("Nothing to compact"),
+                Err(err) => eprintln!("Error: {err:#}"),
+            }
             continue;
         }
 
@@ -147,7 +213,12 @@ async fn prompt(
     model: Model,
     text: String,
 ) -> anyhow::Result<()> {
-    let state = new_state(model).await?;
+    let state = new_state(
+        model,
+        options.request.clone(),
+        compaction_settings(&client, &options).await?,
+    )
+    .await?;
     state
         .lock()
         .await
@@ -216,6 +287,7 @@ async fn print_output(mut rx: Receiver<Output>, options: &Options) -> anyhow::Re
                 }
                 println!("</RESULT>\n");
             }
+            Output::Compaction(report) => print_compaction(&report),
             Output::Summary { usage, timings } => {
                 if options.show_summary {
                     println!(
@@ -238,7 +310,28 @@ async fn print_output(mut rx: Receiver<Output>, options: &Options) -> anyhow::Re
     Ok(())
 }
 
-async fn new_state(model: Model) -> anyhow::Result<Arc<Mutex<AgentState>>> {
+/// Formats context usage as `[12.3k/65.5k 19%]`.
+fn context_usage(tokens: usize, window: usize) -> String {
+    let percent = (tokens * 100).checked_div(window).unwrap_or(0);
+    format!(
+        "[{:.1}k/{:.1}k {percent}%]",
+        tokens as f64 / 1000.0,
+        window as f64 / 1000.0
+    )
+}
+
+fn print_compaction(report: &CompactionReport) {
+    println!(
+        "\n<COMPACTION messages=\"{}\" tokens_before=\"{}\" tokens_after=\"{}\"/>\n",
+        report.summarized_messages, report.tokens_before, report.tokens_after
+    );
+}
+
+async fn new_state(
+    model: Model,
+    request: RequestOptions,
+    compaction: CompactionSettings,
+) -> anyhow::Result<Arc<Mutex<AgentState>>> {
     let root_dir = tokio::fs::canonicalize(Path::new(".")).await?;
     let context_files = if tokio::fs::try_exists("AGENTS.md").await? {
         vec![tokio::fs::canonicalize("AGENTS.md").await?]
@@ -247,7 +340,7 @@ async fn new_state(model: Model) -> anyhow::Result<Arc<Mutex<AgentState>>> {
     };
     let system_prompt = build_system_prompt(&root_dir, &context_files).await?;
     debug!("SYSTEM_PROMPT:\n{system_prompt}");
-    let state = AgentState::new(model, root_dir, system_prompt);
+    let state = AgentState::new(model, root_dir, system_prompt, request, compaction);
     Ok(Arc::new(Mutex::new(state)))
 }
 
@@ -277,13 +370,16 @@ async fn test_stream(args: Args) -> anyhow::Result<()> {
                 extra: Default::default(),
             },
         ],
-        reasoning_effort: None,
+        options: RequestOptions {
+            temperature: Some(0.3),
+            seed: Some(42),
+            ..Default::default()
+        },
         response_format: None,
         stream: Some(true),
         stream_options: Some(StreamOptions {
             include_usage: true,
         }),
-        temperature: Some(0.3),
         tools: vec![clanker::llamacpp_client::ChatCompletionTool::Function {
             function: clanker::llamacpp_client::FunctionTool {
                 name: "list_dir".to_owned(),
@@ -302,9 +398,7 @@ async fn test_stream(args: Args) -> anyhow::Result<()> {
             },
         }],
         parallel_tool_calls: Some(true),
-        seed: Some(42),
         cache_prompt: Some(true),
-        max_tokens: None,
         timings_per_token: Some(true),
     };
 
@@ -327,4 +421,16 @@ async fn test_stream(args: Args) -> anyhow::Result<()> {
 
     println!("done");
     Ok(())
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_context_usage() {
+        assert_eq!(context_usage(12_345, 65_536), "[12.3k/65.5k 18%]");
+        assert_eq!(context_usage(0, 65_536), "[0.0k/65.5k 0%]");
+        assert_eq!(context_usage(10, 0), "[0.0k/0.0k 0%]");
+    }
 }
