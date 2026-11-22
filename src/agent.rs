@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
+use serde::Serialize;
 
 use crate::compaction::{
     self, CompactionSettings, FileOps, estimate_tokens, find_cut_point, summary_message,
@@ -88,7 +89,7 @@ struct CompactionPlan {
     tokens_before: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct AgentState {
     model: Model,
     root_dir: PathBuf,

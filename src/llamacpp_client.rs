@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::codec::{FramedRead, LinesCodec};
 use tokio_util::io::StreamReader;
-use tracing::{trace, warn};
+use tracing::warn;
 
 pub type ChatResponseStream = Pin<Box<dyn Stream<Item = anyhow::Result<ChatResponse>> + Send>>;
 
@@ -430,7 +430,6 @@ impl LlamaCppClient {
         let response = self.http_client.get(self.url.join("props")?).send().await?;
         let response = check_status(response).await?;
         let value = response.json::<Value>().await?;
-        trace!("<-- Body:\n{}", serde_json::to_string_pretty(&value)?);
         let models = serde_json::from_value(value)?;
         Ok(models)
     }
@@ -443,13 +442,11 @@ impl LlamaCppClient {
             .await?;
         let response = check_status(response).await?;
         let value = response.json::<Value>().await?;
-        trace!("<-- Body:\n{}", serde_json::to_string_pretty(&value)?);
         let models = serde_json::from_value(value)?;
         Ok(models)
     }
 
     pub async fn chat_streaming(&self, request: ChatRequest) -> anyhow::Result<ChatResponseStream> {
-        trace!("--> Body:\n{}", serde_json::to_string_pretty(&request)?);
         let response = self
             .http_client
             .post(self.url.join("v1/chat/completions")?)
@@ -475,7 +472,6 @@ impl LlamaCppClient {
     }
 
     pub async fn chat_sync(&self, request: ChatRequest) -> anyhow::Result<ChatResponse> {
-        trace!("--> Body:\n{}", serde_json::to_string_pretty(&request)?);
         let response = self
             .http_client
             .post(self.url.join("v1/chat/completions")?)
@@ -484,7 +480,6 @@ impl LlamaCppClient {
             .await?;
         let response = check_status(response).await?;
         let value = response.json::<Value>().await?;
-        trace!("<-- Body:\n{}", serde_json::to_string_pretty(&value)?);
         let chat_response = serde_json::from_value(value)?;
         Ok(chat_response)
     }

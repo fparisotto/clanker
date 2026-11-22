@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::llamacpp_client::{
@@ -73,7 +74,7 @@ Use this EXACT format:
 
 ";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CompactionSettings {
     pub auto: bool,
     pub context_window: usize,
@@ -98,7 +99,7 @@ impl CompactionSettings {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct FileOps {
     pub read: BTreeSet<String>,
     pub modified: BTreeSet<String>,

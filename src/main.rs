@@ -1,4 +1,5 @@
 use anyhow::Context;
+use chrono::Local;
 use clanker::agent::{self, AgentState, build_system_prompt};
 use clanker::compaction::CompactionSettings;
 use clanker::llamacpp_client::{ChatMessage, LlamaCppClient, Model, RequestOptions};
@@ -6,7 +7,7 @@ use clanker::ui::{Ui, render};
 use clap::{Parser, Subcommand};
 use reqwest::Url;
 use std::io::{self, IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Mutex;
@@ -191,6 +192,17 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
             continue;
         }
 
+        if input == "/dump" {
+            match dump_state(&state).await {
+                Ok(path) => println!(
+                    "{}",
+                    ui.notice(&format!("State dumped to {}", path.display()))
+                ),
+                Err(err) => eprintln!("{}", ui.error(&err)),
+            }
+            continue;
+        }
+
         state
             .lock()
             .await
@@ -201,6 +213,19 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
         }
         println!();
     }
+}
+
+async fn dump_state(state: &Mutex<AgentState>) -> anyhow::Result<PathBuf> {
+    let json = {
+        let guard = state.lock().await;
+        serde_json::to_string_pretty(&*guard)?
+    };
+    let path = PathBuf::from(format!(
+        "clanker-state-{timestamp}.json",
+        timestamp = Local::now().format("%Y%m%d%H%M%S")
+    ));
+    tokio::fs::write(&path, json).await?;
+    Ok(path)
 }
 
 async fn prompt(
