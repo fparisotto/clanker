@@ -1,23 +1,20 @@
 use anyhow::Context;
-use clanker::agent::{self, AgentState, CompactionReport, Output, build_system_prompt};
+use clanker::agent::{self, AgentState, build_system_prompt};
 use clanker::compaction::CompactionSettings;
-use clanker::llamacpp_client::{ChatMessage, LlamaCppClient, Model, RequestOptions, StreamOptions};
+use clanker::llamacpp_client::{ChatMessage, LlamaCppClient, Model, RequestOptions};
+use clanker::ui::{Ui, render};
 use clap::{Parser, Subcommand};
-use futures_util::StreamExt;
 use reqwest::Url;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Mutex;
-use tokio::sync::mpsc::Receiver;
 use tracing::debug;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-
-const TOOL_RESULT_PREVIEW_LINES: usize = 5;
 
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -38,7 +35,6 @@ enum Commands {
     Props,
     Prompt { text: String },
     Chat,
-    Test,
 }
 
 #[derive(Debug, clap::Args, Clone)]
@@ -92,7 +88,6 @@ async fn main() -> anyhow::Result<()> {
             let model = load_model(&client, args.options.model.clone()).await?;
             chat(client, args.options.clone(), model).await?
         }
-        Commands::Test => test_stream(args).await?,
     }
     Ok(())
 }
@@ -153,6 +148,7 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
     )
     .await?;
 
+    let ui = Ui::new(options.show_reasoning, options.show_summary);
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
         anyhow::bail!("Chat only supports terminal");
@@ -161,11 +157,11 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
     let mut reader = BufReader::new(stdin);
 
     loop {
-        let usage = {
+        let prompt = {
             let state = state.lock().await;
-            context_usage(state.context_tokens(), state.context_window())
+            ui.prompt(state.context_tokens(), state.context_window())
         };
-        print!("{usage} > ");
+        print!("{prompt}");
         io::stdout().flush()?;
 
         let mut input = String::new();
@@ -188,9 +184,9 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
         };
         if let Some(focus) = compact_focus {
             match agent::compact(&state, &client, (!focus.is_empty()).then_some(focus)).await {
-                Ok(Some(report)) => print_compaction(&report),
-                Ok(None) => println!("Nothing to compact"),
-                Err(err) => eprintln!("Error: {err:#}"),
+                Ok(Some(report)) => println!("{}", ui.compaction(&report)),
+                Ok(None) => println!("{}", ui.notice("Nothing to compact")),
+                Err(err) => eprintln!("{}", ui.error(&err)),
             }
             continue;
         }
@@ -200,8 +196,8 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
             .await
             .push_message(ChatMessage::user_message(input));
 
-        if let Err(err) = run_turn(&client, &state, &options).await {
-            eprintln!("\nError: {err:#}");
+        if let Err(err) = run_turn(&client, &state, ui).await {
+            eprintln!("{}", ui.error(&err));
         }
         println!();
     }
@@ -223,13 +219,18 @@ async fn prompt(
         .lock()
         .await
         .push_message(ChatMessage::user_message(text));
-    run_turn(&client, &state, &options).await
+    run_turn(
+        &client,
+        &state,
+        Ui::new(options.show_reasoning, options.show_summary),
+    )
+    .await
 }
 
 async fn run_turn(
     client: &LlamaCppClient,
     state: &Arc<Mutex<AgentState>>,
-    options: &Options,
+    ui: Ui,
 ) -> anyhow::Result<()> {
     let (tx, rx) = tokio::sync::mpsc::channel(100);
     let response = tokio::spawn({
@@ -237,94 +238,11 @@ async fn run_turn(
         let state = state.clone();
         async move { agent::execute(state, &client, tx).await }
     });
-    print_output(rx, options).await?;
+    render(rx, ui).await?;
     match response.await {
         Ok(result) => result.context("Fail to execute agent call"),
         Err(err) => anyhow::bail!("Join error: {err:?}"),
     }
-}
-
-async fn print_output(mut rx: Receiver<Output>, options: &Options) -> anyhow::Result<()> {
-    let mut is_reasoning = false;
-    while let Some(output) = rx.recv().await {
-        if is_reasoning && !matches!(output, Output::ReasoningToken(_)) {
-            println!("\n</REASONING>\n");
-            is_reasoning = false;
-        }
-        match output {
-            Output::MessageToken(chunk) => {
-                print!("{chunk}");
-            }
-            Output::ReasoningToken(chunk) => {
-                if !options.show_reasoning {
-                    continue;
-                }
-                if !is_reasoning {
-                    println!("\n<REASONING>\n");
-                    is_reasoning = true;
-                }
-                print!("{chunk}");
-            }
-            Output::ToolCall { name, args } => {
-                println!("\n<TOOL name=\"{name}\">{args}</TOOL>");
-            }
-            Output::ToolResult {
-                name,
-                success,
-                output,
-            } => {
-                let lines: Vec<&str> = output.lines().collect();
-                let status = if success { "ok" } else { "error" };
-                println!(
-                    "<RESULT name=\"{name}\" status=\"{status}\" lines=\"{}\">",
-                    lines.len()
-                );
-                for line in lines.iter().take(TOOL_RESULT_PREVIEW_LINES) {
-                    println!("{line}");
-                }
-                if lines.len() > TOOL_RESULT_PREVIEW_LINES {
-                    println!("...");
-                }
-                println!("</RESULT>\n");
-            }
-            Output::Compaction(report) => print_compaction(&report),
-            Output::Summary { usage, timings } => {
-                if options.show_summary {
-                    println!(
-                        "\n<USAGE>\n{}\n</USAGE>",
-                        serde_json::to_string_pretty(&usage)?
-                    );
-                    println!(
-                        "\n<TIMING>\n{}\n</TIMING>",
-                        serde_json::to_string_pretty(&timings)?
-                    );
-                }
-            }
-        }
-        io::stdout().flush()?;
-    }
-    if is_reasoning {
-        println!("\n</REASONING>\n");
-    }
-    io::stdout().flush()?;
-    Ok(())
-}
-
-/// Formats context usage as `[12.3k/65.5k 19%]`.
-fn context_usage(tokens: usize, window: usize) -> String {
-    let percent = (tokens * 100).checked_div(window).unwrap_or(0);
-    format!(
-        "[{:.1}k/{:.1}k {percent}%]",
-        tokens as f64 / 1000.0,
-        window as f64 / 1000.0
-    )
-}
-
-fn print_compaction(report: &CompactionReport) {
-    println!(
-        "\n<COMPACTION messages=\"{}\" tokens_before=\"{}\" tokens_after=\"{}\"/>\n",
-        report.summarized_messages, report.tokens_before, report.tokens_after
-    );
 }
 
 async fn new_state(
@@ -342,95 +260,4 @@ async fn new_state(
     debug!("SYSTEM_PROMPT:\n{system_prompt}");
     let state = AgentState::new(model, root_dir, system_prompt, request, compaction);
     Ok(Arc::new(Mutex::new(state)))
-}
-
-async fn test_stream(args: Args) -> anyhow::Result<()> {
-    let client = LlamaCppClient::new(args.provider_url.clone())?;
-
-    let models = client.models().await?;
-    let model = models.data.first().expect("model").id.clone();
-
-    let request = clanker::llamacpp_client::ChatRequest {
-        model,
-        messages: vec![
-            clanker::llamacpp_client::ChatMessage {
-                role: clanker::llamacpp_client::ChatRole::System,
-                content: "You are a helpful assistent".to_owned(),
-                tool_call_id: None,
-                tool_calls: None,
-                reasoning_content: None,
-                extra: Default::default(),
-            },
-            clanker::llamacpp_client::ChatMessage {
-                role: clanker::llamacpp_client::ChatRole::User,
-                content: "Hello, list all the files in the current path".to_owned(),
-                tool_call_id: None,
-                tool_calls: None,
-                reasoning_content: None,
-                extra: Default::default(),
-            },
-        ],
-        options: RequestOptions {
-            temperature: Some(0.3),
-            seed: Some(42),
-            ..Default::default()
-        },
-        response_format: None,
-        stream: Some(true),
-        stream_options: Some(StreamOptions {
-            include_usage: true,
-        }),
-        tools: vec![clanker::llamacpp_client::ChatCompletionTool::Function {
-            function: clanker::llamacpp_client::FunctionTool {
-                name: "list_dir".to_owned(),
-                description: "List all files of a directory".to_owned(),
-                parameters: Some(serde_json::json!({
-                    "type": "object",
-                    "required": ["path"],
-                    "properties": {
-                        "path": {
-                          "type": "string",
-                          "description": "The relative directy path from the repository root."
-                        },
-                    }
-                })),
-                strict: None,
-            },
-        }],
-        parallel_tool_calls: Some(true),
-        cache_prompt: Some(true),
-        timings_per_token: Some(true),
-    };
-
-    let mut stream = client.chat_streaming(request).await?;
-
-    while let Some(result) = stream.next().await {
-        match result {
-            Ok(event) => {
-                if let (Some(usage), Some(timings)) = (event.usage, event.timings) {
-                    println!(
-                        "Usage:\n{}\nTimmings:\n{}",
-                        serde_json::to_string_pretty(&usage)?,
-                        serde_json::to_string_pretty(&timings)?
-                    );
-                }
-            }
-            Err(err) => eprintln!("ERROR: {err}"),
-        }
-    }
-
-    println!("done");
-    Ok(())
-}
-
-#[cfg(test)]
-mod test {
-    use super::*;
-
-    #[test]
-    fn test_context_usage() {
-        assert_eq!(context_usage(12_345, 65_536), "[12.3k/65.5k 18%]");
-        assert_eq!(context_usage(0, 65_536), "[0.0k/65.5k 0%]");
-        assert_eq!(context_usage(10, 0), "[0.0k/0.0k 0%]");
-    }
 }
