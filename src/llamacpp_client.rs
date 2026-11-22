@@ -1,17 +1,22 @@
 use std::collections::BTreeMap;
 use std::pin::Pin;
+use std::time::Duration;
 
 use anyhow::anyhow;
 use chrono::{DateTime, Utc};
 use futures_util::{Stream, StreamExt};
-use reqwest::{Client, IntoUrl, Url};
+use reqwest::{Client, IntoUrl, Response, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::codec::{FramedRead, LinesCodec};
 use tokio_util::io::StreamReader;
-use tracing::trace;
+use tracing::{trace, warn};
 
 pub type ChatResponseStream = Pin<Box<dyn Stream<Item = anyhow::Result<ChatResponse>> + Send>>;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_STREAM_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatRequest {
@@ -53,14 +58,6 @@ pub struct ChatRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamOptions {
     pub include_usage: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ModelVerbosity {
-    Low,
-    Medium,
-    High,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +120,8 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -134,6 +133,7 @@ impl ChatMessage {
             content: text.into(),
             tool_call_id: None,
             tool_calls: Default::default(),
+            reasoning_content: None,
             extra: Default::default(),
         }
     }
@@ -144,40 +144,36 @@ impl ChatMessage {
             content: text.into(),
             tool_call_id: None,
             tool_calls: Default::default(),
+            reasoning_content: None,
             extra: Default::default(),
         }
     }
 
-    pub fn assistant_message(text: impl Into<String>) -> Self {
-        Self {
-            role: ChatRole::Assistant,
-            content: text.into(),
-            tool_call_id: None,
-            tool_calls: Default::default(),
-            extra: Default::default(),
-        }
-    }
-
-    pub fn tool_call(
-        id: impl Into<String>,
-        name: impl Into<String>,
-        args: impl Into<String>,
+    pub fn assistant_response<'a>(
+        content: impl Into<String>,
+        reasoning_content: Option<String>,
+        tool_calls: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
     ) -> Self {
-        Self {
-            role: ChatRole::Assistant,
-            content: Default::default(),
-            tool_call_id: None,
-            tool_calls: Some(vec![ToolCall {
-                id: Some(id.into()),
+        let tool_calls: Vec<ToolCall> = tool_calls
+            .into_iter()
+            .map(|(id, name, args)| ToolCall {
+                id: Some(id.to_owned()),
                 index: None,
                 tool_type: Some(ToolType::Function),
                 function: FunctionCall {
-                    name: Some(name.into()),
-                    arguments: Some(args.into()),
+                    name: Some(name.to_owned()),
+                    arguments: Some(args.to_owned()),
                     extra: Default::default(),
                 },
                 extra: Default::default(),
-            }]),
+            })
+            .collect();
+        Self {
+            role: ChatRole::Assistant,
+            content: content.into(),
+            tool_call_id: None,
+            tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
+            reasoning_content,
             extra: Default::default(),
         }
     }
@@ -188,6 +184,7 @@ impl ChatMessage {
             content: text.into(),
             tool_call_id: Some(id.into()),
             tool_calls: Default::default(),
+            reasoning_content: None,
             extra: Default::default(),
         }
     }
@@ -259,11 +256,12 @@ pub struct GenerationSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatResponse {
     pub id: Option<String>,
+    #[serde(default)]
     pub choices: Vec<ChoiceEntry>,
-    #[serde(with = "chrono::serde::ts_seconds")]
-    pub created: DateTime<Utc>,
-    pub model: String,
-    pub object: Object,
+    #[serde(default, with = "chrono::serde::ts_seconds_option")]
+    pub created: Option<DateTime<Utc>>,
+    pub model: Option<String>,
+    pub object: Option<Object>,
     pub usage: Option<Usage>,
     pub timings: Option<Timings>,
     #[serde(flatten)]
@@ -302,16 +300,6 @@ pub struct ChoiceEntry {
     pub index: u32,
     pub message: Option<ChatCompletionMessage>,
     pub delta: Option<ChatCompletionMessage>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChatCompletionDelta {
-    pub role: Option<ChatRole>,
-    pub content: Option<String>,
-    #[serde(default)]
-    pub tool_calls: Vec<ToolCall>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -361,21 +349,62 @@ pub struct LlamaCppClient {
     http_client: Client,
 }
 
+fn parse_sse_line(line: &str) -> Option<anyhow::Result<ChatResponse>> {
+    let payload = line
+        .strip_prefix("data:")
+        .or_else(|| line.strip_prefix("error:"))?
+        .trim();
+    if payload.starts_with("[DONE]") {
+        return None;
+    }
+    let value: Value = match serde_json::from_str(payload) {
+        Ok(value) => value,
+        Err(err) => {
+            warn!("Skip stream line that is not JSON, line: {payload}, error: {err}");
+            return None;
+        }
+    };
+    if let Some(error) = value.get("error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .map_or_else(|| error.to_string(), str::to_owned);
+        return Some(Err(anyhow!("Server error: {message}")));
+    }
+    match serde_json::from_value(value) {
+        Ok(response) => Some(Ok(response)),
+        Err(err) => {
+            warn!("Skip stream chunk that does not parse, line: {payload}, error: {err}");
+            None
+        }
+    }
+}
+
+async fn check_status(response: Response) -> anyhow::Result<Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let body = response.text().await.unwrap_or_default();
+    anyhow::bail!("HTTP {status}: {body}")
+}
+
 impl LlamaCppClient {
     pub fn new(url: impl IntoUrl) -> anyhow::Result<Self> {
-        Ok(Self {
-            url: url.into_url()?,
-            http_client: reqwest::Client::new(),
-        })
+        let mut url = url.into_url()?;
+        if !url.path().ends_with('/') {
+            url.set_path(&format!("{}/", url.path()));
+        }
+        let http_client = Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+            .build()?;
+        Ok(Self { url, http_client })
     }
 
     pub async fn props(&self) -> anyhow::Result<PropsResponse> {
-        let response = self
-            .http_client
-            .get(self.url.join("/props")?)
-            .send()
-            .await?
-            .error_for_status()?;
+        let response = self.http_client.get(self.url.join("props")?).send().await?;
+        let response = check_status(response).await?;
         let value = response.json::<Value>().await?;
         trace!("<-- Body:\n{}", serde_json::to_string_pretty(&value)?);
         let models = serde_json::from_value(value)?;
@@ -385,10 +414,10 @@ impl LlamaCppClient {
     pub async fn models(&self) -> anyhow::Result<ModelsResponse> {
         let response = self
             .http_client
-            .get(self.url.join("/v1/models")?)
+            .get(self.url.join("v1/models")?)
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
+        let response = check_status(response).await?;
         let value = response.json::<Value>().await?;
         trace!("<-- Body:\n{}", serde_json::to_string_pretty(&value)?);
         let models = serde_json::from_value(value)?;
@@ -399,33 +428,22 @@ impl LlamaCppClient {
         trace!("--> Body:\n{}", serde_json::to_string_pretty(&request)?);
         let response = self
             .http_client
-            .post(self.url.join("/v1/chat/completions")?)
+            .post(self.url.join("v1/chat/completions")?)
             .json(&request)
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
+        let response = check_status(response).await?;
         let byte_stream = response
             .bytes_stream()
             .map(|result| result.map_err(std::io::Error::other));
         let reader = StreamReader::new(byte_stream);
-        let lines = FramedRead::new(reader, LinesCodec::new());
+        let lines = FramedRead::new(
+            reader,
+            LinesCodec::new_with_max_length(MAX_STREAM_LINE_BYTES),
+        );
         let stream = lines.filter_map(|entry| async move {
             match entry {
-                Ok(line) => line
-                    .strip_prefix("data:")
-                    .map(|line| line.trim())
-                    .and_then(|line| {
-                        if line.starts_with("[DONE]") {
-                            None
-                        } else {
-                            match serde_json::from_str::<ChatResponse>(line) {
-                                Ok(response) => Some(Ok(response)),
-                                Err(err) => Some(Err(anyhow!(
-                                    "Fail to parse chunk, line: {line}, error: {err}"
-                                ))),
-                            }
-                        }
-                    }),
+                Ok(line) => parse_sse_line(&line),
                 Err(err) => Some(Err(anyhow!(err))),
             }
         });
@@ -436,14 +454,67 @@ impl LlamaCppClient {
         trace!("--> Body:\n{}", serde_json::to_string_pretty(&request)?);
         let response = self
             .http_client
-            .post(self.url.join("/v1/chat/completions")?)
+            .post(self.url.join("v1/chat/completions")?)
             .json(&request)
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
+        let response = check_status(response).await?;
         let value = response.json::<Value>().await?;
         trace!("<-- Body:\n{}", serde_json::to_string_pretty(&value)?);
         let chat_response = serde_json::from_value(value)?;
         Ok(chat_response)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_base_url_keeps_path() -> anyhow::Result<()> {
+        let cases = [
+            ("http://localhost:8100", "http://localhost:8100/v1/models"),
+            ("http://host/llama", "http://host/llama/v1/models"),
+            ("http://host/llama/", "http://host/llama/v1/models"),
+        ];
+        for (base, expected) in cases {
+            let client = LlamaCppClient::new(base)?;
+            assert_eq!(client.url.join("v1/models")?.as_str(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_sse_line_chunk() {
+        let line = r#"data: {"choices":[{"index":0,"finish_reason":null,"delta":{"content":"Hi"}}],"created":1763800000,"id":"c1","model":"m","object":"chat.completion.chunk"}"#;
+        let response = parse_sse_line(line).expect("chunk").expect("ok");
+        let delta = response.choices[0].delta.as_ref().expect("delta");
+        assert_eq!(delta.content.as_deref(), Some("Hi"));
+    }
+
+    #[test]
+    fn test_parse_sse_line_chunk_without_optional_fields() {
+        let line = r#"data: {"choices":[],"usage":{"completion_tokens":1,"prompt_tokens":2,"total_tokens":3}}"#;
+        let response = parse_sse_line(line).expect("chunk").expect("ok");
+        assert!(response.choices.is_empty());
+        assert_eq!(response.usage.expect("usage").total_tokens, 3);
+    }
+
+    #[test]
+    fn test_parse_sse_line_no_chunk() {
+        for line in ["", ": keep-alive", "data: [DONE]", "data: not json"] {
+            assert!(parse_sse_line(line).is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn test_parse_sse_line_in_band_error() {
+        for line in [
+            r#"data: {"error":{"code":500,"message":"context full","type":"server_error"}}"#,
+            r#"error: {"error":{"code":500,"message":"context full","type":"server_error"}}"#,
+        ] {
+            let err = parse_sse_line(line).expect("error").expect_err("error");
+            assert_eq!(err.to_string(), "Server error: context full");
+        }
     }
 }

@@ -9,11 +9,14 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Mutex;
+use tokio::sync::mpsc::Receiver;
 use tracing::debug;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+
+const TOOL_RESULT_PREVIEW_LINES: usize = 5;
 
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -131,62 +134,10 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
             .await
             .push_message(ChatMessage::user_message(input));
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel(100);
-
-        let response = tokio::spawn({
-            let client = client.clone();
-            let state = state.clone();
-            async move {
-                agent::execute(state, &client, tx)
-                    .await
-                    .context("Fail to execute agent call")
-            }
-        });
-        let mut is_reasoning = false;
-        while let Some(chunk) = rx.recv().await {
-            match chunk {
-                Output::MessageToken(chunk) => {
-                    if is_reasoning {
-                        println!("\n</REASONING>\n");
-                        is_reasoning = false;
-                    }
-                    print!("{chunk}");
-                    std::io::stdout().flush()?;
-                }
-                Output::ReasoningToken(chunk) => {
-                    if !options.show_reasoning {
-                        continue;
-                    }
-                    if !is_reasoning {
-                        println!("\n<REASONING>\n");
-                        is_reasoning = true;
-                    }
-                    print!("{chunk}");
-                    std::io::stdout().flush()?;
-                }
-                Output::ToolCall { name, args } => {
-                    println!("\n<TOOL name=\"{name}\">{args}</TOOL>\n");
-                    std::io::stdout().flush()?;
-                }
-                Output::Summary { usage, timings } => {
-                    if options.show_summary {
-                        println!(
-                            "\n<USAGE>\n{}\n</USAGE>",
-                            serde_json::to_string_pretty(&usage)?
-                        );
-                        println!(
-                            "\n<TIMING>\n{}\n</TIMING>",
-                            serde_json::to_string_pretty(&timings)?
-                        );
-                    }
-                }
-            }
+        if let Err(err) = run_turn(&client, &state, &options).await {
+            eprintln!("\nError: {err:#}");
         }
-        match response.await {
-            Ok(Ok(())) => println!(),
-            Ok(Err(err)) => anyhow::bail!("Error on execute: {err:?}"),
-            Err(err) => anyhow::bail!("Join error: {err:?}"),
-        }
+        println!();
     }
 }
 
@@ -201,28 +152,37 @@ async fn prompt(
         .lock()
         .await
         .push_message(ChatMessage::user_message(text));
+    run_turn(&client, &state, &options).await
+}
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel(100);
-
+async fn run_turn(
+    client: &LlamaCppClient,
+    state: &Arc<Mutex<AgentState>>,
+    options: &Options,
+) -> anyhow::Result<()> {
+    let (tx, rx) = tokio::sync::mpsc::channel(100);
     let response = tokio::spawn({
         let client = client.clone();
         let state = state.clone();
-        async move {
-            agent::execute(state, &client, tx)
-                .await
-                .context("Fail to execute agent call")
-        }
+        async move { agent::execute(state, &client, tx).await }
     });
+    print_output(rx, options).await?;
+    match response.await {
+        Ok(result) => result.context("Fail to execute agent call"),
+        Err(err) => anyhow::bail!("Join error: {err:?}"),
+    }
+}
+
+async fn print_output(mut rx: Receiver<Output>, options: &Options) -> anyhow::Result<()> {
     let mut is_reasoning = false;
-    while let Some(chunk) = rx.recv().await {
-        match chunk {
+    while let Some(output) = rx.recv().await {
+        if is_reasoning && !matches!(output, Output::ReasoningToken(_)) {
+            println!("\n</REASONING>\n");
+            is_reasoning = false;
+        }
+        match output {
             Output::MessageToken(chunk) => {
-                if options.show_reasoning && is_reasoning {
-                    println!("\n</REASONING>\n");
-                    is_reasoning = false;
-                }
                 print!("{chunk}");
-                std::io::stdout().flush()?;
             }
             Output::ReasoningToken(chunk) => {
                 if !options.show_reasoning {
@@ -233,28 +193,49 @@ async fn prompt(
                     is_reasoning = true;
                 }
                 print!("{chunk}");
-                std::io::stdout().flush()?;
             }
             Output::ToolCall { name, args } => {
-                print!("\n--- TOOL '{name}' with '{args}'\n");
-                std::io::stdout().flush()?;
+                println!("\n<TOOL name=\"{name}\">{args}</TOOL>");
+            }
+            Output::ToolResult {
+                name,
+                success,
+                output,
+            } => {
+                let lines: Vec<&str> = output.lines().collect();
+                let status = if success { "ok" } else { "error" };
+                println!(
+                    "<RESULT name=\"{name}\" status=\"{status}\" lines=\"{}\">",
+                    lines.len()
+                );
+                for line in lines.iter().take(TOOL_RESULT_PREVIEW_LINES) {
+                    println!("{line}");
+                }
+                if lines.len() > TOOL_RESULT_PREVIEW_LINES {
+                    println!("...");
+                }
+                println!("</RESULT>\n");
             }
             Output::Summary { usage, timings } => {
                 if options.show_summary {
                     println!(
-                        "Usage:\n{}\nTimmings:\n{}",
-                        serde_json::to_string_pretty(&usage)?,
+                        "\n<USAGE>\n{}\n</USAGE>",
+                        serde_json::to_string_pretty(&usage)?
+                    );
+                    println!(
+                        "\n<TIMING>\n{}\n</TIMING>",
                         serde_json::to_string_pretty(&timings)?
                     );
                 }
             }
         }
+        io::stdout().flush()?;
     }
-    match response.await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => anyhow::bail!("Error on execute: {err:?}"),
-        Err(err) => anyhow::bail!("Join error: {err:?}"),
+    if is_reasoning {
+        println!("\n</REASONING>\n");
     }
+    io::stdout().flush()?;
+    Ok(())
 }
 
 async fn new_state(model: Model) -> anyhow::Result<Arc<Mutex<AgentState>>> {
@@ -284,6 +265,7 @@ async fn test_stream(args: Args) -> anyhow::Result<()> {
                 content: "You are a helpful assistent".to_owned(),
                 tool_call_id: None,
                 tool_calls: None,
+                reasoning_content: None,
                 extra: Default::default(),
             },
             clanker::llamacpp_client::ChatMessage {
@@ -291,6 +273,7 @@ async fn test_stream(args: Args) -> anyhow::Result<()> {
                 content: "Hello, list all the files in the current path".to_owned(),
                 tool_call_id: None,
                 tool_calls: None,
+                reasoning_content: None,
                 extra: Default::default(),
             },
         ],
@@ -330,16 +313,6 @@ async fn test_stream(args: Args) -> anyhow::Result<()> {
     while let Some(result) = stream.next().await {
         match result {
             Ok(event) => {
-                // if event
-                //     .choices
-                //     .iter()
-                //     .any(|e| e.delta.iter().any(|ee| !ee.tool_calls.is_empty()))
-                // {
-                //     println!("{}", serde_json::to_string_pretty(&event)?);
-                // }
-                //
-                // println!("{}", serde_json::to_string_pretty(&event)?);
-
                 if let (Some(usage), Some(timings)) = (event.usage, event.timings) {
                     println!(
                         "Usage:\n{}\nTimmings:\n{}",

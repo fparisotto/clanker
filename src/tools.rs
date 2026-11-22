@@ -23,6 +23,11 @@ const TOOL_GREP: &str = "grep";
 const TOOL_SHELL: &str = "shell";
 
 const READ_FILE_MAX_BYTES: usize = 50 * 1024;
+const SHELL_DEFAULT_TIMEOUT_SECS: u64 = 120;
+const SHELL_MAX_OUTPUT_LINES: usize = 500;
+const SHELL_MAX_OUTPUT_BYTES: usize = 30 * 1024;
+const GREP_MAX_MATCHES: usize = 200;
+const GREP_MAX_LINE_CHARS: usize = 500;
 
 pub type ToolCallResult = Result<String, String>;
 
@@ -59,10 +64,10 @@ pub async fn handle_tool_call(root_dir: &Path, name: &str, raw_args: &str) -> To
         };
 
     match name {
-        TOOL_GREP => tool_call_grep(root_dir, &args).await,
+        TOOL_GREP => tool_call_grep(&args).await,
         TOOL_WRITE_FILE => tool_call_write_file(root_dir, &args).await,
-        TOOL_LIST_DIR => tool_call_list_dir(root_dir, &args).await,
-        TOOL_READ_FILE => tool_call_read_file(root_dir, &args).await,
+        TOOL_LIST_DIR => tool_call_list_dir(&args).await,
+        TOOL_READ_FILE => tool_call_read_file(&args).await,
         TOOL_EDIT_FILE => tool_call_edit_file(root_dir, &args).await,
         TOOL_SHELL => tool_call_shell(&args).await,
         _ => Err(format!("Tool unsupported: {name}")),
@@ -73,8 +78,9 @@ fn read_file_tool() -> FunctionTool {
     FunctionTool {
         name: TOOL_READ_FILE.to_owned(),
         description: format!(
-            "Read the contents of a file. Supports text files. Output is truncated to \
-            {READ_FILE_MAX_BYTES} bytes.  Use offset/limit for large files. When you need the full file, continue \
+            "Read the contents of a text file. Returns a header line, then numbered lines in the format \
+            `N | text`. The line numbers are not part of the file content. Output is truncated to \
+            {READ_FILE_MAX_BYTES} bytes. Use offset/limit for large files. When you need the full file, continue \
             with offset until complete."
         ),
         parameters: Some(serde_json::json!({
@@ -83,7 +89,7 @@ fn read_file_tool() -> FunctionTool {
             "properties": {
                 "path": {
                   "type": "string",
-                  "description": "The relative file path from the repository root."
+                  "description": "Path of the file, relative to the working directory or absolute."
                 },
                 "offset": {
                   "type": "integer",
@@ -168,14 +174,16 @@ fn write_file_tool() -> FunctionTool {
 fn list_dir_tool() -> FunctionTool {
     FunctionTool {
         name: TOOL_LIST_DIR.to_owned(),
-        description: "List all files of a directory".to_owned(),
+        description: "List the entries of a directory, sorted by path. Directory names end with '/'. Entries that \
+            .gitignore excludes and the .git directory are not listed."
+            .to_owned(),
         parameters: Some(serde_json::json!({
             "type": "object",
             "required": ["path"],
             "properties": {
                 "path": {
                   "type": "string",
-                  "description": "The relative directy path from the repository root."
+                  "description": "Path of the directory, relative to the working directory or absolute."
                 },
             }
         })),
@@ -186,8 +194,11 @@ fn list_dir_tool() -> FunctionTool {
 fn grep_tool() -> FunctionTool {
     FunctionTool {
         name: TOOL_GREP.to_owned(),
-        description: "Search for a pattern (regex) in a glob (to filter target files) at a givem root dir, execute \
-            deep search by default".to_owned(),
+        description: format!(
+            "Search for a pattern (regex) in a glob (to filter target files) at a given root dir, execute deep \
+            search by default. Returns at most {GREP_MAX_MATCHES} matching lines. A matched line longer than \
+            {GREP_MAX_LINE_CHARS} characters is cut."
+        ),
         parameters: Some(serde_json::json!({
             "type": "object",
             "required": ["root", "glob", "regex"],
@@ -213,10 +224,13 @@ fn grep_tool() -> FunctionTool {
 fn shell_tool() -> FunctionTool {
     FunctionTool {
         name: TOOL_SHELL.to_owned(),
-        description: "Execute a shell command in the current working directory, it uses the default shell of the \
-            system or fallsback to 'sh'. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} \
-            lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a \
-            temp file. Optionally provide a timeout in seconds.".to_owned(),
+        description: format!(
+            "Execute a shell command in the current working directory with the user's shell ($SHELL), or 'sh' \
+            when SHELL is not set. Returns the exit status, stdout and stderr. Each of stdout and stderr is \
+            truncated to its last {SHELL_MAX_OUTPUT_LINES} lines or {} KiB, whichever is smaller. The command is \
+            killed after {SHELL_DEFAULT_TIMEOUT_SECS} seconds unless 'timeout' sets another limit.",
+            SHELL_MAX_OUTPUT_BYTES / 1024
+        ),
         parameters: Some(serde_json::json!({
             "type": "object",
             "required": ["command"],
@@ -227,21 +241,65 @@ fn shell_tool() -> FunctionTool {
                 },
                 "timeout": {
                   "type": "integer",
-                  "description": "Timeout in seconds (optional, no default timeout)"
+                  "description": format!("Timeout in seconds (optional, default {SHELL_DEFAULT_TIMEOUT_SECS})")
                 },
             }
         })),
-        strict:None,
+        strict: None,
     }
 }
 
-async fn is_safe(root: &Path, child: &Path) -> anyhow::Result<bool> {
+async fn is_inside_root(root: &Path, path: &Path) -> anyhow::Result<bool> {
     let canonical_root = tokio::fs::canonicalize(root).await?;
-    let canonical_child = tokio::fs::canonicalize(child).await?;
-    Ok(canonical_child.starts_with(&canonical_root))
+    let mut existing = path;
+    let mut missing = Vec::new();
+    while !tokio::fs::try_exists(existing).await? {
+        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+            return Ok(false);
+        };
+        missing.push(name);
+        existing = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+    }
+    let mut canonical_path = tokio::fs::canonicalize(existing).await?;
+    canonical_path.extend(missing.iter().rev());
+    Ok(canonical_path.starts_with(&canonical_root))
 }
 
-// FIXME: implement truncation for output and temp file output (see tool description)
+fn keep_tail(text: &str, max_lines: usize, max_bytes: usize) -> String {
+    let total_lines = text.lines().count();
+    let mut kept = Vec::new();
+    let mut bytes = 0;
+    for line in text.lines().rev() {
+        if kept.len() == max_lines || bytes + line.len() + 1 > max_bytes {
+            break;
+        }
+        bytes += line.len() + 1;
+        kept.push(line);
+    }
+    if kept.len() == total_lines {
+        return text.to_owned();
+    }
+    if let (true, Some(last)) = (kept.is_empty(), text.lines().last()) {
+        let start = (last.len().saturating_sub(max_bytes)..last.len())
+            .find(|&i| last.is_char_boundary(i))
+            .unwrap_or(last.len());
+        return format!(
+            "[Output truncated: showing the end of the last line, {total_lines} lines in total]\n{}",
+            &last[start..]
+        );
+    }
+    kept.reverse();
+    format!(
+        "[Output truncated: showing the last {} of {total_lines} lines]\n{}",
+        kept.len(),
+        kept.join("\n")
+    )
+}
+
 async fn tool_call_shell(args: &HashMap<String, Value>) -> ToolCallResult {
     let command = args
         .get("command")
@@ -260,26 +318,29 @@ async fn tool_call_shell(args: &HashMap<String, Value>) -> ToolCallResult {
         .spawn()
         .map_err(|err| format!("Failed to spawn command, error: {err}"))?;
 
-    let duration = match limit {
-        Some(limit) => Duration::from_secs(limit),
-        None => Duration::from_secs(u64::MAX),
-    };
+    let duration = Duration::from_secs(limit.unwrap_or(SHELL_DEFAULT_TIMEOUT_SECS));
 
     match timeout(duration, child.wait_with_output()).await {
         Ok(Ok(output)) => {
+            let stdout = keep_tail(
+                &String::from_utf8_lossy(&output.stdout),
+                SHELL_MAX_OUTPUT_LINES,
+                SHELL_MAX_OUTPUT_BYTES,
+            );
+            let stderr = keep_tail(
+                &String::from_utf8_lossy(&output.stderr),
+                SHELL_MAX_OUTPUT_LINES,
+                SHELL_MAX_OUTPUT_BYTES,
+            );
             if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
                 Ok(format!(
                     "--- SUCCESS ---\n\nSTDOUT:\n{}\n\nSTDERR:\n{}",
                     stdout, stderr
                 ))
             } else {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
                 Err(format!(
                     "--- FAILED (Status: {}) ---\n\nSTDOUT:\n{}\n\nSTDERR:\n{}",
-                    output.status, stderr, stdout
+                    output.status, stdout, stderr
                 ))
             }
         }
@@ -297,14 +358,18 @@ async fn tool_call_write_file(root_dir: &Path, args: &HashMap<String, Value>) ->
         .and_then(|v| v.as_str())
         .ok_or_else(|| "Missing or invalid 'path' argument (must be a string)".to_string())?;
     let path = std::path::Path::new(path_str);
-    if !is_safe(root_dir, path).await.map_err(|err| {
+    if !is_inside_root(root_dir, path).await.map_err(|err| {
         format!(
-            "Fail to check if this path '{}' is safe, all paths should be child of root path '{}', error: {err}",
+            "Fail to check if path '{}' is inside root dir '{}', error: {err}",
             path.display(),
             root_dir.display()
         )
     })? {
-        return Err(format!("Path '{}' is not a child of root dir '{}', only sub paths are allowed", path.display(), root_dir.display()));
+        return Err(format!(
+            "Path '{}' is not a child of root dir '{}', only sub paths are allowed",
+            path.display(),
+            root_dir.display()
+        ));
     }
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent_dir) = parent {
@@ -325,7 +390,7 @@ async fn tool_call_write_file(root_dir: &Path, args: &HashMap<String, Value>) ->
     ))
 }
 
-async fn tool_call_read_file(root_dir: &Path, args: &HashMap<String, Value>) -> ToolCallResult {
+async fn tool_call_read_file(args: &HashMap<String, Value>) -> ToolCallResult {
     let limit = args.get("limit").and_then(|v| v.as_u64());
     let offset = args
         .get("offset")
@@ -340,30 +405,25 @@ async fn tool_call_read_file(root_dir: &Path, args: &HashMap<String, Value>) -> 
         .context("Missing or invalid 'path' argument (must be a string)")
         .map_err(|err| format!("{err}"))?;
 
-    if !is_safe(root_dir, path).await.map_err(|err| {
-        format!(
-            "Fail to check if this path '{}' is safe, all paths should be child of root path '{}', error: {err}",
-            path.display(),
-            root_dir.display()
-        )
-    })? {
-        return Err(format!("Path '{}' is not a child of root dir '{}', only sub paths are allowed", path.display(), root_dir.display()));
-    }
-
-    let content = tokio::fs::read_to_string(&path).await.map_err(|err| {
+    let bytes = tokio::fs::read(&path).await.map_err(|err| {
         format!(
             "Fail to read file content, path: {}, error: {err}",
             path.display()
         )
     })?;
+    let content = match String::from_utf8(bytes) {
+        Ok(content) if !content.contains('\0') => content,
+        _ => {
+            return Err(format!(
+                "File is not UTF-8 text, it can be a binary file: {}",
+                path.display()
+            ));
+        }
+    };
     let total_lines = content.lines().count() as u64;
 
     if total_lines == 0 {
         return Ok("(File is empty)".to_string());
-    }
-
-    if limit.is_none() && args.get("offset").is_none() && content.len() < READ_FILE_MAX_BYTES {
-        return Ok(content);
     }
 
     if offset > total_lines {
@@ -394,10 +454,11 @@ async fn tool_call_read_file(root_dir: &Path, args: &HashMap<String, Value>) -> 
             let start_line = offset;
             let end_line = offset + actual_read_count - 1;
             let next_offset = end_line + 1;
-            let output = format!(
+            let mut output = format!(
                 "[Showing lines {start_line} - {end_line} of {total_lines} (limit {}). Use offset={next_offset} to continue.]\n",
                 limit.unwrap_or(actual_read_count),
             );
+            output.push_str(&formatted_content);
             return Ok(output);
         }
     }
@@ -422,7 +483,7 @@ async fn tool_call_read_file(root_dir: &Path, args: &HashMap<String, Value>) -> 
     Ok(output)
 }
 
-async fn tool_call_list_dir(root_dir: &Path, args: &HashMap<String, Value>) -> ToolCallResult {
+async fn tool_call_list_dir(args: &HashMap<String, Value>) -> ToolCallResult {
     let path = args
         .get("path")
         .and_then(|v| v.as_str())
@@ -430,35 +491,55 @@ async fn tool_call_list_dir(root_dir: &Path, args: &HashMap<String, Value>) -> T
         .context("Missing or invalid 'path' argument (must be a string)")
         .map_err(|err| format!("{err}"))?;
 
-    if !is_safe(root_dir, path).await.map_err(|err| {
-        format!(
-            "Fail to check if this path '{}' is safe, all paths should be child of root path '{}', error: {err}",
-            path.display(),
-            root_dir.display()
-        )
-    })? {
-        return Err(format!("Path '{}' is not a child of root dir '{}', only sub paths are allowed", path.display(), root_dir.display()));
-    }
-
-    let mut output = String::new();
-    let mut reader = tokio::fs::read_dir(path)
-        .await
-        .map_err(|err| format!("Unable to list dir, path: {}, error: {err}", path.display()))?;
-    while let Some(entry) = reader
-        .next_entry()
+    if !tokio::fs::metadata(path)
         .await
         .map_err(|err| format!("Unable to list dir, path: {}, error: {err}", path.display()))?
+        .is_dir()
     {
-        let path = entry
-            .path()
-            .into_string()
-            .map_err(|v| format!("Failed to convert to string path: {v:?}"))?;
-        output.push_str(&format!("{path}\n"));
+        return Err(format!("Not a directory: {}", path.display()));
+    }
+
+    let walker = WalkBuilder::new(path)
+        .max_depth(Some(1))
+        .hidden(false)
+        .require_git(false)
+        .filter_entry(|entry| entry.file_name() != ".git")
+        .build();
+    let mut entries = Vec::new();
+    let mut errors = Vec::new();
+    for entry_result in walker {
+        match entry_result {
+            Ok(entry) if entry.depth() == 0 => {}
+            Ok(entry) => {
+                let suffix = if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                    "/"
+                } else {
+                    ""
+                };
+                entries.push(format!("{}{suffix}", entry.path().display()));
+            }
+            Err(err) => errors.push(err.to_string()),
+        }
+    }
+    entries.sort();
+
+    let mut output = String::new();
+    if entries.is_empty() {
+        output.push_str("(Directory is empty)\n");
+    }
+    for entry in entries {
+        output.push_str(&format!("{entry}\n"));
+    }
+    if !errors.is_empty() {
+        output.push_str("Errors:\n");
+        for err in errors {
+            output.push_str(&format!("{err}\n"));
+        }
     }
     Ok(output)
 }
 
-async fn tool_call_grep(root_dir: &Path, args: &HashMap<String, Value>) -> ToolCallResult {
+async fn tool_call_grep(args: &HashMap<String, Value>) -> ToolCallResult {
     let root = args
         .get("root")
         .and_then(|v| v.as_str())
@@ -476,15 +557,6 @@ async fn tool_call_grep(root_dir: &Path, args: &HashMap<String, Value>) -> ToolC
         .context("Missing or invalid 'regex' argument (must be a string)")
         .map_err(|err| format!("{err}"))?;
 
-    if !is_safe(root_dir, root).await.map_err(|err| {
-        format!(
-            "Fail to check if this path '{}' is safe, all paths should be child of root path '{}', error: {err}",
-            root.display(),
-            root_dir.display()
-        )
-    })? {
-        return Err(format!("Path '{}' is not a child of root dir '{}', only sub paths are allowed", root.display(), root_dir.display()));
-    }
     let matcher = RegexMatcher::new(regex).map_err(|err| format!("Invalid regex, error: {err}"))?;
 
     let mut override_builder = OverrideBuilder::new(root);
@@ -503,27 +575,57 @@ async fn tool_call_grep(root_dir: &Path, args: &HashMap<String, Value>) -> ToolC
 
     let mut searcher = Searcher::new();
     let mut output = String::new();
+    let mut errors = Vec::new();
+    let mut match_count = 0;
 
     for entry_result in walker {
+        if match_count >= GREP_MAX_MATCHES {
+            break;
+        }
         let entry = match entry_result {
             Ok(entry) => entry,
-            Err(_) => continue,
+            Err(err) => {
+                errors.push(err.to_string());
+                continue;
+            }
         };
         if entry.file_type().is_some_and(|ft| ft.is_file()) {
             let path = entry.path();
             let mut file_output = String::new();
-            let _ = searcher.search_path(
+            let result = searcher.search_path(
                 &matcher,
                 path,
                 UTF8(|lnum, line| {
-                    file_output.push_str(&format!("{lnum}:{}\n", line.trim_end()));
-                    Ok(true)
+                    let line = line.trim_end();
+                    match line.char_indices().nth(GREP_MAX_LINE_CHARS) {
+                        Some((cut, _)) => {
+                            file_output.push_str(&format!("{lnum}:{} [line cut]\n", &line[..cut]))
+                        }
+                        None => file_output.push_str(&format!("{lnum}:{line}\n")),
+                    }
+                    match_count += 1;
+                    Ok(match_count < GREP_MAX_MATCHES)
                 }),
             );
+            if let Err(err) = result {
+                errors.push(format!("{}: {err}", path.display()));
+            }
             if !file_output.is_empty() {
                 output.push_str(&format!("{}\n", path.display()));
                 output.push_str(&format!("{file_output}\n"));
             }
+        }
+    }
+
+    if match_count >= GREP_MAX_MATCHES {
+        output.push_str(&format!(
+            "[Search stopped after {GREP_MAX_MATCHES} matches. Refine the regex or the glob.]\n"
+        ));
+    }
+    if !errors.is_empty() {
+        output.push_str("Errors:\n");
+        for err in errors {
+            output.push_str(&format!("{err}\n"));
         }
     }
 
@@ -546,14 +648,18 @@ async fn tool_call_edit_file(root_dir: &Path, args: &HashMap<String, Value>) -> 
         .context("Missing or invalid 'path' argument (must be a string)")
         .map_err(|err| format!("{err}"))?;
 
-    if !is_safe(root_dir, path).await.map_err(|err| {
+    if !is_inside_root(root_dir, path).await.map_err(|err| {
         format!(
-            "Fail to check if this path '{}' is safe, all paths should be child of root path '{}', error: {err}",
+            "Fail to check if path '{}' is inside root dir '{}', error: {err}",
             path.display(),
             root_dir.display()
         )
     })? {
-        return Err(format!("Path '{}' is not a child of root dir '{}', only sub paths are allowed", path.display(), root_dir.display()));
+        return Err(format!(
+            "Path '{}' is not a child of root dir '{}', only sub paths are allowed",
+            path.display(),
+            root_dir.display()
+        ));
     }
 
     let edits: Vec<Edit> = {
@@ -572,8 +678,8 @@ async fn tool_call_edit_file(root_dir: &Path, args: &HashMap<String, Value>) -> 
         )
     })?;
 
-    let mut spans: Vec<(usize, usize, Edit)> = Vec::with_capacity(edits.len());
-    for edit in &edits {
+    let mut spans: Vec<(usize, usize, usize, Edit)> = Vec::with_capacity(edits.len());
+    for (edit_index, edit) in edits.iter().enumerate() {
         let matches: Vec<_> = old_content.match_indices(&edit.old_text).collect();
         if matches.is_empty() {
             return Err(format!(
@@ -588,22 +694,23 @@ async fn tool_call_edit_file(root_dir: &Path, args: &HashMap<String, Value>) -> 
             ));
         }
         let start = matches[0].0;
-        spans.push((start, start + edit.old_text.len(), edit.clone()));
+        spans.push((start, start + edit.old_text.len(), edit_index, edit.clone()));
     }
 
-    spans.sort_by_key(|(start, _, _)| *start);
-    for i in 1..spans.len() {
-        let prev_end = spans[i - 1].1;
-        let this_start = spans[i].0;
+    spans.sort_by_key(|(start, _, _, _)| *start);
+    for pair in spans.windows(2) {
+        let (_, prev_end, prev_index, _) = &pair[0];
+        let (this_start, _, this_index, _) = &pair[1];
         if this_start < prev_end {
             return Err(format!(
-                "Overlapping edits, edit[{i}], merge them into one edit or target disjoint regions"
+                "Overlapping edits: edits[{prev_index}] and edits[{this_index}] overlap, merge them into one edit \
+                or target disjoint regions"
             ));
         }
     }
 
     let mut new_content = old_content.clone();
-    for (start, end, edit) in spans.iter().rev() {
+    for (start, end, _, edit) in spans.iter().rev() {
         new_content.replace_range(start..end, &edit.new_text);
     }
 
@@ -629,6 +736,7 @@ async fn tool_call_edit_file(root_dir: &Path, args: &HashMap<String, Value>) -> 
 #[cfg(test)]
 mod test {
     use pretty_assertions::assert_eq;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     use super::*;
@@ -697,9 +805,7 @@ for i in range(1, 101):
             "path".to_owned(),
             serde_json::Value::String(tempdir.path().to_str().expect("valid path").to_owned()),
         );
-        let result = tool_call_list_dir(tempdir.path(), &args)
-            .await
-            .expect("list dir");
+        let result = tool_call_list_dir(&args).await.expect("list dir");
         let mut lines: Vec<_> = result.lines().collect();
         lines.sort();
         assert!(lines.len() == 2);
@@ -709,7 +815,6 @@ for i in range(1, 101):
     }
 
     async fn execute_tool_call_read_file(
-        root_dir: &Path,
         path: &Path,
         limit: Option<u32>,
         offset: Option<u32>,
@@ -728,9 +833,7 @@ for i in range(1, 101):
                 serde_json::Value::Number(offset.into()),
             );
         }
-        let result = tool_call_read_file(root_dir, &args)
-            .await
-            .expect("read file");
+        let result = tool_call_read_file(&args).await.expect("read file");
         Ok(result)
     }
 
@@ -743,24 +846,20 @@ for i in range(1, 101):
         }
         tokio::fs::write(tempdir.path().join("file1.txt"), &content).await?;
 
-        let result = execute_tool_call_read_file(
-            tempdir.path(),
-            &tempdir.path().join("file1.txt"),
-            None,
-            None,
-        )
-        .await?;
-        let lines: Vec<_> = result.lines().collect();
-        assert_eq!(lines.len(), 50);
-        assert_eq!(result, content);
+        let result =
+            execute_tool_call_read_file(&tempdir.path().join("file1.txt"), None, None).await?;
+        let mut lines = result.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            "[Showing lines 1 - 50 of 50 (End of file)]"
+        );
+        for i in 0..50 {
+            assert_eq!(lines.next().unwrap(), format!("{:4} | Line {i}", i + 1));
+        }
+        assert_eq!(lines.next(), None);
 
-        let result = execute_tool_call_read_file(
-            tempdir.path(),
-            &tempdir.path().join("file1.txt"),
-            Some(10),
-            None,
-        )
-        .await?;
+        let result =
+            execute_tool_call_read_file(&tempdir.path().join("file1.txt"), Some(10), None).await?;
         let mut lines = result.lines();
         assert_eq!(
             lines.next().unwrap(),
@@ -770,13 +869,8 @@ for i in range(1, 101):
             assert_eq!(lines.next().unwrap(), format!("{:4} | Line {i}", i + 1));
         }
 
-        let result = execute_tool_call_read_file(
-            tempdir.path(),
-            &tempdir.path().join("file1.txt"),
-            None,
-            Some(40),
-        )
-        .await?;
+        let result =
+            execute_tool_call_read_file(&tempdir.path().join("file1.txt"), None, Some(40)).await?;
         let mut lines = result.lines();
         assert_eq!(
             lines.next().unwrap(),
@@ -818,19 +912,16 @@ for i in range(1, 101):
         };
         tokio::fs::write(dir2.as_path().join("other_dir.txt"), &needle).await?;
         tokio::fs::write(dir2.as_path().join("other_file.txt"), &hay).await?;
-        let mut big_file = String::new();
-        for i in 1..=50 {
-            if i % 3 == 0 && i % 5 == 0 {
-                big_file.push_str(&format!("{hay}\n{needle}"));
-            } else if i % 3 == 0 {
-                big_file.push_str(&needle);
-            } else if i % 5 == 0 {
-                big_file.push_str(&hay);
-            } else {
-                big_file.push_str(&format!("{}", i))
-            }
-        }
-        tokio::fs::write(tempdir.path().join("big_file.txt"), &needle).await?;
+        let big_file: String = (1..=50)
+            .map(|i| {
+                if i % 3 == 0 {
+                    format!("{needle}\n")
+                } else {
+                    format!("{hay}\n")
+                }
+            })
+            .collect();
+        tokio::fs::write(tempdir.path().join("big_file.txt"), &big_file).await?;
         tokio::fs::write(tempdir.path().join("non_glob_target.md"), &needle).await?;
 
         let base_path = tempdir.path().to_str().expect("valid path").to_owned();
@@ -848,31 +939,311 @@ for i in range(1, 101):
             "regex".to_owned(),
             serde_json::Value::String(needle.clone()),
         );
-        let result = tool_call_grep(tempdir.path(), &args).await.expect("grep");
-        let lines = result.lines();
-        let mut output = String::new();
-        for (i, l) in lines.enumerate() {
-            output.push_str(&format!("L{i:02}|{l}\n"));
-        }
-        let expected_output = format!(
-            r#"L00|{base_path}/big_file.txt
-L01|1:needle
-L02|
-L03|{base_path}/dir2/other_dir.txt
-L04|1:needle
-L05|
-L06|{base_path}/dir1/dir12/subsub_dir.txt
-L07|1:needle
-L08|
-L09|{base_path}/dir1/sub_dir.txt
-L10|2:needle
-L11|
-L12|{base_path}/root_file.txt
-L13|1:needle
-L14|
-"#
+        let result = tool_call_grep(&args).await.expect("grep");
+        // The walker order depends on the file system, so compare the per-file blocks sorted.
+        let mut blocks: Vec<&str> = result.split("\n\n").filter(|b| !b.is_empty()).collect();
+        blocks.sort();
+
+        let big_file_matches: Vec<String> =
+            (3..=48).step_by(3).map(|i| format!("{i}:needle")).collect();
+        let mut expected = vec![
+            format!("{base_path}/big_file.txt\n{}", big_file_matches.join("\n")),
+            format!("{base_path}/dir2/other_dir.txt\n1:needle"),
+            format!("{base_path}/dir1/dir12/subsub_dir.txt\n1:needle"),
+            format!("{base_path}/dir1/sub_dir.txt\n2:needle"),
+            format!("{base_path}/root_file.txt\n1:needle"),
+        ];
+        expected.sort();
+        assert_eq!(blocks, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_grep_reports_read_errors() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let locked = tempdir.path().join("locked.txt");
+        tokio::fs::write(&locked, "needle").await?;
+        tokio::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).await?;
+
+        let mut args = HashMap::new();
+        args.insert(
+            "root".to_owned(),
+            Value::String(tempdir.path().display().to_string()),
         );
-        assert_eq!(output, expected_output);
+        args.insert("glob".to_owned(), Value::String("**/*.txt".to_owned()));
+        args.insert("regex".to_owned(), Value::String("needle".to_owned()));
+        let result = tool_call_grep(&args).await.expect("grep");
+        assert!(
+            result.starts_with(&format!("Errors:\n{}: ", locked.display())),
+            "{result}"
+        );
+        Ok(())
+    }
+
+    async fn run_edit_file(
+        content: &str,
+        edits: &[(&str, &str)],
+    ) -> anyhow::Result<(ToolCallResult, String)> {
+        let tempdir = tempfile::tempdir()?;
+        let target = tempdir.path().join("target.txt");
+        tokio::fs::write(&target, content).await?;
+
+        let edits = edits
+            .iter()
+            .map(|(old, new)| serde_json::json!({"oldText": old, "newText": new}))
+            .collect();
+        let mut args = HashMap::new();
+        args.insert(
+            "path".to_owned(),
+            Value::String(target.display().to_string()),
+        );
+        args.insert("edits".to_owned(), Value::Array(edits));
+        let result = tool_call_edit_file(tempdir.path(), &args).await;
+        let new_content = tokio::fs::read_to_string(&target).await?;
+        Ok((result, new_content))
+    }
+
+    /// Original content, edits as `(oldText, newText)`, expected content.
+    type EditCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+
+    #[tokio::test]
+    async fn test_tool_call_edit_file_multiple_edits() -> anyhow::Result<()> {
+        let cases: [EditCase; 4] = [
+            (
+                "alpha\nbravo\ncharlie\n",
+                &[("alpha", "a"), ("charlie", "c")],
+                "a\nbravo\nc\n",
+            ),
+            (
+                "one\ntwo\nthree\n",
+                &[("one", "ONE_LONGER"), ("three", "3")],
+                "ONE_LONGER\ntwo\n3\n",
+            ),
+            (
+                "héllo world\nfoo bar\n",
+                &[("héllo", "x"), ("bar", "baz")],
+                "x world\nfoo baz\n",
+            ),
+            (
+                "alpha\nbravo\ncharlie\n",
+                &[("charlie", "c"), ("alpha", "a")],
+                "a\nbravo\nc\n",
+            ),
+        ];
+        for (content, edits, expected) in cases {
+            let (result, new_content) = run_edit_file(content, edits).await?;
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(new_content, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_edit_file_overlap() -> anyhow::Result<()> {
+        let content = "aaa bbb ccc\n";
+        let (result, new_content) =
+            run_edit_file(content, &[("bbb ccc", "Y"), ("aaa bbb", "X")]).await?;
+        let err = result.expect_err("overlap");
+        assert!(err.contains("edits[1] and edits[0] overlap"), "{err}");
+        assert_eq!(new_content, content);
+        Ok(())
+    }
+
+    #[test]
+    fn test_shell_tool_default_timeout() {
+        let tool = shell_tool();
+        assert!(tool.description.contains("killed after 120 seconds"));
+        assert!(!tool.description.contains("${"));
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_write_file_new_path() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let target = tempdir.path().join("new_dir").join("new_file.txt");
+
+        let mut args = HashMap::new();
+        args.insert(
+            "path".to_owned(),
+            Value::String(target.display().to_string()),
+        );
+        args.insert("content".to_owned(), Value::String("hello".to_owned()));
+        let result = tool_call_write_file(tempdir.path(), &args)
+            .await
+            .expect("write file");
+        assert_eq!(
+            result,
+            format!("Successfully wrote 5 bytes to {}", target.display())
+        );
+        assert_eq!(tokio::fs::read_to_string(&target).await?, "hello");
+
+        let outside = tempfile::tempdir()?;
+        let outside_target = outside.path().join("outside.txt");
+        args.insert(
+            "path".to_owned(),
+            Value::String(outside_target.display().to_string()),
+        );
+        assert!(tool_call_write_file(tempdir.path(), &args).await.is_err());
+        assert!(!tokio::fs::try_exists(&outside_target).await?);
+
+        let escape = tempdir.path().join("missing/../../escape.txt");
+        args.insert(
+            "path".to_owned(),
+            Value::String(escape.display().to_string()),
+        );
+        assert!(tool_call_write_file(tempdir.path(), &args).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_read_file_over_byte_limit() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let path = tempdir.path().join("big.txt");
+        let line = "x".repeat(99);
+        tokio::fs::write(&path, format!("{line}\n").repeat(1000)).await?;
+
+        let result = execute_tool_call_read_file(&path, None, None).await?;
+        let mut lines = result.lines();
+        // 99 bytes per line: the 50 KiB limit is crossed on line 518.
+        assert_eq!(
+            lines.next().unwrap(),
+            "[Showing lines 1 - 518 of 1000 (limit 518). Use offset=519 to continue.]"
+        );
+        for i in 1..=518 {
+            assert_eq!(lines.next().unwrap(), format!("{i:4} | {line}"));
+        }
+        assert_eq!(lines.next(), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_shell_failure_output() -> anyhow::Result<()> {
+        let mut args = HashMap::new();
+        args.insert(
+            "command".to_owned(),
+            Value::String("echo out; echo err >&2; exit 3".to_owned()),
+        );
+        let err = tool_call_shell(&args).await.expect_err("command fails");
+        assert!(err.contains("exit status: 3"), "{err}");
+        assert!(err.contains("STDOUT:\nout\n"), "{err}");
+        assert!(err.contains("STDERR:\nerr\n"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_keep_tail() {
+        assert_eq!(keep_tail("a\nb\nc\n", 5, 100), "a\nb\nc\n");
+        assert_eq!(
+            keep_tail("a\nb\nc\n", 2, 100),
+            "[Output truncated: showing the last 2 of 3 lines]\nb\nc"
+        );
+        assert_eq!(
+            keep_tail("aaaa\nbbbb\ncccc\n", 10, 10),
+            "[Output truncated: showing the last 2 of 3 lines]\nbbbb\ncccc"
+        );
+        // 'é' is 2 bytes: a cut at 3 bytes from the end moves to the next char boundary.
+        assert_eq!(
+            keep_tail("ééééé", 10, 3),
+            "[Output truncated: showing the end of the last line, 1 lines in total]\né"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_shell_truncates_output() -> anyhow::Result<()> {
+        let mut args = HashMap::new();
+        args.insert("command".to_owned(), Value::String("seq 1 1000".to_owned()));
+        let output = tool_call_shell(&args).await.expect("command succeeds");
+        assert!(
+            output.contains("[Output truncated: showing the last 500 of 1000 lines]\n501\n"),
+            "{output}"
+        );
+        assert!(output.contains("\n1000\n"), "{output}");
+        assert!(!output.contains("\n500\n"), "{output}");
+        Ok(())
+    }
+
+    fn grep_args(root: &Path) -> HashMap<String, Value> {
+        let mut args = HashMap::new();
+        args.insert("root".to_owned(), Value::String(root.display().to_string()));
+        args.insert("glob".to_owned(), Value::String("**/*.txt".to_owned()));
+        args.insert("regex".to_owned(), Value::String("needle".to_owned()));
+        args
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_grep_match_limit() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let many: String = (0..300).map(|_| "needle\n").collect();
+        tokio::fs::write(tempdir.path().join("many.txt"), many).await?;
+
+        let result = tool_call_grep(&grep_args(tempdir.path()))
+            .await
+            .expect("grep");
+        assert_eq!(
+            result.lines().filter(|l| l.ends_with(":needle")).count(),
+            200
+        );
+        assert!(
+            result.ends_with("[Search stopped after 200 matches. Refine the regex or the glob.]\n"),
+            "{result}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_grep_cuts_long_lines() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let long = format!("needle{}", "é".repeat(1000));
+        tokio::fs::write(tempdir.path().join("long.txt"), &long).await?;
+
+        let result = tool_call_grep(&grep_args(tempdir.path()))
+            .await
+            .expect("grep");
+        let expected: String = long.chars().take(500).collect();
+        assert!(
+            result.contains(&format!("1:{expected} [line cut]\n")),
+            "{result}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_list_dir_filters() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let root = tempdir.path();
+        tokio::fs::write(root.join(".gitignore"), "target/\n").await?;
+        tokio::fs::write(root.join(".envrc"), "").await?;
+        tokio::fs::write(root.join("b.txt"), "").await?;
+        tokio::fs::write(root.join("a.txt"), "").await?;
+        for dir in [".git", "target", "src"] {
+            tokio::fs::create_dir(root.join(dir)).await?;
+        }
+
+        let mut args = HashMap::new();
+        args.insert("path".to_owned(), Value::String(root.display().to_string()));
+        let result = tool_call_list_dir(&args).await.expect("list dir");
+        let prefix = format!("{}/", root.display());
+        let names: Vec<_> = result
+            .lines()
+            .map(|l| l.strip_prefix(&prefix).unwrap_or(l))
+            .collect();
+        assert_eq!(names, [".envrc", ".gitignore", "a.txt", "b.txt", "src/"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_read_file_binary() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        for (name, bytes) in [
+            ("nul.bin", b"abc\0def".as_slice()),
+            ("latin1.txt", b"caf\xe9".as_slice()),
+        ] {
+            let path = tempdir.path().join(name);
+            tokio::fs::write(&path, bytes).await?;
+            let mut args = HashMap::new();
+            args.insert("path".to_owned(), Value::String(path.display().to_string()));
+            let err = tool_call_read_file(&args).await.expect_err("binary");
+            assert!(err.starts_with("File is not UTF-8 text"), "{err}");
+        }
         Ok(())
     }
 }
