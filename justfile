@@ -1,5 +1,4 @@
 model := "bartowski/RadixArk_DaisyRose-27B-GGUF:IQ3_XXS"
-ctx := "65536"
 port := "8100"
 mitm_port := "8101"
 
@@ -10,8 +9,8 @@ llama-server:
   llama-server \
     -hf {{model}} \
     -dev Vulkan0 \
-    -ngl 99 -c {{ctx}} \
-    --cache-type-k q8_0 --cache-type-v q4_0 \
+    -ngl 99 -fitt 1024 -ub 256 \
+    --cache-type-k q4_0 --cache-type-v q4_0 \
     -fa on --jinja --no-mmproj \
     -np 1 \
     --spec-type draft-mtp --spec-draft-n-max 2 \
