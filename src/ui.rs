@@ -243,10 +243,10 @@ pub async fn render(mut rx: Receiver<Output>, ui: Ui) -> anyhow::Result<()> {
     let mut footer = None;
     while let Some(output) = rx.recv().await {
         if let Output::Summary { timings, .. } = &output {
-            footer = Some(format!(
-                "⎯ {} tokens · {:.1} tok/s",
-                timings.predicted_n, timings.predicted_per_second
-            ));
+            footer = Some(match timings.predicted_per_second {
+                Some(rate) => format!("⎯ {} tokens · {rate:.1} tok/s", timings.predicted_n),
+                None => format!("⎯ {} tokens", timings.predicted_n),
+            });
         }
         renderer.handle(output)?;
     }

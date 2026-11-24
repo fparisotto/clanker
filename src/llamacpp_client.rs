@@ -46,7 +46,6 @@ pub struct ChatRequest {
     pub timings_per_token: Option<bool>,
 }
 
-/// Sampling and generation options. `None` keeps the server default.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, clap::Args)]
 pub struct RequestOptions {
     #[arg(long)]
@@ -297,12 +296,12 @@ pub struct Timings {
     pub cache_n: u32,
     pub predicted_ms: f32,
     pub predicted_n: u32,
-    pub predicted_per_second: f32,
-    pub predicted_per_token_ms: f32,
+    pub predicted_per_second: Option<f32>,
+    pub predicted_per_token_ms: Option<f32>,
     pub prompt_ms: f32,
     pub prompt_n: u32,
-    pub prompt_per_second: f32,
-    pub prompt_per_token_ms: f32,
+    pub prompt_per_second: Option<f32>,
+    pub prompt_per_token_ms: Option<f32>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
