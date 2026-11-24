@@ -5,7 +5,8 @@ use std::time::Duration;
 use anyhow::anyhow;
 use chrono::{DateTime, Utc};
 use futures_util::{Stream, StreamExt};
-use reqwest::{Client, IntoUrl, Response, Url};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::{Client, ClientBuilder, IntoUrl, Response, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -418,11 +419,27 @@ impl LlamaCppClient {
         if !url.path().ends_with('/') {
             url.set_path(&format!("{}/", url.path()));
         }
-        let http_client = Client::builder()
+        let http_client = Self::http_client_builder().build()?;
+        Ok(Self { url, http_client })
+    }
+
+    pub fn with_api_key(self, api_key: &str) -> anyhow::Result<Self> {
+        let mut value = HeaderValue::from_str(&format!("Bearer {api_key}"))?;
+        value.set_sensitive(true);
+        let headers = HeaderMap::from_iter([(AUTHORIZATION, value)]);
+        let http_client = Self::http_client_builder()
+            .default_headers(headers)
+            .build()?;
+        Ok(Self {
+            url: self.url,
+            http_client,
+        })
+    }
+
+    fn http_client_builder() -> ClientBuilder {
+        Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
-            .build()?;
-        Ok(Self { url, http_client })
     }
 
     pub async fn props(&self) -> anyhow::Result<PropsResponse> {
@@ -487,6 +504,53 @@ impl LlamaCppClient {
 #[cfg(test)]
 mod test {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn request_head(client: LlamaCppClient, listener: TcpListener) -> anyhow::Result<String> {
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut chunk).await?;
+                anyhow::ensure!(n > 0, "connection closed before the headers ended");
+                head.extend_from_slice(&chunk[..n]);
+            }
+            let body = r#"{"object":"list","data":[]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await?;
+            anyhow::Ok(String::from_utf8(head)?.to_ascii_lowercase())
+        });
+        client.models().await?;
+        server.await?
+    }
+
+    #[tokio::test]
+    async fn test_api_key_sends_bearer_header() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let client = LlamaCppClient::new(url.as_str())?.with_api_key("secret-key")?;
+        let head = request_head(client, listener).await?;
+        assert!(
+            head.contains("\r\nauthorization: bearer secret-key\r\n"),
+            "{head}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_no_api_key_sends_no_authorization() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let head = request_head(LlamaCppClient::new(url.as_str())?, listener).await?;
+        assert!(!head.contains("authorization:"), "{head}");
+        Ok(())
+    }
 
     #[test]
     fn test_base_url_keeps_path() -> anyhow::Result<()> {

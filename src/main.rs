@@ -23,6 +23,9 @@ struct Args {
     #[arg(long, default_value = "http://localhost:8100")]
     provider_url: Url,
 
+    #[arg(long, env = "CLANKER_API_KEY", hide_env_values = true)]
+    api_key: Option<String>,
+
     #[command(flatten)]
     options: Options,
 
@@ -77,7 +80,10 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    let client = LlamaCppClient::new(args.provider_url.clone())?;
+    let mut client = LlamaCppClient::new(args.provider_url.clone())?;
+    if let Some(api_key) = &args.api_key {
+        client = client.with_api_key(api_key)?;
+    }
     match args.command {
         Commands::Models => models(client).await?,
         Commands::Props => props(client).await?,
