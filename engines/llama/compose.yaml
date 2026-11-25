@@ -1,5 +1,5 @@
 # llama.cpp (Vulkan) on the RX 9070 XT, under rootless podman (`podman compose`).
-# Recipes in ../../justfile drive it: serve-llama-daisyrose.
+# Recipes in ../../justfile drive it: serve-llama-daisyrose, serve-llama-bonsai.
 name: clanker-llama
 
 x-llama: &llama
@@ -33,4 +33,26 @@ services:
       -fa on --jinja --no-mmproj
       -np 1
       --spec-type draft-mtp --spec-draft-n-max 2
+      --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.00
+
+  # Ternary Bonsai 2.5 27B: PrismML's ternary Qwen3.8-27B (1.76 bits a weight), tuned for agents,
+  # in llama.cpp's Q2_0 slot with its MTP head. Stock llama.cpp runs Q2_0 from b11556, which added
+  # the Hadamard activation transform the weights need (the Vulkan backend runs it as fwht).
+  # PrismML's smaller PTQ1_0 and PQ2_0 files need its fork, which has CUDA and Metal kernels only.
+  # The 7.9 GB file leaves room for a 131K context with a q8_0 KV cache. Drafting: PrismML's preset
+  # for consumer GPUs (up to 3 drafts, no cut-off). Sampling: the Qwen3.8 card's thinking mode.
+  bonsai:
+    <<: *llama
+    container_name: clanker-llama-bonsai
+    volumes:
+      - ${HF_HOME:-${HOME}/.cache/huggingface}:/root/.cache/huggingface
+    command: >-
+      -hf prism-ml/Ternary-Bonsai-2.5-27B-GGUF
+      -hff Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf
+      -dev Vulkan0
+      -ngl 99 -c 131072
+      --cache-type-k q8_0 --cache-type-v q8_0
+      -fa on --jinja --no-mmproj
+      -np 1
+      --spec-type draft-mtp --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-draft-p-min 0
       --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.00

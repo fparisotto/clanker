@@ -22,12 +22,13 @@ RX 9070 XT 16 GB, Ryzen 9 9950X, 64 GB RAM. Prefill on the long prompt; decode a
 | Strata, ROCm | Inkling-2-Mini | UD-Q4_K_XL (17.6 GB) | 483 tok/s | 22 tok/s | 27 to 32 tok/s | 131K | `vram-experts-gb=9.5`; Strata's plan: 447 / 15 / 17 to 18 |
 | llama.cpp, Vulkan | Inkling-2-Mini | UD-IQ3_XXS (11.7 GB) | 253 tok/s | 37 tok/s | not measured | 131K | recipe removed: the other Inkling setups beat it |
 | llama.cpp, Vulkan | Inkling-2-Mini | UD-Q4_K_XL (17.6 GB) | 263 tok/s | 19 tok/s | 19 to 21 tok/s | 131K | experts of 8 layers on the CPU |
+| llama.cpp, Vulkan | Ternary Bonsai 2.5 27B (Qwen3.8-27B, ternary), dense | Q2_0 + MTP head (7.9 GB) | 1,030 tok/s | 65 tok/s | 75 to 86 tok/s | 131K | `serve-llama-bonsai`; all on the GPU, 14.2 GB of VRAM in use |
 | llama.cpp, Vulkan | DaisyRose 27B, dense | IQ3_XXS (12.2 GB) | 804 tok/s | 48 tok/s | 57 to 69 tok/s | 128.5K | `serve-llama-daisyrose`; MTP drafter |
 | llama.cpp, Vulkan, Nix build 12359 | DaisyRose 27B, dense | IQ3_XXS | 790 tok/s | 49 tok/s | 55 to 61 tok/s | 119K | |
 | llama.cpp, ROCm | DaisyRose 27B, dense | IQ3_XXS | 999 tok/s | 38 tok/s | 48 to 57 tok/s | 107K | `-fitt 2048` |
 
-(1) Another benchmark script, with a 32.5K-token prompt. The other rows: the same output format and
-formulas, other prompt texts, long prompt 36.2K tokens (41.9K with the Inkling tokenizer).
+(1) Another benchmark script, with a 32.5K-token prompt. The other rows: `bench/` (its README has
+the prompts and formulas), long prompt 36.2K tokens (41.9K with the Inkling tokenizer).
 
 ## Quality of the models and quants
 
@@ -42,6 +43,7 @@ Model level, full precision:
 | Swift 1.5 | - | - | - | - | UkisAI: "accuracy loss <1% vs base", 63.4% fewer thinking tokens |
 | Qwen3.8-27B | 20 (xhigh), 17 (medium) | 42.2 | 61.7 | 90.3 | Qwen model card |
 | DaisyRose 27B (Qwen3.8-27B + RL) | - | 46.2 | - | - | RadixArk's own runs |
+| Ternary Bonsai 2.5 27B | - | 27.0 (FP16 base: 30.1) | - | - | PrismML's own runs; its DeepSWE setup scores the base lower than Qwen's card |
 | Inkling-2-Mini | 20.1 | 48.2 | - | - | Thinking Machines; the index through write-ups of Artificial Analysis |
 
 Quant level, distance to the full model:
@@ -51,6 +53,7 @@ Quant level, distance to the full model:
 | strata, Flash-Next | ISTA IQ3_XXS | 99.4% of the BF16 task average (AIME25 100.0 = BF16, GPQA-D 91.4 against 91.9, LCB v6 86.3 against 87.4); Strata's next-token test: 84.5% same top token as Q8_0, KL 0.202 | ISTA-DASLab, against BF16 |
 | strata, Swift 1.5 | IQ3_XXS | KLD 0.119 code, 0.116 prose | UkisAI, against Swift BF16, 512-token context |
 | radiance, Qwen3.8-27B | IQ3R-S-V4 | KL 0.022, 94.8% same top token | radiance leaderboard, against BF16 |
+| llama.cpp, Bonsai 2.5 | ternary, 1.76 bits a weight (Q2_0 slot) | SWE-bench Verified 75.6 (FP16 80.6, GSQ-RCO IQ3_XXS 73.2); tool calling 77.2 (FP16 77.7); 16 general benchmarks 82.1 (FP16 84.3, IQ3_XXS 81.7) | PrismML, against Qwen3.8-27B FP16 |
 | llama.cpp, DaisyRose | bartowski IQ3_XXS | not published (Q3_K_M 0.057, IQ2_XXS 0.28 KLD) | bartowski |
 | Maya, Inkling | UD-Q4_K_XL | 98.0% same top token, KLD 0.011 | Unsloth, against UD-Q8_K_XL |
 | strata or llama.cpp, Inkling | UD-IQ3_XXS | 94.7%, KLD 0.027 | Unsloth, against UD-Q8_K_XL |
@@ -59,8 +62,9 @@ Quant level, distance to the full model:
 
 - Flash-Next and its Swift fine-tune are the strongest models here; the IQ3_XXS quant keeps about 99%
   of the benchmark scores although its next-token agreement is low.
-- Inkling-2-Mini, Qwen3.8-27B and DaisyRose are about one level below, close to each other; Inkling
-  and DaisyRose lead on agentic coding.
+- Inkling-2-Mini, Qwen3.8-27B, DaisyRose and Bonsai 2.5 are about one level below, close to each
+  other; Inkling and DaisyRose lead on agentic coding. Bonsai 2.5 is a compressed Qwen3.8-27B that
+  PrismML measures above a 3-bit quant of it, at 1.76 bits a weight.
 
 ## Speed reference (display on the dGPU)
 
@@ -79,8 +83,8 @@ Medians of 3 runs, 1,024 generated tokens:
 The engines serve different models: llama.cpp serves the DaisyRose fine-tune, radiance serves
 stock Qwen3.8-27B, strata serves Qwen3.8-Flash-Next and its Swift 1.5 fine-tune (MoE, experts in RAM).
 
-The strata rows come from a second script with the same output format and formulas, on other
-prompt texts: the long prompt has 36.2K tokens; the other rows use a 32.5K-token prompt.
+The strata rows come from `bench/`, with the same output format and formulas on other prompt texts:
+the long prompt has 36.2K tokens; the other rows use a 32.5K-token prompt.
 On the short prompts, the strata time to first token is 0.4 to 0.6 s (radiance: 0.11 s). Results:
 `~/.local/state/clanker-bench/*-strata*.jsonl`. No amdgpu reset or fault in the kernel log during
 the runs.

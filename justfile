@@ -18,6 +18,10 @@ default:
 serve-llama-daisyrose:
   podman compose -f engines/llama/compose.yaml run --rm --service-ports --name clanker-llama-daisyrose daisyrose
 
+# Serve Ternary Bonsai 2.5 27B Q2_0 on llama.cpp (Vulkan).
+serve-llama-bonsai:
+  podman compose -f engines/llama/compose.yaml run --rm --service-ports --name clanker-llama-bonsai bonsai
+
 # Download Qwen3.8-27B IQ3R-S-V4 for radiance and validate radiance.yaml.
 setup-radiance-qwen:
   @just fetch {{hf}}/StillDeadcode/qwen3.8-27b-iqr-v4/resolve/e5f1b3ef70741d705a64a28b852acf3fcefcead7/qwen3.8-27b-iq3r-s-v4.rad \
