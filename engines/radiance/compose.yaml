@@ -1,0 +1,48 @@
+# radiance on the RX 9070 XT, under rootless podman (`podman compose`).
+# Recipes in ../../justfile drive it: serve-radiance-qwen, serve-radiance-inkling; their setup
+# recipes download the model and validate its config. Each model's settings (drafter, KV type,
+# context, placement) are in its config file; diagnose.yaml runs the Qwen model as a benchmark.
+name: clanker-radiance
+
+x-radiance: &radiance
+  image: ${RADIANCE_IMAGE:-docker.io/stilldeadcode/radiance:latest}
+  init: true
+  # The config files bind the server to 127.0.0.1:8100.
+  network_mode: host
+  # Rootless: map the host user into the container, so the server runs as paris8.
+  userns_mode: keep-id
+  # /dev/kfd and /dev/dri/renderD* are mode 0666 on the host, so no group_add.
+  devices:
+    - /dev/kfd
+    - /dev/dri
+  environment:
+    # The discrete card; ROCm also enumerates the Granite Ridge iGPU.
+    ROCR_VISIBLE_DEVICES: ${RADIANCE_GPU:-GPU-2fb62e343c32f604}
+  # The default seccomp profile blocks io_uring and the NUMA calls of the ROCm runtime.
+  security_opt:
+    - seccomp=unconfined
+    - label=disable
+  stop_grace_period: 60s
+
+services:
+  # Qwen3.8-27B IQR-V4 IQ3R-S, the whole model on the GPU.
+  qwen:
+    <<: *radiance
+    container_name: clanker-radiance-qwen
+    volumes:
+      - ${RADIANCE_MODELS:-${HOME}/.local/share/radiance/models}:/models:ro
+      - ./radiance.yaml:/etc/radiance/radiance.yaml:ro
+    command: --config /etc/radiance/radiance.yaml
+
+  # Inkling-2-Mini IQ8R: the most used experts in VRAM, the others in a pinned host pool.
+  inkling:
+    <<: *radiance
+    container_name: clanker-radiance-inkling
+    # Rootless podman cannot raise the limit above the host's hard memlock limit (8 MiB); the GPU
+    # pins go through the KFD driver, which does not count it.
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+    volumes:
+      - ${RADIANCE_MODELS:-${HOME}/.local/share/radiance/models}:/models:ro
+      - ./inkling.yaml:/etc/radiance/inkling.yaml:ro
+    command: --config /etc/radiance/inkling.yaml

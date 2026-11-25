@@ -1,0 +1,60 @@
+# Project Maya (https://github.com/mw00/project-maya) on the RX 9070 XT, under rootless podman
+# (`podman compose`). Recipes in ../../justfile drive it: setup-maya-inkling, serve-maya-inkling.
+#
+# Maya's source tree lives on the host in MAYA_HOME, and Maya's own setup runs in the container: it
+# compiles the engine into the tree's build/ (once, 20 to 40 minutes), installs its Python packages
+# into the tree's .venv, downloads the model into MAYA_HOME/models, and writes its config
+# (maya-<model>.json) next to maya.py. A later setup skips each step that is already done.
+name: clanker-maya
+
+x-maya: &maya
+  build: .
+  image: localhost/clanker-maya-rocm:7.2.1
+  working_dir: /maya/project-maya
+  # Maya's server binds 127.0.0.1:8100 (--port at the setup); host networking keeps it on loopback.
+  network_mode: host
+  # /dev/kfd and /dev/dri/renderD* are mode 0666 on the host, so no group_add.
+  devices:
+    - /dev/kfd
+    - /dev/dri
+  # The engine pins the experts that stay in RAM. Rootless podman cannot raise the limit above the
+  # host's hard memlock limit (8 MiB); the GPU pins go through the KFD driver, which does not count it.
+  ulimits:
+    memlock: { soft: -1, hard: -1 }
+  shm_size: 2gb
+  # The default seccomp profile blocks io_uring and the NUMA calls of the ROCm runtime.
+  security_opt:
+    - seccomp=unconfined
+    - label=disable
+  volumes:
+    - type: bind
+      source: ${MAYA_HOME:-${HOME}/.local/share/maya}
+      target: /maya
+      bind:
+        create_host_path: true
+
+services:
+  # Clones Maya at a release tag, then runs its setup for Inkling-2-Mini: unsloth's UD-Q4_K_XL GGUF
+  # (17.6 GB) and the engine maya-ik2. On a card under 24 GB, Maya's "offload path" keeps the most
+  # used experts in VRAM (its profile counts the looped layers three times) and pins the others in
+  # RAM; the GPU copies a missing expert itself. Maya lists RX 7000 / 9000 cards as built, not run.
+  # Maya recommends 32K for a 16 GB card; 131072 matches the other engines, with its FP8 KV cache
+  # (2 GB) taken from the experts' VRAM.
+  setup-inkling:
+    <<: *maya
+    entrypoint: ["bash", "-euc"]
+    command:
+      - |
+        tag=v1.1.78
+        [ -d .git ] || git clone https://github.com/mw00/project-maya.git .
+        git fetch --tags --quiet && git -c advice.detachedHead=false checkout --quiet "$$tag"
+        ./maya.sh --setup --backend hip --model inkling-2-mini --models-dir /maya/models \
+          --context 131072 --port 8100 --yes --download-model --plain --no-start
+
+  # Starts the server with the config of setup-inkling.
+  inkling:
+    <<: *maya
+    container_name: clanker-maya-inkling
+    entrypoint: ["./maya.sh"]
+    command: ["--plain"]
+    stop_grace_period: 1m

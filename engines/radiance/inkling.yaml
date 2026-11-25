@@ -1,0 +1,36 @@
+# radiance server configuration for Inkling-2-Mini, mounted read-only at /etc/radiance/inkling.yaml
+# by compose.yaml (service inkling).
+#
+# Without an API key, radiance answers loopback callers only.
+server:
+  host: 127.0.0.1
+  port: 8100
+memory:
+  # The display is on this card: leave room for the desktop.
+  gpu-headroom-mib: 1024
+models:
+  # Inkling-2-Mini IQ8R (26.1 GiB file): every routed expert, the attention and the head as int8 in
+  # the Hadamard domain, with Inkling's DSpark drafter and the vision tower. Against the release's
+  # own NVFP4 / MXFP8 weights: mean KL 0.0042, top-1 agreement 98.2% (its model card).
+  # Needs a radiance release after 2.2.0: 2.2.0 has no inkling2 architecture plugin and stops with
+  # "no architecture plugin claims 'inkling2'".
+  inkling-2-mini:
+    model: /models/inkling-2-mini-iq8r.rad
+    tp: 1
+    max-num-seqs: 1
+    max-model-len: 131072
+    kv-cache-dtype: i8
+    # The model does not fit in 16 GB: the most used experts stay in VRAM, the others in a pinned
+    # host pool (about 15 GiB of them, plus room).
+    placement: expert_tiered
+    host-pool-mib: 20480
+    # Text only: no vision tower in VRAM and no media buffers. Image inputs are refused.
+    mm-max-patches: 0
+    # The model card's drafter setting: up to 7 drafts, each sequence's window following its
+    # acceptance and the step cost.
+    num-speculative-tokens: 7
+    draft-window: adaptive
+    # The model card's sampling: temperature 1.0, no truncation.
+    temp: 1.0
+    top-p: 1.0
+    min-p: 0.0

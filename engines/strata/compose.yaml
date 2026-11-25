@@ -1,0 +1,54 @@
+# Strata on the RX 9070 XT, under rootless podman (`podman compose`).
+# The serve-strata-swift recipe in ../../justfile drives it.
+# The models, the prepared packs, the preset and the logs live in STRATA_DATA. The setup-strata-swift
+# recipe downloads the model files and writes Strata's finish marker (<file>.done, "sha256 <hash>"),
+# so Strata only checks them. Their revisions and hashes come from Strata's terminal/setup.py
+# (HF_REVISIONS, SWIFT_FILES): check them again after a change of the image tag.
+name: clanker-strata
+
+x-strata: &strata
+  image: ${STRATA_IMAGE:-ghcr.io/niko1221/strata:0.2.21-rocm-gfx120x}
+  # The server listens on every address inside the container, so the port is bound to loopback here.
+  ports:
+    - "127.0.0.1:${STRATA_PORT:-8100}:8080"
+  # /dev/kfd and /dev/dri/renderD* are mode 0666 on the host, so no group_add.
+  devices:
+    - /dev/kfd
+    - /dev/dri
+  # Rootless podman cannot raise the limit above the host's hard memlock limit (8 MiB). The engine's
+  # mlock calls are best effort: tables it cannot lock stay in RAM as reclaimable pages.
+  ulimits:
+    memlock: { soft: -1, hard: -1 }
+  shm_size: 2gb
+  # The default seccomp profile blocks io_uring and the NUMA calls of the ROCm runtime.
+  security_opt:
+    - seccomp=unconfined
+    - label=disable
+  volumes:
+    - ${STRATA_DATA:-${HOME}/.local/share/strata-docker}:/data
+  stop_grace_period: 2m
+
+x-env: &env
+  # The discrete card; ROCm also enumerates the Granite Ridge iGPU.
+  ROCR_VISIBLE_DEVICES: ${STRATA_GPU:-GPU-2fb62e343c32f604}
+  CONTEXT: 128k
+  VISION: "off"
+  PARALLEL: "1"
+  TUNE: skip
+  # Strata requires a key once it listens beyond loopback, as it does inside the container.
+  API_KEY: ${CLANKER_API_KEY:?set CLANKER_API_KEY in the justfile}
+
+services:
+  # Swift 1.5, UkisAI's fine-tune of Qwen3.8-Flash-Next (MoE): it thinks 40 to 60% shorter on code
+  # than the original. The experts live in RAM (about 43 GB); the card caches the most used ones,
+  # and 15 CPU workers, one per physical core, compute the rest. MTP drafter, int8 KV: 32K tokens of
+  # each layer in VRAM, the rest in pinned RAM.
+  swift:
+    <<: *strata
+    container_name: clanker-strata-swift
+    environment:
+      <<: *env
+      FAMILY: swift
+      MODEL: IQ3_XXS
+      KV: int8
+      DRAFTING: auto
