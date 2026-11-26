@@ -283,11 +283,19 @@ async fn run_turn(
         let state = state.clone();
         async move { agent::execute(state, &client, tx).await }
     });
-    render(rx, ui).await?;
+    let last = render(rx, ui).await?;
     match response.await {
-        Ok(result) => result.context("Fail to execute agent call"),
+        Ok(result) => result.context("Fail to execute agent call")?,
         Err(err) => anyhow::bail!("Join error: {err:?}"),
     }
+    // The ledger is complete here: the channel closed when execute returned.
+    if ui.show_summary()
+        && let Some(call) = last
+    {
+        let ledger = state.lock().await.tokens();
+        println!("{}", ui.token_report(&ledger, Some(&call)));
+    }
+    Ok(())
 }
 
 async fn new_state(

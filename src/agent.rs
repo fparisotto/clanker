@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -72,11 +72,85 @@ pub enum Output {
         success: bool,
         output: String,
     },
-    Summary {
-        usage: Usage,
-        timings: Timings,
-    },
+    Summary(LastCall),
     Compaction(CompactionReport),
+}
+
+/// One finished model call, with the numbers the server reported.
+#[derive(Debug, Clone, Serialize)]
+pub struct LastCall {
+    pub reason: TokenReason,
+    pub usage: Usage,
+    /// `None` for calls that do not stream: the summarizer uses `chat_sync`.
+    pub timings: Option<Timings>,
+    pub finish_reason: Option<String>,
+}
+
+/// Why the tokens were spent. One variant per model call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TokenReason {
+    Agent,
+    Compaction,
+}
+
+/// Sum of the server-reported usage of every call of one reason.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct TokenRow {
+    pub calls: u32,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub cached_tokens: u64,
+    /// `None` when any call in this row came from an engine that does not
+    /// report the split. Never an estimate.
+    pub reasoning_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TokenLedger {
+    rows: BTreeMap<TokenReason, TokenRow>,
+}
+
+impl TokenLedger {
+    /// Add one finished call. Numbers come from the server, this only sums.
+    pub fn record(&mut self, reason: TokenReason, usage: &Usage) {
+        let row = self.rows.entry(reason).or_default();
+        row.calls += 1;
+        row.prompt_tokens += usage.prompt_tokens;
+        row.completion_tokens += usage.completion_tokens;
+        row.total_tokens += usage
+            .total_tokens
+            .max(usage.prompt_tokens + usage.completion_tokens);
+        row.cached_tokens += usage.cached_tokens().unwrap_or_default();
+        row.reasoning_tokens = match (row.reasoning_tokens, usage.reasoning_tokens()) {
+            (Some(sum), Some(tokens)) => Some(sum + tokens),
+            // The first call of the row decides whether the row has a split.
+            (None, tokens) if row.calls == 1 => tokens,
+            _ => None,
+        };
+    }
+
+    pub fn row(&self, reason: TokenReason) -> TokenRow {
+        self.rows.get(&reason).copied().unwrap_or_default()
+    }
+
+    pub fn totals(&self) -> TokenRow {
+        let mut total = TokenRow::default();
+        for row in self.rows.values() {
+            total.calls += row.calls;
+            total.prompt_tokens += row.prompt_tokens;
+            total.completion_tokens += row.completion_tokens;
+            total.total_tokens += row.total_tokens;
+            total.cached_tokens += row.cached_tokens;
+            total.reasoning_tokens = match (total.reasoning_tokens, row.reasoning_tokens) {
+                (Some(sum), Some(tokens)) => Some(sum + tokens),
+                (None, tokens) if total.calls == row.calls => tokens,
+                _ => None,
+            };
+        }
+        total
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -115,6 +189,7 @@ pub struct AgentState {
     options: RequestOptions,
     compaction: CompactionSettings,
     last_usage: Option<(usize, usize)>,
+    tokens: TokenLedger,
     summary: Option<String>,
     file_ops: FileOps,
 }
@@ -136,6 +211,7 @@ impl AgentState {
             options,
             compaction,
             last_usage: None,
+            tokens: TokenLedger::default(),
             summary: None,
             file_ops: FileOps::default(),
         }
@@ -162,6 +238,16 @@ impl AgentState {
             usize::try_from(tokens).unwrap_or(usize::MAX),
             self.history.len(),
         ));
+    }
+
+    /// Session token accounting, separate from `record_usage`, which only
+    /// sizes the context for compaction.
+    fn record_tokens(&mut self, reason: TokenReason, usage: &Usage) {
+        self.tokens.record(reason, usage);
+    }
+
+    pub fn tokens(&self) -> TokenLedger {
+        self.tokens.clone()
     }
 
     fn plan_compaction(&self) -> Option<CompactionPlan> {
@@ -196,6 +282,9 @@ impl AgentState {
         self.history.extend(kept);
         self.summary = Some(summary.text);
         self.last_usage = None;
+        if let Some(usage) = &summary.usage {
+            self.record_tokens(TokenReason::Compaction, usage);
+        }
         Ok(CompactionReport {
             tokens_before: plan.tokens_before,
             tokens_after: self.context_tokens(),
@@ -326,9 +415,15 @@ pub async fn execute(
             &state.lock().await.history().collect::<Vec<_>>()
         );
 
-        let response = inner_execute(client, request, &event_sender)
+        let response = inner_execute(client, request, TokenReason::Agent, &event_sender)
             .await
             .context("Response error")?;
+
+        // Record before the bail below: a turn cut off by the token limit
+        // still spent the tokens it is charged for.
+        if let Some(usage) = &response.usage {
+            state.lock().await.record_tokens(TokenReason::Agent, usage);
+        }
 
         if response.finish_reason.as_deref() == Some("length") {
             anyhow::bail!(
@@ -395,6 +490,7 @@ pub async fn execute(
 async fn inner_execute(
     client: &LlamaCppClient,
     request: ChatRequest,
+    reason: TokenReason,
     event_sender: &Sender<Output>,
 ) -> anyhow::Result<Response> {
     let mut stream = match client.chat_streaming(request).await {
@@ -409,6 +505,7 @@ async fn inner_execute(
     let mut accumulated_reasoning = String::new();
     let mut finish_reason = None;
     let mut usage = None;
+    let mut timings = None;
 
     while let Some(chunk_result) = stream.next().await {
         match chunk_result {
@@ -455,10 +552,8 @@ async fn inner_execute(
                 if let Some(chunk_usage) = &response.usage {
                     usage = Some(chunk_usage.clone());
                 }
-                if let (Some(usage), Some(timings)) = (response.usage, response.timings) {
-                    event_sender
-                        .send(Output::Summary { usage, timings })
-                        .await?;
+                if let Some(chunk_timings) = &response.timings {
+                    timings = Some(chunk_timings.clone());
                 }
             }
             Err(err) => {
@@ -479,6 +574,19 @@ async fn inner_execute(
             (id, name, args)
         })
         .collect();
+
+    // One report per call, sent after the stream ends so it carries the final
+    // usage, timings and finish reason.
+    if let Some(usage) = &usage {
+        event_sender
+            .send(Output::Summary(LastCall {
+                reason,
+                usage: usage.clone(),
+                timings: timings.clone(),
+                finish_reason: finish_reason.clone(),
+            }))
+            .await?;
+    }
 
     Ok(Response {
         message: accumulated_message,
@@ -557,6 +665,39 @@ mod test {
 
     fn delta(delta: Value, finish_reason: Option<&str>) -> Value {
         json!({"choices": [{"index": 0, "finish_reason": finish_reason, "delta": delta}]})
+    }
+
+    /// Server usage object. `None` reasoning means the engine does not report
+    /// the split, so the key is absent, not zero.
+    fn usage(prompt: u64, completion: u64, reasoning: Option<u64>, cached: u64) -> Value {
+        let mut value = json!({
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": prompt + completion,
+            "prompt_tokens_details": {"cached_tokens": cached},
+        });
+        if let Some(tokens) = reasoning {
+            value["completion_tokens_details"] = json!({"reasoning_tokens": tokens});
+        }
+        value
+    }
+
+    fn usage_chunk(prompt: u64, completion: u64, reasoning: Option<u64>, cached: u64) -> Value {
+        json!({
+            "choices": [],
+            "usage": usage(prompt, completion, reasoning, cached),
+            "timings": {
+                "cache_n": cached,
+                "prompt_n": prompt - cached,
+                "prompt_ms": 100.0,
+                "prompt_per_token_ms": 1.0,
+                "prompt_per_second": 1000.0,
+                "predicted_n": completion,
+                "predicted_ms": 100.0,
+                "predicted_per_token_ms": 1.0,
+                "predicted_per_second": 1000.0,
+            },
+        })
     }
 
     fn new_state(root_dir: &Path, policy: ToolPolicy) -> Arc<Mutex<AgentState>> {
@@ -697,6 +838,7 @@ mod test {
                 None,
             ),
             delta(json!({}), Some("length")),
+            usage_chunk(500, 30, Some(10), 100),
         ]);
         let (url, server) = fake_server(vec![body]).await?;
 
@@ -708,14 +850,19 @@ mod test {
             .expect_err("cut off");
         assert!(err.to_string().contains("finish_reason: length"), "{err}");
         assert_eq!(state.lock().await.history().count(), 2);
+        let agent = state.lock().await.tokens().row(TokenReason::Agent);
+        assert_eq!(
+            (agent.calls, agent.prompt_tokens, agent.completion_tokens),
+            (1, 500, 30)
+        );
         assert!(!tokio::fs::try_exists(&target).await?);
         server.await??;
         Ok(())
     }
 
-    fn summary_body(text: &str) -> String {
+    fn summary_body(text: &str, usage: Value) -> String {
         json!({"choices": [{"index": 0, "finish_reason": "stop",
-            "message": {"role": "assistant", "content": text}}]})
+            "message": {"role": "assistant", "content": text}}], "usage": usage})
         .to_string()
     }
 
@@ -773,8 +920,13 @@ mod test {
         let reply = sse(&[
             delta(json!({"content": "done"}), None),
             delta(json!({}), Some("stop")),
+            usage_chunk(1200, 40, Some(15), 1000),
         ]);
-        let (url, server) = fake_server(vec![summary_body("## Goal\nfirst"), reply]).await?;
+        let (url, server) = fake_server(vec![
+            summary_body("## Goal\nfirst", usage(900, 60, Some(20), 0)),
+            reply,
+        ])
+        .await?;
         let client = LlamaCppClient::new(url.as_str())?;
         let (tx, mut rx) = mpsc::channel(100);
         execute(state.clone(), &client, tx).await?;
@@ -816,6 +968,40 @@ mod test {
         assert_eq!(reports[0].summarized_messages, 2);
         assert_eq!(reports[0].tokens_before, 902);
         assert!(reports[0].tokens_after < 300, "{}", reports[0].tokens_after);
+
+        let tokens = state.lock().await.tokens();
+        let agent = tokens.row(TokenReason::Agent);
+        assert_eq!(
+            (
+                agent.calls,
+                agent.prompt_tokens,
+                agent.completion_tokens,
+                agent.cached_tokens,
+                agent.reasoning_tokens
+            ),
+            (1, 1200, 40, 1000, Some(15))
+        );
+        let compaction = tokens.row(TokenReason::Compaction);
+        assert_eq!(
+            (
+                compaction.calls,
+                compaction.prompt_tokens,
+                compaction.completion_tokens,
+                compaction.reasoning_tokens
+            ),
+            (1, 900, 60, Some(20))
+        );
+        let totals = tokens.totals();
+        assert_eq!(
+            (
+                totals.calls,
+                totals.prompt_tokens,
+                totals.completion_tokens,
+                totals.total_tokens,
+                totals.reasoning_tokens
+            ),
+            (2, 2100, 100, 2200, Some(35))
+        );
         Ok(())
     }
 
@@ -834,8 +1020,8 @@ mod test {
         let state = Mutex::new(state);
 
         let (url, server) = fake_server(vec![
-            summary_body("## Goal\nfirst"),
-            summary_body("## Goal\nsecond"),
+            summary_body("## Goal\nfirst", usage(100, 10, Some(4), 0)),
+            summary_body("## Goal\nsecond", usage(120, 12, Some(6), 0)),
         ])
         .await?;
         let client = LlamaCppClient::new(url.as_str())?;
@@ -883,10 +1069,108 @@ mod test {
             prompt_tokens: 90,
             total_tokens: 100,
             prompt_tokens_details: Default::default(),
+            completion_tokens_details: Default::default(),
             extra: Default::default(),
         });
         state.push_message(ChatMessage::tool_answer("id", "x".repeat(40)));
         assert_eq!(state.context_tokens(), 100 + 10);
+    }
+
+    /// The same server numbers as a parsed `Usage`, so the ledger tests read
+    /// the deserialization path.
+    fn server_usage(prompt: u64, completion: u64, reasoning: Option<u64>, cached: u64) -> Usage {
+        serde_json::from_value(usage(prompt, completion, reasoning, cached)).expect("usage")
+    }
+
+    #[test]
+    fn test_token_ledger_record_and_totals() {
+        let mut ledger = TokenLedger::default();
+        ledger.record(TokenReason::Agent, &server_usage(100, 20, Some(15), 80));
+        ledger.record(TokenReason::Agent, &server_usage(200, 30, Some(25), 150));
+        ledger.record(TokenReason::Compaction, &server_usage(50, 5, Some(2), 0));
+
+        let agent = ledger.row(TokenReason::Agent);
+        assert_eq!(
+            (
+                agent.calls,
+                agent.prompt_tokens,
+                agent.completion_tokens,
+                agent.cached_tokens,
+                agent.reasoning_tokens
+            ),
+            (2, 300, 50, 230, Some(40))
+        );
+        assert_eq!(agent.total_tokens, 350);
+        assert_eq!(ledger.row(TokenReason::Compaction).calls, 1);
+
+        let totals = ledger.totals();
+        assert_eq!(
+            (
+                totals.calls,
+                totals.prompt_tokens,
+                totals.completion_tokens,
+                totals.total_tokens,
+                totals.cached_tokens,
+                totals.reasoning_tokens
+            ),
+            (3, 350, 55, 405, 230, Some(42))
+        );
+        assert_eq!(TokenLedger::default().totals(), TokenRow::default());
+    }
+
+    #[test]
+    fn test_token_ledger_reasoning_stays_none_without_the_split() {
+        // A row that has seen a call without the split never reports one.
+        let mut ledger = TokenLedger::default();
+        ledger.record(TokenReason::Agent, &server_usage(100, 20, Some(15), 0));
+        ledger.record(TokenReason::Agent, &server_usage(100, 20, None, 0));
+        assert_eq!(ledger.row(TokenReason::Agent).reasoning_tokens, None);
+
+        let mut ledger = TokenLedger::default();
+        ledger.record(TokenReason::Agent, &server_usage(100, 20, None, 0));
+        ledger.record(TokenReason::Agent, &server_usage(100, 20, Some(15), 0));
+        assert_eq!(ledger.row(TokenReason::Agent).reasoning_tokens, None);
+        assert_eq!(ledger.totals().reasoning_tokens, None);
+        // The sums of the numbers the server did report are unaffected.
+        assert_eq!(ledger.row(TokenReason::Agent).completion_tokens, 40);
+    }
+
+    #[test]
+    fn test_token_ledger_total_tokens_fallback() {
+        let mut ledger = TokenLedger::default();
+        ledger.record(
+            TokenReason::Agent,
+            &Usage {
+                completion_tokens: 7,
+                prompt_tokens: 11,
+                total_tokens: 0,
+                prompt_tokens_details: Default::default(),
+                completion_tokens_details: Default::default(),
+                extra: Default::default(),
+            },
+        );
+        let row = ledger.row(TokenReason::Agent);
+        assert_eq!(
+            (row.total_tokens, row.cached_tokens, row.reasoning_tokens),
+            (18, 0, None)
+        );
+    }
+
+    #[test]
+    fn test_state_serializes_token_ledger() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let mut state = small_state(tempdir.path(), ToolPolicy::ReadWrite);
+        state.record_tokens(TokenReason::Agent, &server_usage(100, 20, Some(15), 80));
+        state.record_tokens(TokenReason::Compaction, &server_usage(50, 5, Some(2), 0));
+        let dump = serde_json::to_value(&state)?;
+        let rows = dump
+            .get("tokens")
+            .and_then(|tokens| tokens.get("rows"))
+            .expect("tokens.rows");
+        assert_eq!(rows["agent"]["calls"], json!(1));
+        assert_eq!(rows["agent"]["reasoning_tokens"], json!(15));
+        assert_eq!(rows["compaction"]["prompt_tokens"], json!(50));
+        Ok(())
     }
 
     #[tokio::test]

@@ -303,6 +303,12 @@ pub struct Timings {
     pub prompt_n: u32,
     pub prompt_per_second: Option<f32>,
     pub prompt_per_token_ms: Option<f32>,
+    /// Speculative decoding: draft tokens proposed by the model.
+    #[serde(default)]
+    pub draft_n: Option<u32>,
+    /// Speculative decoding: draft tokens the model accepted.
+    #[serde(default)]
+    pub draft_n_accepted: Option<u32>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -314,8 +320,28 @@ pub struct Usage {
     pub total_tokens: u64,
     #[serde(default)]
     pub prompt_tokens_details: BTreeMap<String, Value>,
+    /// Engines report this only when they split the output. llama.cpp does not,
+    /// Strata reports `{"reasoning_tokens": n}`.
+    #[serde(default)]
+    pub completion_tokens_details: BTreeMap<String, Value>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+fn detail_u64(details: &BTreeMap<String, Value>, key: &str) -> Option<u64> {
+    details.get(key).and_then(Value::as_u64)
+}
+
+impl Usage {
+    /// Reasoning tokens inside `completion_tokens`, `None` when the engine
+    /// does not report the split. Never an estimate.
+    pub fn reasoning_tokens(&self) -> Option<u64> {
+        detail_u64(&self.completion_tokens_details, "reasoning_tokens")
+    }
+
+    pub fn cached_tokens(&self) -> Option<u64> {
+        detail_u64(&self.prompt_tokens_details, "cached_tokens")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -587,6 +613,43 @@ mod test {
         for line in ["", ": keep-alive", "data: [DONE]", "data: not json"] {
             assert!(parse_sse_line(line).is_none(), "{line}");
         }
+    }
+
+    #[test]
+    fn test_parse_usage_with_completion_details() {
+        // Captured from the Strata 0.2.21 server.
+        let line = r#"data: {"choices":[],"usage":{"prompt_tokens":54,"completion_tokens":8,
+            "total_tokens":62,"prompt_tokens_details":{"cached_tokens":0},
+            "completion_tokens_details":{"reasoning_tokens":8}},
+            "timings":{"cache_n":49,"prompt_n":5,"prompt_ms":116.9,"prompt_per_token_ms":23.38,
+            "prompt_per_second":42.8,"predicted_n":8,"predicted_ms":98.3,
+            "predicted_per_token_ms":12.287,"predicted_per_second":81.4,
+            "draft_n":6,"draft_n_accepted":5}}"#;
+        let response = parse_sse_line(line).expect("chunk").expect("ok");
+        let usage = response.usage.expect("usage");
+        assert_eq!(usage.reasoning_tokens(), Some(8));
+        assert_eq!(usage.cached_tokens(), Some(0));
+        let timings = response.timings.expect("timings");
+        assert_eq!(
+            (timings.draft_n, timings.draft_n_accepted),
+            (Some(6), Some(5))
+        );
+    }
+
+    #[test]
+    fn test_parse_usage_without_completion_details() {
+        // Captured from the llama.cpp build 12679 server.
+        let line = r#"data: {"choices":[],"usage":{"completion_tokens":771,"prompt_tokens":42923,
+            "total_tokens":43694,"prompt_tokens_details":{"cached_tokens":42858}},
+            "timings":{"cache_n":42858,"prompt_n":65,"prompt_ms":100.0,
+            "prompt_per_token_ms":1.5,"prompt_per_second":650.0,"predicted_n":771,
+            "predicted_ms":1000.0,"predicted_per_token_ms":1.3,"predicted_per_second":770.0}}"#;
+        let response = parse_sse_line(line).expect("chunk").expect("ok");
+        let usage = response.usage.expect("usage");
+        assert_eq!(usage.reasoning_tokens(), None);
+        assert_eq!(usage.cached_tokens(), Some(42858));
+        let timings = response.timings.expect("timings");
+        assert_eq!((timings.draft_n, timings.draft_n_accepted), (None, None));
     }
 
     #[test]

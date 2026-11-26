@@ -2,8 +2,9 @@ use std::io::{self, IsTerminal, Write};
 
 use serde_json::Value;
 use tokio::sync::mpsc::Receiver;
+use tracing::debug;
 
-use crate::agent::{CompactionReport, Output};
+use crate::agent::{CompactionReport, LastCall, Output, TokenLedger, TokenReason, TokenRow};
 
 const RESET: &str = "\x1b[0m";
 const CLEAR_LINE: &str = "\r\x1b[2K";
@@ -39,11 +40,7 @@ impl Ui {
     }
 
     fn paint(&self, style: &str, text: &str) -> String {
-        if self.ansi {
-            format!("\x1b[{style}m{text}{RESET}")
-        } else {
-            text.to_owned()
-        }
+        paint(self.ansi, style, text)
     }
 
     pub fn prompt(&self, tokens: usize, window: usize) -> String {
@@ -72,15 +69,104 @@ impl Ui {
     }
 
     pub fn compaction(&self, report: &CompactionReport) -> String {
+        let usage = report
+            .usage
+            .as_ref()
+            .map(|usage| {
+                format!(
+                    " · summarizer in {} out {}",
+                    fmt_tokens(usage.prompt_tokens),
+                    fmt_tokens(usage.completion_tokens)
+                )
+            })
+            .unwrap_or_default();
         self.paint(
             YELLOW,
             &format!(
-                "◆ compacted {} messages · {:.1}k → {:.1}k tokens",
+                "◆ compacted {} messages · ~{:.1}k → ~{:.1}k tokens{usage}",
                 report.summarized_messages,
                 report.tokens_before as f64 / 1000.0,
                 report.tokens_after as f64 / 1000.0
             ),
         )
+    }
+
+    /// One model call, with the numbers the server reported for it.
+    pub fn token_call(&self, call: &LastCall) -> String {
+        let (marker, label) = match call.reason {
+            TokenReason::Agent => (paint(self.ansi, CYAN, "●"), "agent"),
+            TokenReason::Compaction => (paint(self.ansi, YELLOW, "◆"), "compact"),
+        };
+        format!("{marker} {label} · {}", self.call_parts(call).join(" · "))
+    }
+
+    /// Session totals and the last call. `AgentState` owns the numbers, this
+    /// only formats them.
+    pub fn token_report(&self, ledger: &TokenLedger, last: Option<&LastCall>) -> String {
+        let totals = ledger.totals();
+        let mut lines = vec![format!(
+            "{} session · in {} · out {} · total {}",
+            paint(self.ansi, DIM, "◆"),
+            fmt_tokens(totals.prompt_tokens),
+            fmt_tokens(totals.completion_tokens),
+            fmt_tokens(totals.total_tokens),
+        )];
+        for (reason, label) in [
+            (TokenReason::Agent, "agent"),
+            (TokenReason::Compaction, "compaction"),
+        ] {
+            let row = ledger.row(reason);
+            if row.calls == 0 {
+                continue;
+            }
+            lines.push(format!("  {:<11}{}", label, row_parts(row).join(" · ")));
+        }
+        if let Some(call) = last {
+            lines.push(format!(
+                "{} last · {}",
+                paint(self.ansi, DIM, "◆"),
+                self.call_parts(call).join(" · ")
+            ));
+        }
+        lines.join("\n")
+    }
+
+    fn call_parts(&self, call: &LastCall) -> Vec<String> {
+        let usage = &call.usage;
+        let mut parts = vec![
+            in_part(usage.prompt_tokens, usage.cached_tokens()),
+            out_part(usage.completion_tokens, usage.reasoning_tokens()),
+        ];
+        match &call.timings {
+            Some(timings) => {
+                if let Some(rate) = timings.prompt_per_second {
+                    parts.push(format!("prefill {} tok/s", fmt_tokens(rate as u64)));
+                }
+                if let Some(rate) = timings.predicted_per_second {
+                    parts.push(format!("decode {:.1} tok/s", rate));
+                }
+                if let (Some(draft), Some(accepted)) = (timings.draft_n, timings.draft_n_accepted) {
+                    parts.push(format!("draft {accepted}/{draft}"));
+                }
+                if let Some(reason) = &call.finish_reason {
+                    parts.push(reason.clone());
+                }
+                parts.push(format!(
+                    "{:.1}s",
+                    (timings.prompt_ms + timings.predicted_ms) / 1000.0
+                ));
+            }
+            None => {
+                if let Some(reason) = &call.finish_reason {
+                    parts.push(reason.clone());
+                }
+            }
+        }
+        parts
+    }
+
+    pub fn show_summary(&self) -> bool {
+        self.show_summary
     }
 
     pub fn notice(&self, text: &str) -> String {
@@ -129,6 +215,64 @@ fn clip(text: &str, max_chars: usize) -> String {
     }
 }
 
+fn paint(ansi: bool, style: &str, text: &str) -> String {
+    if ansi {
+        format!("\x1b[{style}m{text}{RESET}")
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Token counts read as thousands above 1000, like the prompt badge.
+fn fmt_tokens(tokens: u64) -> String {
+    if tokens < 1000 {
+        tokens.to_string()
+    } else {
+        format!("{:.1}k", tokens as f64 / 1000.0)
+    }
+}
+
+fn in_part(prompt_tokens: u64, cached_tokens: Option<u64>) -> String {
+    match cached_tokens {
+        Some(cached_tokens) => {
+            let percent = cached_tokens
+                .checked_mul(100)
+                .and_then(|tokens| tokens.checked_div(prompt_tokens))
+                .unwrap_or(0);
+            format!(
+                "in {} (cache {} {percent}%)",
+                fmt_tokens(prompt_tokens),
+                fmt_tokens(cached_tokens)
+            )
+        }
+        None => format!("in {}", fmt_tokens(prompt_tokens)),
+    }
+}
+
+fn out_part(completion_tokens: u64, reasoning_tokens: Option<u64>) -> String {
+    match reasoning_tokens {
+        Some(reasoning_tokens) => format!(
+            "out {} (reason {} · text {})",
+            fmt_tokens(completion_tokens),
+            fmt_tokens(reasoning_tokens),
+            fmt_tokens(completion_tokens.saturating_sub(reasoning_tokens))
+        ),
+        None => format!("out {} (reason n/a)", fmt_tokens(completion_tokens)),
+    }
+}
+
+fn row_parts(row: TokenRow) -> Vec<String> {
+    let calls = match row.calls {
+        1 => "1 call".to_string(),
+        calls => format!("{calls} calls"),
+    };
+    vec![
+        calls,
+        in_part(row.prompt_tokens, Some(row.cached_tokens)),
+        out_part(row.completion_tokens, row.reasoning_tokens),
+    ]
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Block {
     None,
@@ -143,6 +287,7 @@ struct Renderer {
     block: Block,
     at_line_start: bool,
     wait: Option<&'static str>,
+    last: Option<LastCall>,
 }
 
 impl Renderer {
@@ -216,17 +361,14 @@ impl Renderer {
                 self.write(&format!("{line}\n"))?;
                 self.set_wait("waiting for model")?;
             }
-            Output::Summary { usage, timings } => {
+            Output::Summary(call) => {
+                self.last = Some(call.clone());
+                debug!("model call: {}", serde_json::to_string(&call)?);
                 if self.ui.show_summary {
                     let wait = self.wait;
                     self.begin(Block::Tool)?;
-                    let text = format!(
-                        "usage {}\ntimings {}\n",
-                        serde_json::to_string(&usage)?,
-                        serde_json::to_string(&timings)?
-                    );
-                    let text = self.ui.paint(DIM, &text);
-                    self.write(&text)?;
+                    let line = self.ui.token_call(&call);
+                    self.write(&format!("{line}\n"))?;
                     if let Some(label) = wait {
                         self.set_wait(label)?;
                     }
@@ -238,19 +380,22 @@ impl Renderer {
     }
 }
 
-pub async fn render(mut rx: Receiver<Output>, ui: Ui) -> anyhow::Result<()> {
+pub async fn render(mut rx: Receiver<Output>, ui: Ui) -> anyhow::Result<Option<LastCall>> {
     let mut renderer = Renderer {
         ui,
         out: io::stdout(),
         block: Block::None,
         at_line_start: true,
         wait: None,
+        last: None,
     };
     renderer.set_wait("waiting for model")?;
     renderer.out.flush()?;
     let mut footer = None;
     while let Some(output) = rx.recv().await {
-        if let Output::Summary { timings, .. } = &output {
+        if let Output::Summary(call) = &output
+            && let Some(timings) = &call.timings
+        {
             footer = Some(match timings.predicted_per_second {
                 Some(rate) => format!("⎯ {} tokens · {rate:.1} tok/s", timings.predicted_n),
                 None => format!("⎯ {} tokens", timings.predicted_n),
@@ -267,15 +412,18 @@ pub async fn render(mut rx: Receiver<Output>, ui: Ui) -> anyhow::Result<()> {
         renderer.write(&format!("\n{footer}\n"))?;
     }
     renderer.out.flush()?;
-    Ok(())
+    Ok(renderer.last)
 }
 
 #[cfg(test)]
 mod test {
+    use std::collections::BTreeMap;
+
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
     use super::*;
+    use crate::llamacpp_client::{Timings, Usage};
 
     fn plain() -> Ui {
         Ui {
@@ -325,5 +473,125 @@ mod test {
     fn test_clip() {
         assert_eq!(clip(&"é".repeat(5), 3), "ééé…");
         assert_eq!(clip("abc", 3), "abc");
+    }
+
+    fn usage(prompt: u64, completion: u64, reasoning: Option<u64>, cached: Option<u64>) -> Usage {
+        let mut prompt_details = BTreeMap::new();
+        if let Some(cached) = cached {
+            prompt_details.insert("cached_tokens".to_string(), json!(cached));
+        }
+        let mut completion_details = BTreeMap::new();
+        if let Some(reasoning) = reasoning {
+            completion_details.insert("reasoning_tokens".to_string(), json!(reasoning));
+        }
+        Usage {
+            completion_tokens: completion,
+            prompt_tokens: prompt,
+            total_tokens: prompt + completion,
+            prompt_tokens_details: prompt_details,
+            completion_tokens_details: completion_details,
+            extra: Default::default(),
+        }
+    }
+
+    fn call(
+        reason: TokenReason,
+        usage: Usage,
+        timings: Option<Timings>,
+        finish_reason: Option<&str>,
+    ) -> LastCall {
+        LastCall {
+            reason,
+            usage,
+            timings,
+            finish_reason: finish_reason.map(str::to_string),
+        }
+    }
+
+    fn timings() -> Timings {
+        Timings {
+            cache_n: 42_900,
+            predicted_ms: 100.0,
+            predicted_n: 149,
+            predicted_per_second: Some(63.2),
+            predicted_per_token_ms: Some(15.8),
+            prompt_ms: 1300.0,
+            prompt_n: 800,
+            prompt_per_second: Some(18_800.0),
+            prompt_per_token_ms: Some(1.6),
+            draft_n: Some(6),
+            draft_n_accepted: Some(5),
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn test_token_call() {
+        let ui = plain();
+        let call = call(
+            TokenReason::Agent,
+            usage(43_700, 149, Some(96), Some(42_900)),
+            Some(timings()),
+            Some("tool_calls"),
+        );
+        assert_eq!(
+            ui.token_call(&call),
+            "● agent · in 43.7k (cache 42.9k 98%) · out 149 (reason 96 · text 53) · prefill 18.8k tok/s · decode 63.2 tok/s · draft 5/6 · tool_calls · 1.4s"
+        );
+    }
+
+    #[test]
+    fn test_token_call_without_split_or_timings() {
+        let ui = plain();
+        let call = call(
+            TokenReason::Compaction,
+            usage(500, 50, None, None),
+            None,
+            Some("stop"),
+        );
+        assert_eq!(
+            ui.token_call(&call),
+            "◆ compact · in 500 · out 50 (reason n/a) · stop"
+        );
+    }
+
+    #[test]
+    fn test_token_report() {
+        let ui = plain();
+        let mut ledger = TokenLedger::default();
+        ledger.record(TokenReason::Agent, &usage(1000, 100, Some(60), Some(800)));
+        ledger.record(TokenReason::Agent, &usage(2000, 200, Some(140), Some(1600)));
+        ledger.record(TokenReason::Compaction, &usage(500, 50, Some(20), None));
+        let last = call(
+            TokenReason::Agent,
+            usage(47_700, 822, Some(600), Some(46_700)),
+            Some(Timings {
+                prompt_per_second: None,
+                draft_n: None,
+                draft_n_accepted: None,
+                prompt_ms: 12_000.0,
+                ..timings()
+            }),
+            Some("stop"),
+        );
+        assert_eq!(
+            ui.token_report(&ledger, Some(&last)),
+            [
+                "◆ session · in 3.5k · out 350 · total 3.9k",
+                "  agent      2 calls · in 3.0k (cache 2.4k 80%) · out 300 (reason 200 · text 100)",
+                "  compaction 1 call · in 500 (cache 0 0%) · out 50 (reason 20 · text 30)",
+                "◆ last · in 47.7k (cache 46.7k 97%) · out 822 (reason 600 · text 222) · decode 63.2 tok/s · stop · 12.1s",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn test_token_report_empty_ledger() {
+        let ui = plain();
+        assert_eq!(
+            ui.token_report(&TokenLedger::default(), None),
+            "◆ session · in 0 · out 0 · total 0"
+        );
     }
 }
