@@ -1,7 +1,8 @@
 # The same model entry as radiance.yaml, run as a fixed benchmark workload instead of a server
 # (docs/TOOLS.md, "The diagnose mode" upstream). The report goes to /diagnose/diagnose.md.
 # Run it from the repository root, with no other server on the card:
-#   out=~/.local/share/radiance/diagnose/$(date +%Y%m%d-%H%M%S); mkdir -p "$out"
+#   export CLANKER_STORAGE="$(just --evaluate CLANKER_STORAGE)"
+#   out="$(just --evaluate CLANKER_STATE)/radiance/diagnose/$(date +%Y%m%d-%H%M%S)"; mkdir -p "$out"
 #   podman compose -f engines/radiance/compose.yaml run --rm \
 #     -v "$PWD/engines/radiance/diagnose.yaml:/etc/radiance/diagnose.yaml:ro" -v "$out:/diagnose" \
 #     qwen --config /etc/radiance/diagnose.yaml

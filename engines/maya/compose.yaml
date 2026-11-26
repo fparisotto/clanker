@@ -1,10 +1,11 @@
 # Project Maya (https://github.com/mw00/project-maya) on the RX 9070 XT, under rootless podman
 # (`podman compose`). Recipes in ../../justfile drive it: setup-maya-inkling, serve-maya-inkling.
 #
-# Maya's source tree lives on the host in MAYA_HOME, and Maya's own setup runs in the container: it
-# compiles the engine into the tree's build/ (once, 20 to 40 minutes), installs its Python packages
-# into the tree's .venv, downloads the model into MAYA_HOME/models, and writes its config
-# (maya-<model>.json) next to maya.py. A later setup skips each step that is already done.
+# Maya's source tree lives on the host in CLANKER_STATE/maya, and Maya's own setup runs in the
+# container: it compiles the engine into the tree's build/ (once, 20 to 40 minutes), installs its
+# Python packages into the tree's .venv, downloads the model into CLANKER_STORAGE/maya/models, and
+# writes its config (maya-<model>.json) next to maya.py. A later setup skips each step that is
+# already done.
 name: clanker-maya
 
 x-maya: &maya
@@ -28,10 +29,11 @@ x-maya: &maya
     - label=disable
   volumes:
     - type: bind
-      source: ${MAYA_HOME:-${HOME}/.local/share/maya}
+      source: ${CLANKER_STATE:?run through the justfile}/maya
       target: /maya
-      bind:
-        create_host_path: true
+    - type: bind
+      source: ${CLANKER_STORAGE:?run through the justfile}/maya/models
+      target: /maya/models
 
 services:
   # Clones Maya at a release tag, then runs its setup for Inkling-2-Mini: unsloth's UD-Q4_K_XL GGUF

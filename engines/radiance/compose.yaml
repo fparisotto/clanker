@@ -30,7 +30,7 @@ services:
     <<: *radiance
     container_name: clanker-radiance-qwen
     volumes:
-      - ${RADIANCE_MODELS:-${HOME}/.local/share/radiance/models}:/models:ro
+      - ${CLANKER_STORAGE:?run through the justfile}/radiance/models:/models:ro
       - ./radiance.yaml:/etc/radiance/radiance.yaml:ro
     command: --config /etc/radiance/radiance.yaml
 
@@ -43,6 +43,6 @@ services:
     ulimits:
       memlock: { soft: -1, hard: -1 }
     volumes:
-      - ${RADIANCE_MODELS:-${HOME}/.local/share/radiance/models}:/models:ro
+      - ${CLANKER_STORAGE:?run through the justfile}/radiance/models:/models:ro
       - ./inkling.yaml:/etc/radiance/inkling.yaml:ro
     command: --config /etc/radiance/inkling.yaml

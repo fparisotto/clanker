@@ -1,8 +1,12 @@
 port := "8100"
 mitm_port := "8101"
 hf := "https://huggingface.co"
-radiance_models := env("RADIANCE_MODELS", env("HOME") / ".local/share/radiance/models")
-strata_models := env("STRATA_DATA", env("HOME") / ".local/share/strata-docker") / "Strata-data/models"
+# Model weights, one directory per engine.
+export CLANKER_STORAGE := env("CLANKER_STORAGE", "/data/clanker")
+# All other engine data (state, keys, logs, source trees, builds), one directory per engine.
+export CLANKER_STATE := env("CLANKER_STATE", env("XDG_DATA_HOME", env("HOME") / ".local/share") / "clanker")
+radiance_models := CLANKER_STORAGE / "radiance/models"
+strata_models := CLANKER_STORAGE / "strata/models"
 
 export CLANKER_API_KEY := "silly-local-clanker-key"
 
@@ -15,15 +19,15 @@ default:
 # setup-<engine>-<model>: downloads the model once, without the GPU, and checks its SHA-256.
 
 # Serve DaisyRose 27B IQ3_XXS on llama.cpp (Vulkan).
-serve-llama-daisyrose:
+serve-llama-daisyrose: dirs
   podman compose -f engines/llama/compose.yaml run --rm --service-ports --name clanker-llama-daisyrose daisyrose
 
 # Serve Ternary Bonsai 2.5 27B Q2_0 on llama.cpp (Vulkan).
-serve-llama-bonsai:
+serve-llama-bonsai: dirs
   podman compose -f engines/llama/compose.yaml run --rm --service-ports --name clanker-llama-bonsai bonsai
 
 # Download Qwen3.8-27B IQ3R-S-V4 for radiance and validate radiance.yaml.
-setup-radiance-qwen:
+setup-radiance-qwen: dirs
   @just fetch {{hf}}/StillDeadcode/qwen3.8-27b-iqr-v4/resolve/e5f1b3ef70741d705a64a28b852acf3fcefcead7/qwen3.8-27b-iq3r-s-v4.rad \
     {{radiance_models}}/qwen3.8-27b-iq3r-s-v4.rad cac179933e3f663ba2d60f104a451be327f3657643eb087d30fd8129112cf610
   podman compose -f engines/radiance/compose.yaml run --rm qwen --config /etc/radiance/radiance.yaml --check
@@ -33,7 +37,7 @@ serve-radiance-qwen: setup-radiance-qwen
   podman compose -f engines/radiance/compose.yaml run --rm --name clanker-radiance-qwen qwen
 
 # Download Inkling-2-Mini IQ8R for radiance and validate inkling.yaml.
-setup-radiance-inkling:
+setup-radiance-inkling: dirs
   @just fetch {{hf}}/StillDeadcode/inkling-2-mini-iq8r/resolve/de2e80866f6d07ceff9881bf231c15181596e666/inkling-2-mini-iq8r.rad \
     {{radiance_models}}/inkling-2-mini-iq8r.rad eb05804beaa72d47f52a9a9ae65d880d8370e10826301853b0a60ecb0e6e42e9
   podman compose -f engines/radiance/compose.yaml run --rm inkling --config /etc/radiance/inkling.yaml --check
@@ -43,7 +47,7 @@ serve-radiance-inkling: setup-radiance-inkling
   podman compose -f engines/radiance/compose.yaml run --rm --name clanker-radiance-inkling inkling
 
 # Download Swift 1.5 IQ3_XXS for Strata.
-setup-strata-swift:
+setup-strata-swift: dirs
   #!/usr/bin/env bash
   set -euo pipefail
   src={{hf}}/ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/99bb8f7f95c7aa7b24a36a7786a4f657b30f5d3d
@@ -57,13 +61,24 @@ serve-strata-swift: setup-strata-swift
   podman compose -f engines/strata/compose.yaml run --rm --service-ports --name clanker-strata-swift swift
 
 # Build the Maya image and run Maya's own setup for Inkling-2-Mini UD-Q4_K_XL.
-setup-maya-inkling:
+setup-maya-inkling: dirs
   podman compose -f engines/maya/compose.yaml build
   podman compose -f engines/maya/compose.yaml run --rm setup-inkling
 
 # Serve Inkling-2-Mini UD-Q4_K_XL on Maya (ROCm).
 serve-maya-inkling: setup-maya-inkling
   podman compose -f engines/maya/compose.yaml run --rm --name clanker-maya-inkling inkling
+
+# Creates the host directories that the compose files mount.
+[private]
+dirs:
+  @mkdir -p \
+    "$CLANKER_STORAGE/llama/huggingface" \
+    "$CLANKER_STORAGE/radiance/models" \
+    "$CLANKER_STORAGE/strata/models" "$CLANKER_STORAGE/strata/mtp" "$CLANKER_STORAGE/strata/packs" \
+    "$CLANKER_STORAGE/maya/models" \
+    "$CLANKER_STATE/strata/Strata-data" \
+    "$CLANKER_STATE/maya"
 
 [private]
 fetch url dest sha mark="":

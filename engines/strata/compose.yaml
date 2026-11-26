@@ -1,6 +1,7 @@
 # Strata on the RX 9070 XT, under rootless podman (`podman compose`).
 # The serve-strata-swift recipe in ../../justfile drives it.
-# The models, the prepared packs, the preset and the logs live in STRATA_DATA. The setup-strata-swift
+# The model files, the MTP drafter and the prepared packs live in CLANKER_STORAGE/strata; the
+# preset, the key, the logs and the conversation spill in CLANKER_STATE/strata. The setup-strata-swift
 # recipe downloads the model files and writes Strata's finish marker (<file>.done, "sha256 <hash>"),
 # so Strata only checks them. Their revisions and hashes come from Strata's terminal/setup.py
 # (HF_REVISIONS, SWIFT_FILES): check them again after a change of the image tag.
@@ -25,7 +26,10 @@ x-strata: &strata
     - seccomp=unconfined
     - label=disable
   volumes:
-    - ${STRATA_DATA:-${HOME}/.local/share/strata-docker}:/data
+    - ${CLANKER_STATE:?run through the justfile}/strata:/data
+    - ${CLANKER_STORAGE:?run through the justfile}/strata/models:/data/Strata-data/models
+    - ${CLANKER_STORAGE:?run through the justfile}/strata/mtp:/data/Strata-data/mtp
+    - ${CLANKER_STORAGE:?run through the justfile}/strata/packs:/data/Strata-data/packs
   stop_grace_period: 2m
 
 x-env: &env

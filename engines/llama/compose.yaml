@@ -23,8 +23,8 @@ services:
     <<: *llama
     container_name: clanker-llama-daisyrose
     volumes:
-      # -hf downloads into the Hugging Face cache at the first start; the host's cache is reused.
-      - ${HF_HOME:-${HOME}/.cache/huggingface}:/root/.cache/huggingface
+      # -hf downloads into this Hugging Face cache at the first start and reuses it later.
+      - ${CLANKER_STORAGE:?run through the justfile}/llama/huggingface:/root/.cache/huggingface
     command: >-
       -hf bartowski/RadixArk_DaisyRose-27B-GGUF:IQ3_XXS
       -dev Vulkan0
@@ -45,7 +45,7 @@ services:
     <<: *llama
     container_name: clanker-llama-bonsai
     volumes:
-      - ${HF_HOME:-${HOME}/.cache/huggingface}:/root/.cache/huggingface
+      - ${CLANKER_STORAGE:?run through the justfile}/llama/huggingface:/root/.cache/huggingface
     command: >-
       -hf prism-ml/Ternary-Bonsai-2.5-27B-GGUF
       -hff Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf
