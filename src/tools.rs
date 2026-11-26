@@ -31,30 +31,63 @@ const GREP_MAX_LINE_CHARS: usize = 500;
 
 pub type ToolCallResult = Result<String, String>;
 
-pub fn all_supported_tools() -> Vec<ChatCompletionTool> {
-    vec![
-        ChatCompletionTool::Function {
-            function: read_file_tool(),
-        },
-        ChatCompletionTool::Function {
-            function: list_dir_tool(),
-        },
-        ChatCompletionTool::Function {
-            function: grep_tool(),
-        },
-        ChatCompletionTool::Function {
-            function: write_file_tool(),
-        },
-        ChatCompletionTool::Function {
-            function: edit_file_tool(),
-        },
-        ChatCompletionTool::Function {
-            function: shell_tool(),
-        },
-    ]
+/// The set of tools the agent may use in a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolPolicy {
+    /// All tools, including write_file, edit_file and shell.
+    ReadWrite,
+    /// Only read_file, list_dir and grep. Write tools are refused at dispatch.
+    ReadOnly,
 }
 
-pub async fn handle_tool_call(root_dir: &Path, name: &str, raw_args: &str) -> ToolCallResult {
+impl ToolPolicy {
+    pub fn allows(self, name: &str) -> bool {
+        match self {
+            Self::ReadWrite => true,
+            Self::ReadOnly => matches!(name, TOOL_READ_FILE | TOOL_LIST_DIR | TOOL_GREP),
+        }
+    }
+
+    pub fn schemas(self) -> Vec<ChatCompletionTool> {
+        let mut tools = vec![
+            ChatCompletionTool::Function {
+                function: read_file_tool(),
+            },
+            ChatCompletionTool::Function {
+                function: list_dir_tool(),
+            },
+            ChatCompletionTool::Function {
+                function: grep_tool(),
+            },
+        ];
+        if self == Self::ReadWrite {
+            tools.push(ChatCompletionTool::Function {
+                function: write_file_tool(),
+            });
+            tools.push(ChatCompletionTool::Function {
+                function: edit_file_tool(),
+            });
+            tools.push(ChatCompletionTool::Function {
+                function: shell_tool(),
+            });
+        }
+        tools
+    }
+}
+
+pub async fn handle_tool_call(
+    policy: ToolPolicy,
+    root_dir: &Path,
+    name: &str,
+    raw_args: &str,
+) -> ToolCallResult {
+    if !policy.allows(name) {
+        return Err(format!(
+            "Tool '{name}' is not permitted in this session (read-only mode). Use only the tools \
+            listed in the system prompt."
+        ));
+    }
     let args: HashMap<String, Value> =
         match serde_json::from_str::<HashMap<String, Value>>(raw_args) {
             Ok(args) => args,
@@ -1244,6 +1277,97 @@ for i in range(1, 101):
             let err = tool_call_read_file(&args).await.expect_err("binary");
             assert!(err.starts_with("File is not UTF-8 text"), "{err}");
         }
+        Ok(())
+    }
+
+    fn tool_names(policy: ToolPolicy) -> Vec<String> {
+        policy
+            .schemas()
+            .iter()
+            .map(|tool| match tool {
+                ChatCompletionTool::Function { function } => function.name.clone(),
+                ChatCompletionTool::Custom { name, .. } => name.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_tool_policy_schemas() {
+        assert_eq!(
+            tool_names(ToolPolicy::ReadOnly),
+            [TOOL_READ_FILE, TOOL_LIST_DIR, TOOL_GREP]
+        );
+        assert_eq!(
+            tool_names(ToolPolicy::ReadWrite),
+            [
+                TOOL_READ_FILE,
+                TOOL_LIST_DIR,
+                TOOL_GREP,
+                TOOL_WRITE_FILE,
+                TOOL_EDIT_FILE,
+                TOOL_SHELL
+            ]
+        );
+        assert!(ToolPolicy::ReadOnly.allows(TOOL_READ_FILE));
+        assert!(ToolPolicy::ReadOnly.allows(TOOL_LIST_DIR));
+        assert!(ToolPolicy::ReadOnly.allows(TOOL_GREP));
+        assert!(!ToolPolicy::ReadOnly.allows(TOOL_SHELL));
+        assert!(!ToolPolicy::ReadOnly.allows(TOOL_WRITE_FILE));
+        assert!(!ToolPolicy::ReadOnly.allows(TOOL_EDIT_FILE));
+        assert!(ToolPolicy::ReadWrite.allows(TOOL_SHELL));
+    }
+
+    #[tokio::test]
+    async fn test_read_only_dispatch_refuses_write_tools() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("target.txt");
+        let cases = [
+            (TOOL_SHELL, r#"{"command":"echo hi"}"#.to_owned()),
+            (
+                TOOL_WRITE_FILE,
+                serde_json::json!({"path": target, "content": "x"}).to_string(),
+            ),
+            (
+                TOOL_EDIT_FILE,
+                serde_json::json!({
+                    "path": target,
+                    "edits": [{"oldText": "a", "newText": "b"}]
+                })
+                .to_string(),
+            ),
+        ];
+        for (name, args) in cases {
+            let err = handle_tool_call(ToolPolicy::ReadOnly, root.path(), name, &args)
+                .await
+                .expect_err("refused");
+            assert!(err.contains("not permitted"), "{err}");
+        }
+        assert!(!tokio::fs::try_exists(&target).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_read_only_reads_outside_root() -> anyhow::Result<()> {
+        let outside = tempfile::tempdir()?;
+        let outside_file = outside.path().join("needle.txt");
+        tokio::fs::write(&outside_file, "needle").await?;
+
+        // Read-only mode restricts writes and commands, not reads: the read tools reach any path.
+        let ok = execute_tool_call_read_file(&outside_file, None, None).await?;
+        assert!(ok.contains("needle"), "{ok}");
+
+        let mut args = HashMap::new();
+        args.insert(
+            "path".to_owned(),
+            Value::String(outside.path().display().to_string()),
+        );
+        let ok = tool_call_list_dir(&args).await.expect("list dir");
+        assert!(ok.contains("needle.txt"), "{ok}");
+
+        let ok = tool_call_grep(&grep_args(outside.path()))
+            .await
+            .expect("grep");
+        assert!(ok.contains("needle"), "{ok}");
         Ok(())
     }
 }

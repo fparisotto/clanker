@@ -12,7 +12,7 @@ use crate::llamacpp_client::{
     ChatCompletionTool, ChatMessage, ChatRequest, LlamaCppClient, Model, RequestOptions,
     StreamOptions, Timings, Usage,
 };
-use crate::tools::{all_supported_tools, handle_tool_call};
+use crate::tools::{ToolPolicy, handle_tool_call};
 
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::Sender;
@@ -20,7 +20,7 @@ use tokio_stream::StreamExt;
 use tracing::debug;
 
 const SYSTEM_PROMPT: &str = r#"You are an expert coding assistant operating inside 'clanker', a coding agent harness.
-You help users by reading files, executing commands, editing code, and writing new files.
+{{role}}{{mode_note}}
 
 Available tools:
 {{tools}}
@@ -28,19 +28,36 @@ Available tools:
 In addition to the tools above, you may have access to other custom tools depending on the project.
 
 Guidelines:
-- Use shell for file operations like ls, rg, find
-- Use read_file to examine files instead of cat or sed.
-- Use edit_file for precise changes (edits[].oldText must match exactly)
-- When changing multiple separate locations in one file, use one edit call with multiple entries in edits[] instead of multiple edit calls
-- Each edits[].oldText is matched against the original file, not after earlier edits are applied. Do not emit overlapping or nested edits. Merge nearby changes into one edit.
-- Keep edits[].oldText as small as possible while still being unique in the file. Do not pad with large unchanged regions.
-- Use write_file only for new files or complete rewrites.
-- Be concise in your responses
-- Show file paths clearly when working with files
+{{guidelines}}
 
 {{instructions}}
 
 Current working directory: {{cwd}}"#;
+
+const ROLE_READ_WRITE: &str = "You help users by reading files, executing commands, editing code, \
+and writing new files.";
+
+const ROLE_READ_ONLY: &str = "You help users by investigating code: reading files, listing \
+directories, and searching. You do not modify files or run commands.";
+
+const READ_ONLY_NOTE: &str = "\nRead-only mode: you cannot create, modify, or delete files and you \
+cannot run commands. Investigate with read_file, list_dir, and grep. Present proposed changes as \
+diffs or instructions in your message.";
+
+const BASE_GUIDELINES: &str = "\
+- Use read_file to examine files instead of cat or sed.
+- Use list_dir to explore the directory tree.
+- Use grep to search file contents.
+- Be concise in your responses
+- Show file paths clearly when working with files";
+
+const WRITE_GUIDELINES: &str = "\
+- Use shell for file operations like ls, rg, find
+- Use edit_file for precise changes (edits[].oldText must match exactly)
+- When changing multiple separate locations in one file, use one edit call with multiple entries in edits[] instead of multiple edit calls
+- Each edits[].oldText is matched against the original file, not after earlier edits are applied. Do not emit overlapping or nested edits. Merge nearby changes into one edit.
+- Keep edits[].oldText as small as possible while still being unique in the file. Do not pad with large unchanged regions.
+- Use write_file only for new files or complete rewrites.";
 
 #[derive(Debug, Clone)]
 pub enum Output {
@@ -93,6 +110,7 @@ struct CompactionPlan {
 pub struct AgentState {
     model: Model,
     root_dir: PathBuf,
+    policy: ToolPolicy,
     history: Vec<ChatMessage>,
     options: RequestOptions,
     compaction: CompactionSettings,
@@ -105,6 +123,7 @@ impl AgentState {
     pub fn new(
         model: Model,
         root_dir: PathBuf,
+        policy: ToolPolicy,
         system_prompt: String,
         options: RequestOptions,
         compaction: CompactionSettings,
@@ -112,6 +131,7 @@ impl AgentState {
         Self {
             model,
             root_dir,
+            policy,
             history: vec![ChatMessage::system(system_prompt)],
             options,
             compaction,
@@ -193,7 +213,7 @@ impl AgentState {
             stream_options: Some(StreamOptions {
                 include_usage: true,
             }),
-            tools: all_supported_tools(),
+            tools: self.policy.schemas(),
             parallel_tool_calls: Some(true),
             cache_prompt: Some(true),
             response_format: None,
@@ -210,9 +230,13 @@ impl AgentState {
     }
 }
 
-pub async fn build_system_prompt(cwd: &Path, context_files: &[PathBuf]) -> anyhow::Result<String> {
+pub async fn build_system_prompt(
+    cwd: &Path,
+    context_files: &[PathBuf],
+    policy: ToolPolicy,
+) -> anyhow::Result<String> {
     let mut tools = String::new();
-    for tool in all_supported_tools().iter() {
+    for tool in policy.schemas().iter() {
         if let ChatCompletionTool::Function { function } = tool {
             tools.push_str(&format!("- {}: {}\n", function.name, function.description));
         }
@@ -235,8 +259,19 @@ pub async fn build_system_prompt(cwd: &Path, context_files: &[PathBuf]) -> anyho
     } else {
         "".to_owned()
     };
+    let (role, mode_note, guidelines) = match policy {
+        ToolPolicy::ReadWrite => (
+            ROLE_READ_WRITE,
+            "",
+            format!("{BASE_GUIDELINES}\n{WRITE_GUIDELINES}"),
+        ),
+        ToolPolicy::ReadOnly => (ROLE_READ_ONLY, READ_ONLY_NOTE, BASE_GUIDELINES.to_owned()),
+    };
     let system_prompt = SYSTEM_PROMPT
+        .replace("{{role}}", role)
+        .replace("{{mode_note}}", mode_note)
         .replace("{{tools}}", &tools)
+        .replace("{{guidelines}}", &guidelines)
         .replace("{{instructions}}", &instructions)
         .replace("{{cwd}}", &cwd.display().to_string());
     Ok(system_prompt)
@@ -281,7 +316,10 @@ pub async fn execute(
         }
 
         let request = state.lock().await.request();
-        let root_dir = state.lock().await.root_dir.clone();
+        let (root_dir, policy) = {
+            let state = state.lock().await;
+            (state.root_dir.clone(), state.policy)
+        };
 
         debug!(
             "HISTORY:\n{:#?}",
@@ -329,7 +367,8 @@ pub async fn execute(
                 })
                 .await?;
 
-            let (success, content) = match handle_tool_call(&root_dir, name, raw_args).await {
+            let (success, content) = match handle_tool_call(policy, &root_dir, name, raw_args).await
+            {
                 Ok(content) => (true, content),
                 Err(err) => (false, err),
             };
@@ -520,7 +559,7 @@ mod test {
         json!({"choices": [{"index": 0, "finish_reason": finish_reason, "delta": delta}]})
     }
 
-    fn new_state(root_dir: &Path) -> Arc<Mutex<AgentState>> {
+    fn new_state(root_dir: &Path, policy: ToolPolicy) -> Arc<Mutex<AgentState>> {
         let model = Model {
             id: "test-model".to_owned(),
             object: Object::Model,
@@ -532,6 +571,7 @@ mod test {
         let mut state = AgentState::new(
             model,
             root_dir.to_path_buf(),
+            policy,
             "system".to_owned(),
             RequestOptions::default(),
             CompactionSettings::for_context_window(65536),
@@ -576,7 +616,7 @@ mod test {
         let (url, server) = fake_server(vec![first, second]).await?;
 
         let client = LlamaCppClient::new(url.as_str())?;
-        let state = new_state(tempdir.path());
+        let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
         let (tx, mut rx) = mpsc::channel(100);
         execute(state.clone(), &client, tx).await?;
 
@@ -661,7 +701,7 @@ mod test {
         let (url, server) = fake_server(vec![body]).await?;
 
         let client = LlamaCppClient::new(url.as_str())?;
-        let state = new_state(tempdir.path());
+        let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
         let (tx, _rx) = mpsc::channel(100);
         let err = execute(state.clone(), &client, tx)
             .await
@@ -679,7 +719,7 @@ mod test {
         .to_string()
     }
 
-    fn small_state(root_dir: &Path) -> AgentState {
+    fn small_state(root_dir: &Path, policy: ToolPolicy) -> AgentState {
         let model = Model {
             id: "test-model".to_owned(),
             object: Object::Model,
@@ -704,6 +744,7 @@ mod test {
         AgentState::new(
             model,
             root_dir.to_path_buf(),
+            policy,
             "system".to_owned(),
             options,
             settings,
@@ -722,7 +763,7 @@ mod test {
     #[tokio::test]
     async fn test_execute_compacts_before_request() -> anyhow::Result<()> {
         let tempdir = tempfile::tempdir()?;
-        let mut state = small_state(tempdir.path());
+        let mut state = small_state(tempdir.path(), ToolPolicy::ReadWrite);
         // 400 + 400 + 100 estimated tokens: above 1000 - 200.
         state.push_message(ChatMessage::user_message("a".repeat(1600)));
         state.push_message(ChatMessage::assistant_response("b".repeat(1600), None, []));
@@ -781,7 +822,7 @@ mod test {
     #[tokio::test]
     async fn test_compact_updates_previous_summary() -> anyhow::Result<()> {
         let tempdir = tempfile::tempdir()?;
-        let mut state = small_state(tempdir.path());
+        let mut state = small_state(tempdir.path(), ToolPolicy::ReadWrite);
         state.push_message(ChatMessage::user_message("first task"));
         state.push_message(ChatMessage::assistant_response(
             "",
@@ -834,7 +875,7 @@ mod test {
     #[test]
     fn test_context_tokens_uses_server_usage() {
         let tempdir = Path::new("/");
-        let mut state = small_state(tempdir);
+        let mut state = small_state(tempdir, ToolPolicy::ReadWrite);
         state.push_message(ChatMessage::user_message("hello"));
         assert_eq!(state.context_tokens(), 2 + 2);
         state.record_usage(&Usage {
@@ -846,5 +887,100 @@ mod test {
         });
         state.push_message(ChatMessage::tool_answer("id", "x".repeat(40)));
         assert_eq!(state.context_tokens(), 100 + 10);
+    }
+
+    #[tokio::test]
+    async fn test_read_only_request_advertises_read_tools() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let reply = sse(&[
+            delta(json!({"content": "done"}), None),
+            delta(json!({}), Some("stop")),
+        ]);
+        let (url, server) = fake_server(vec![reply]).await?;
+        let client = LlamaCppClient::new(url.as_str())?;
+        let state = new_state(tempdir.path(), ToolPolicy::ReadOnly);
+        let (tx, _rx) = mpsc::channel(100);
+        execute(state, &client, tx).await?;
+
+        let requests = server.await??;
+        let names: Vec<_> = requests[0]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().expect("name").to_owned())
+            .collect();
+        assert_eq!(names, ["read_file", "list_dir", "grep"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_read_only_refuses_write_tool_calls() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let target = tempdir.path().join("x.txt");
+        let args = json!({"path": target, "content": "x"}).to_string();
+        let first = sse(&[
+            delta(
+                json!({"tool_calls": [{"index": 0, "id": "call_w", "type": "function",
+                    "function": {"name": "write_file", "arguments": args}}]}),
+                None,
+            ),
+            delta(json!({}), Some("tool_calls")),
+        ]);
+        let second = sse(&[
+            delta(json!({"content": "done"}), None),
+            delta(json!({}), Some("stop")),
+        ]);
+        let (url, server) = fake_server(vec![first, second]).await?;
+        let client = LlamaCppClient::new(url.as_str())?;
+        let state = new_state(tempdir.path(), ToolPolicy::ReadOnly);
+        let (tx, mut rx) = mpsc::channel(100);
+        execute(state.clone(), &client, tx).await?;
+
+        let mut refused = None;
+        while let Ok(output) = rx.try_recv() {
+            if let Output::ToolResult {
+                name,
+                success,
+                output,
+            } = output
+            {
+                assert_eq!(name, "write_file");
+                refused = Some((success, output));
+            }
+        }
+        let (success, content) = refused.expect("tool result");
+        assert!(!success);
+        assert!(content.contains("not permitted"), "{content}");
+        assert!(!tokio::fs::try_exists(&target).await?);
+
+        let history = serde_json::to_value(state.lock().await.history().collect::<Vec<_>>())?;
+        let roles: Vec<_> = history
+            .as_array()
+            .expect("array")
+            .iter()
+            .map(|m| m["role"].as_str().expect("role").to_owned())
+            .collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool", "assistant"]);
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_build_system_prompt_per_policy() -> anyhow::Result<()> {
+        let read_only = build_system_prompt(Path::new("/repo"), &[], ToolPolicy::ReadOnly).await?;
+        assert!(read_only.contains("You do not modify files or run commands"));
+        assert!(read_only.contains("Read-only mode:"));
+        assert!(!read_only.contains("shell"));
+        assert!(!read_only.contains("edit_file"));
+        assert!(!read_only.contains("write_file"));
+        assert!(!read_only.contains("executing commands"));
+
+        let read_write =
+            build_system_prompt(Path::new("/repo"), &[], ToolPolicy::ReadWrite).await?;
+        assert!(read_write.contains("executing commands, editing code"));
+        assert!(read_write.contains("- Use shell for file operations"));
+        assert!(read_write.contains("- Use write_file only for new files"));
+        assert!(!read_write.contains("Read-only mode"));
+        Ok(())
     }
 }

@@ -3,6 +3,7 @@ use chrono::Local;
 use clanker::agent::{self, AgentState, build_system_prompt};
 use clanker::compaction::CompactionSettings;
 use clanker::llamacpp_client::{ChatMessage, LlamaCppClient, Model, RequestOptions};
+use clanker::tools::ToolPolicy;
 use clanker::ui::{Ui, render};
 use clap::{Parser, Subcommand};
 use reqwest::Url;
@@ -63,6 +64,9 @@ struct Options {
 
     #[arg(long, default_value = "false")]
     no_auto_compact: bool,
+
+    #[arg(long, default_value = "false", env = "CLANKER_READ_ONLY")]
+    read_only: bool,
 
     #[command(flatten)]
     request: RequestOptions,
@@ -152,10 +156,15 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
         model,
         options.request.clone(),
         compaction_settings(&client, &options).await?,
+        options.read_only,
     )
     .await?;
 
-    let ui = Ui::new(options.show_reasoning, options.show_summary);
+    let ui = Ui::new(
+        options.show_reasoning,
+        options.show_summary,
+        options.read_only,
+    );
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
         anyhow::bail!("Chat only supports terminal");
@@ -244,6 +253,7 @@ async fn prompt(
         model,
         options.request.clone(),
         compaction_settings(&client, &options).await?,
+        options.read_only,
     )
     .await?;
     state
@@ -253,7 +263,11 @@ async fn prompt(
     run_turn(
         &client,
         &state,
-        Ui::new(options.show_reasoning, options.show_summary),
+        Ui::new(
+            options.show_reasoning,
+            options.show_summary,
+            options.read_only,
+        ),
     )
     .await
 }
@@ -280,15 +294,21 @@ async fn new_state(
     model: Model,
     request: RequestOptions,
     compaction: CompactionSettings,
+    read_only: bool,
 ) -> anyhow::Result<Arc<Mutex<AgentState>>> {
+    let policy = if read_only {
+        ToolPolicy::ReadOnly
+    } else {
+        ToolPolicy::ReadWrite
+    };
     let root_dir = tokio::fs::canonicalize(Path::new(".")).await?;
     let context_files = if tokio::fs::try_exists("AGENTS.md").await? {
         vec![tokio::fs::canonicalize("AGENTS.md").await?]
     } else {
         vec![]
     };
-    let system_prompt = build_system_prompt(&root_dir, &context_files).await?;
+    let system_prompt = build_system_prompt(&root_dir, &context_files, policy).await?;
     debug!("SYSTEM_PROMPT:\n{system_prompt}");
-    let state = AgentState::new(model, root_dir, system_prompt, request, compaction);
+    let state = AgentState::new(model, root_dir, policy, system_prompt, request, compaction);
     Ok(Arc::new(Mutex::new(state)))
 }

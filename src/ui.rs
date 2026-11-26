@@ -23,16 +23,18 @@ pub struct Ui {
     ansi: bool,
     show_reasoning: bool,
     show_summary: bool,
+    read_only: bool,
 }
 
 impl Ui {
-    pub fn new(show_reasoning: bool, show_summary: bool) -> Self {
+    pub fn new(show_reasoning: bool, show_summary: bool, read_only: bool) -> Self {
         let ansi = io::stdout().is_terminal()
             && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
         Self {
             ansi,
             show_reasoning,
             show_summary,
+            read_only,
         }
     }
 
@@ -56,9 +58,15 @@ impl Ui {
             50..80 => YELLOW,
             _ => RED,
         };
+        let badge = if self.read_only {
+            format!("{} ", self.paint(DIM, "read-only"))
+        } else {
+            String::new()
+        };
         format!(
-            "{} {} ",
+            "{} {}{} ",
             self.paint(color, &usage),
+            badge,
             self.paint(BOLD_MAGENTA, "❯")
         )
     }
@@ -274,6 +282,7 @@ mod test {
             ansi: false,
             show_reasoning: false,
             show_summary: false,
+            read_only: false,
         }
     }
 
@@ -288,6 +297,15 @@ mod test {
                 .starts_with("\x1b[31m[60.0k/65.5k 91%]")
         );
         assert!(ui.prompt(40_000, 65_536).starts_with("\x1b[33m"));
+    }
+
+    #[test]
+    fn test_prompt_read_only_badge() {
+        let ui = Ui {
+            read_only: true,
+            ..plain()
+        };
+        assert_eq!(ui.prompt(10, 0), "[0.0k/0.0k 0%] read-only ❯ ");
     }
 
     #[test]
