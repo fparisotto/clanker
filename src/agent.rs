@@ -1,3 +1,7 @@
+//! The agent loop: build the system prompt, stream model calls, dispatch
+//! their tool calls, feed the results back, and keep the session state
+//! (history, compaction, token ledger).
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -59,6 +63,7 @@ const WRITE_GUIDELINES: &str = "\
 - Keep edits[].oldText as small as possible while still being unique in the file. Do not pad with large unchanged regions.
 - Use write_file only for new files or complete rewrites.";
 
+/// Events of one turn, streamed from the agent to the UI renderer.
 #[derive(Debug, Clone)]
 pub enum Output {
     MessageToken(String),
@@ -107,6 +112,8 @@ pub struct TokenRow {
     pub reasoning_tokens: Option<u64>,
 }
 
+/// Session token accounting: one row per reason, summed from server-reported
+/// usage.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct TokenLedger {
     rows: BTreeMap<TokenReason, TokenRow>,
@@ -131,10 +138,12 @@ impl TokenLedger {
         };
     }
 
+    /// The row of one reason, default when that reason never ran.
     pub fn row(&self, reason: TokenReason) -> TokenRow {
         self.rows.get(&reason).copied().unwrap_or_default()
     }
 
+    /// The sum over all rows.
     pub fn totals(&self) -> TokenRow {
         let mut total = TokenRow::default();
         for row in self.rows.values() {
@@ -153,6 +162,7 @@ impl TokenLedger {
     }
 }
 
+/// What one compaction did, for the UI line.
 #[derive(Debug, Clone)]
 pub struct CompactionReport {
     pub tokens_before: usize,
@@ -180,6 +190,8 @@ struct CompactionPlan {
     tokens_before: usize,
 }
 
+/// The session: model, tool policy, chat history, and the numbers that drive
+/// compaction and the token report.
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentState {
     model: Model,
@@ -217,6 +229,8 @@ impl AgentState {
         }
     }
 
+    /// Current context size: the last server-reported prompt size plus the
+    /// estimated size of the messages added since.
     pub fn context_tokens(&self) -> usize {
         let (base, from) = match self.last_usage {
             Some((tokens, len)) if len <= self.history.len() => (tokens, len),
@@ -228,6 +242,7 @@ impl AgentState {
             .sum::<usize>()
     }
 
+    /// The context window the compaction settings target.
     pub fn context_window(&self) -> usize {
         self.compaction.context_window
     }
@@ -246,6 +261,7 @@ impl AgentState {
         self.tokens.record(reason, usage);
     }
 
+    /// A copy of the session token ledger.
     pub fn tokens(&self) -> TokenLedger {
         self.tokens.clone()
     }
@@ -310,15 +326,19 @@ impl AgentState {
         }
     }
 
+    /// Append one message to the history.
     pub fn push_message(&mut self, message: ChatMessage) {
         self.history.push(message);
     }
 
+    /// The chat history, oldest first.
     pub fn history(&self) -> impl Iterator<Item = &ChatMessage> {
         self.history.iter()
     }
 }
 
+/// Fill the system prompt template: role, tool list, guidelines, project
+/// context files and the working directory.
 pub async fn build_system_prompt(
     cwd: &Path,
     context_files: &[PathBuf],
@@ -366,6 +386,8 @@ pub async fn build_system_prompt(
     Ok(system_prompt)
 }
 
+/// Summarize the oldest messages into a single summary message. `focus`
+/// steers the summary. Returns `None` when there is nothing to compact.
 pub async fn compact(
     state: &Mutex<AgentState>,
     client: &LlamaCppClient,
@@ -387,6 +409,9 @@ pub async fn compact(
     state.lock().await.apply_compaction(plan, summary).map(Some)
 }
 
+/// Run turns until the model stops calling tools: stream the response,
+/// dispatch its tool calls, feed the results back, and compact the history
+/// when the context is full. Events go to `event_sender` for the UI.
 pub async fn execute(
     state: Arc<Mutex<AgentState>>,
     client: &LlamaCppClient,

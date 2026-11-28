@@ -1,3 +1,6 @@
+//! Summarize old chat history into a structured checkpoint so a long session
+//! fits back into the model context window.
+
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
@@ -74,6 +77,7 @@ Use this EXACT format:
 
 ";
 
+/// When to compact and how much of the recent history to keep.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CompactionSettings {
     pub auto: bool,
@@ -83,6 +87,7 @@ pub struct CompactionSettings {
 }
 
 impl CompactionSettings {
+    /// Defaults scaled to a context window.
     pub fn for_context_window(context_window: usize) -> Self {
         Self {
             auto: true,
@@ -94,11 +99,14 @@ impl CompactionSettings {
         }
     }
 
+    /// True when the context passed the window minus the reserve.
     pub fn should_compact(&self, context_tokens: usize) -> bool {
         self.auto && context_tokens > self.context_window.saturating_sub(self.reserve_tokens)
     }
 }
 
+/// Files touched by tool calls. Accumulated across compactions so the
+/// summary always lists them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct FileOps {
     pub read: BTreeSet<String>,
@@ -106,6 +114,7 @@ pub struct FileOps {
 }
 
 impl FileOps {
+    /// Record the paths of read/write/edit tool calls found in these messages.
     pub fn extend_from(&mut self, messages: &[ChatMessage]) {
         let calls = messages
             .iter()
@@ -157,6 +166,8 @@ impl FileOps {
     }
 }
 
+/// Rough token count of a message: characters / 4. Used only to size
+/// compaction, never reported as usage.
 pub fn estimate_tokens(message: &ChatMessage) -> usize {
     let mut chars = message.content.len();
     chars += message.reasoning_content.as_deref().map_or(0, str::len);
@@ -167,6 +178,9 @@ pub fn estimate_tokens(message: &ChatMessage) -> usize {
     chars.div_ceil(4)
 }
 
+/// Index where `messages[start..cut]` can be summarized while keeping at
+/// least `keep_recent_tokens` of the newest messages. Never cuts between a
+/// tool call and its result. `None` when nothing can be summarized.
 pub fn find_cut_point(
     messages: &[ChatMessage],
     start: usize,
@@ -186,6 +200,8 @@ pub fn find_cut_point(
     None
 }
 
+/// Render messages as plain text for the summarizer prompt, truncating long
+/// tool text.
 pub fn serialize_for_summary(messages: &[ChatMessage]) -> String {
     let mut parts = Vec::new();
     for message in messages {
@@ -241,6 +257,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> Cow<'_, str> {
     }
 }
 
+/// The history message that carries a summary and the file lists.
 pub fn summary_message(summary: &str, file_ops: &FileOps) -> ChatMessage {
     ChatMessage::user_message(format!(
         "{SUMMARY_PREFIX}{summary}{}{SUMMARY_SUFFIX}",
@@ -273,11 +290,14 @@ fn summary_prompt(
     prompt
 }
 
+/// A generated summary and the usage of the call that produced it.
 pub struct Summary {
     pub text: String,
     pub usage: Option<Usage>,
 }
 
+/// Ask the model to summarize `messages`, merging `previous_summary` when
+/// present and steering the result with `focus`.
 pub async fn summarize(
     client: &LlamaCppClient,
     model_id: &str,

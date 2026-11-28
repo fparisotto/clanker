@@ -1,3 +1,6 @@
+//! The tools the model can call: the schemas advertised to the provider, and
+//! the dispatch that executes the calls.
+
 use anyhow::Context;
 use grep_regex::RegexMatcher;
 use grep_searcher::Searcher;
@@ -29,6 +32,8 @@ const SHELL_MAX_OUTPUT_BYTES: usize = 30 * 1024;
 const GREP_MAX_MATCHES: usize = 200;
 const GREP_MAX_LINE_CHARS: usize = 500;
 
+/// Tool outcome: content on success, error text on failure. Errors are
+/// strings because the model reads them as the tool result.
 pub type ToolCallResult = Result<String, String>;
 
 /// The set of tools the agent may use in a session.
@@ -42,6 +47,7 @@ pub enum ToolPolicy {
 }
 
 impl ToolPolicy {
+    /// True when the policy permits dispatching this tool.
     pub fn allows(self, name: &str) -> bool {
         match self {
             Self::ReadWrite => true,
@@ -49,6 +55,7 @@ impl ToolPolicy {
         }
     }
 
+    /// The tool schemas to advertise to the provider for this policy.
     pub fn schemas(self) -> Vec<ChatCompletionTool> {
         let mut tools = vec![
             ChatCompletionTool::Function {
@@ -76,6 +83,8 @@ impl ToolPolicy {
     }
 }
 
+/// Execute one tool call: refuse tools outside the policy, parse the JSON
+/// arguments, dispatch.
 pub async fn handle_tool_call(
     policy: ToolPolicy,
     root_dir: &Path,

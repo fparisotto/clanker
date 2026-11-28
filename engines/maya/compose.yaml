@@ -41,7 +41,7 @@ services:
   # used experts in VRAM (its profile counts the looped layers three times) and pins the others in
   # RAM; the GPU copies a missing expert itself. Maya lists RX 7000 / 9000 cards as built, not run.
   # Maya recommends 32K for a 16 GB card; 131072 matches the other engines, with its FP8 KV cache
-  # (2 GB) taken from the experts' VRAM.
+  # (2 GB) taken from the experts' VRAM. Text only (--no-vision): no image encoder and no mmproj.
   setup-inkling:
     <<: *maya
     entrypoint: ["bash", "-euc"]
@@ -51,7 +51,7 @@ services:
         [ -d .git ] || git clone https://github.com/mw00/project-maya.git .
         git fetch --tags --quiet && git -c advice.detachedHead=false checkout --quiet "$$tag"
         ./maya.sh --setup --backend hip --model inkling-2-mini --models-dir /maya/models \
-          --context 131072 --port 8100 --yes --download-model --plain --no-start
+          --context 131072 --port 8100 --no-vision --yes --download-model --plain --no-start
 
   # Starts the server with the config of setup-inkling.
   inkling:

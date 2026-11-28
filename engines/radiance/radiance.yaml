@@ -6,8 +6,8 @@ server:
   host: 127.0.0.1
   port: 8100
 memory:
-  # With the display on the iGPU, nothing else needs this card. The margin covers the driver and
-  # small GPU users (ollama idle, monitoring tools); a game or a second model does not fit.
+  # The margin covers the driver and small GPU users (ollama idle, monitoring tools); a game or a
+  # second model does not fit. With the display on this card, the card settles with about 620 MiB free.
   gpu-headroom-mib: 256
 models:
   # Qwen3.8-27B IQR-V4 IQ3R-S (12.3 GiB file): trunk, DFlash2 drafter and vision tower.
@@ -17,12 +17,11 @@ models:
     model: /models/qwen3.8-27b-iq3r-s-v4.rad
     tp: 1
     max-num-seqs: 1
-    # Sized for the display on the iGPU, with the whole RX 9070 XT for radiance.
-    # With a monitor on the card, the cache holds only about 25K tokens.
-    # radiance reports this value in /props even when the KV cache holds fewer tokens, and clanker
-    # compacts from it, so it must stay below the "kv_attn' holds N tokens" line of the startup log.
-    # A larger value also takes VRAM from the cache.
-    max-model-len: 61440
+    # With the display on the RX 9070 XT, the startup log reports "kv group 'kv_attn' holds 46192
+    # tokens". radiance reports this value in /props even when the KV cache holds fewer tokens, and
+    # clanker compacts from it, so it must stay at or below that line. A larger value also takes VRAM
+    # from the cache.
+    max-model-len: 46080
     kv-cache-dtype: i8
     # Text only: no vision tower and no media buffers. This gives the KV cache about 164 MiB
     # of VRAM (5K tokens) and frees 879 MiB of pinned host RAM. Image inputs are refused.

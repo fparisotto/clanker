@@ -13,7 +13,7 @@ models:
     model: /models/qwen3.8-27b-iq3r-s-v4.rad
     tp: 1
     max-num-seqs: 1
-    max-model-len: 61440
+    max-model-len: 46080
     kv-cache-dtype: i8
     mm-max-patches: 0
     max-num-batched-tokens: 1024
@@ -23,4 +23,4 @@ models:
     min-p: 0.0
     diagnose: /diagnose
     diagnose-concurrency: 1
-    diagnose-prefill: 1024,4096,16384,49152
+    diagnose-prefill: 1024,4096,16384,45056

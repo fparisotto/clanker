@@ -1,3 +1,9 @@
+//! A self-bootstrapping coding harness with local AI only, inspired by Pi.
+//!
+//! Drives a local OpenAI-compatible inference server, advertises file and
+//! shell tools to the model, and renders the session in the terminal. See
+//! README.md for the full documentation.
+
 use anyhow::Context;
 use chrono::Local;
 use clanker::agent::{self, AgentState, build_system_prompt};
@@ -21,9 +27,11 @@ use tracing_subscriber::util::SubscriberInitExt;
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct Args {
+    /// Base URL of the OpenAI-compatible inference server.
     #[arg(long, default_value = "http://localhost:8100")]
     provider_url: Url,
 
+    /// Bearer token for providers that require one.
     #[arg(long, env = "CLANKER_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
 
@@ -36,35 +44,47 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Print the provider model list as JSON.
     Models,
+    /// Print the provider /props as JSON (llama.cpp).
     Props,
+    /// Run one agent turn on the text, then exit.
     Prompt { text: String },
+    /// Interactive session, terminal only.
     Chat,
 }
 
 #[derive(Debug, clap::Args, Clone)]
 struct Options {
+    /// Model id, defaults to the first model of the provider.
     #[arg(long)]
     model: Option<String>,
 
+    /// Stream the reasoning block of models that produce one.
     #[arg(long, default_value = "false")]
     show_reasoning: bool,
 
+    /// Print per-call token lines and a session token report.
     #[arg(long, default_value = "false")]
     show_summary: bool,
 
+    /// Context window in tokens, read from /props when unset.
     #[arg(long)]
     context_window: Option<usize>,
 
+    /// Tokens kept free of the context window for the answer.
     #[arg(long)]
     reserve_tokens: Option<usize>,
 
+    /// Newest tokens kept verbatim when compacting.
     #[arg(long)]
     keep_recent_tokens: Option<usize>,
 
+    /// Never compact automatically; use /compact by hand.
     #[arg(long, default_value = "false")]
     no_auto_compact: bool,
 
+    /// Read-only session: only read_file, list_dir and grep are permitted.
     #[arg(long, default_value = "false", env = "CLANKER_READ_ONLY")]
     read_only: bool,
 

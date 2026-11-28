@@ -1,0 +1,112 @@
+# clanker
+
+A self-bootstrapping coding harness with local AI only, inspired by [Pi](https://pi.dev).
+
+`clanker` is a coding agent: one Rust binary that drives a local OpenAI-compatible inference server, advertises a small set of file and shell tools to the model, and lets it read, edit and run code in your repository. The repository also carries the containers and recipes to download, serve and benchmark the models themselves, so `clanker` builds and runs the AI it works with. No cloud API, no telemetry: everything runs on your machine.
+
+## Quick start
+
+Run one engine server at a time; each takes most of the VRAM.
+
+```sh
+just                         # list the recipes
+just serve-llama-daisyrose   # serve a model on port 8100
+just chat --show-reasoning   # interactive session against it
+```
+
+## CLI
+
+```
+clanker [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| `models` | Print the provider model list as JSON. |
+| `props` | Print the provider `/props` as JSON (llama.cpp). |
+| `prompt <text>` | Run one agent turn on the text, then exit. |
+| `chat` | Interactive session, terminal only. |
+
+### Options
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--provider-url` | `http://localhost:8100` | Base URL of the OpenAI-compatible server. |
+| `--api-key` | env `CLANKER_API_KEY` | Sent as `Authorization: Bearer`. |
+| `--model` | first model of the provider | Model id. |
+| `--show-reasoning` | off | Stream the reasoning block of reasoning models. |
+| `--show-summary` | off | Per-call token lines and a session token report. |
+| `--context-window` | read from `/props` | Context size in tokens. |
+| `--reserve-tokens` | window/8, min 4096 | Tokens kept free of the window for the answer. |
+| `--keep-recent-tokens` | window/4 | Newest tokens kept verbatim when compacting. |
+| `--no-auto-compact` | off | Never compact automatically; use `/compact`. |
+| `--read-only` | env `CLANKER_READ_ONLY`, off | Only the read tools are permitted. |
+| `--temperature` `--top-p` `--top-k` `--min-p` `--seed` `--max-tokens` | server default | Sampling, sent only when set. |
+| `--reasoning-effort` | server default | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
+
+### Chat commands
+
+- `/compact [focus]` — compact the history now; `focus` steers the summary.
+- `/dump` — write the session state to `clanker-state-<timestamp>.json`.
+
+### Environment
+
+| Variable | Effect |
+| --- | --- |
+| `RUST_LOG` | tracing filter, default `info`. |
+| `NO_COLOR` | disable ANSI colors. |
+| `SHELL` | shell used by the `shell` tool, default `sh`. |
+| `CLANKER_API_KEY` | default for `--api-key`. |
+| `CLANKER_READ_ONLY` | default for `--read-only`. |
+
+## Tools
+
+| Tool | Policy | Description |
+| --- | --- | --- |
+| `read_file` | read | Numbered lines, 50 KiB per call, `offset`/`limit` paging. |
+| `list_dir` | read | One directory level, `.git` and gitignored entries skipped. |
+| `grep` | read | Regex over a glob, at most 200 matching lines. |
+| `write_file` | write | Create or overwrite, parent directories created. |
+| `edit_file` | write | Exact, non-overlapping text replacements. |
+| `shell` | write | `$SHELL -c`, 120 s default timeout, keeps the output tail. |
+
+`write_file` and `edit_file` refuse paths outside the working directory. The read tools have no path restriction, so the model can read dependency sources outside the repository. `shell` runs with your user rights: there is no confirmation step yet. `--read-only` advertises only the read tools and refuses the others at dispatch.
+
+An `AGENTS.md` in the working directory is injected into the system prompt as project instructions.
+
+## Context compaction
+
+Context size is measured from the server-reported prompt size. When it passes `context_window - reserve_tokens`, clanker asks the same model to summarize the oldest messages into a structured checkpoint, keeps the newest `keep_recent_tokens` verbatim, and never cuts between a tool call and its result. The summary replaces the summarized messages and carries the list of read and modified files. Compaction runs automatically before a request, or on demand with `/compact`; its tokens are counted in the session report.
+
+## Engines
+
+`engines/` holds a compose file per inference engine: llama.cpp (Vulkan), radiance (ROCm), Strata (ROCm), Maya (ROCm). The `just` recipes download model weights with SHA-256 verification and serve them on port 8100. `engines/BENCHMARKS.md` has the measured prefill and decode numbers.
+
+## Layout
+
+| Path | Role |
+| --- | --- |
+| `src/main.rs` | CLI: arguments, commands, chat loop. |
+| `src/agent.rs` | Agent loop, system prompt, session state, token ledger. |
+| `src/llamacpp_client.rs` | HTTP/SSE client for the provider. |
+| `src/tools.rs` | Tool schemas and dispatch. |
+| `src/compaction.rs` | History summarization. |
+| `src/ui.rs` | Terminal renderer. |
+| `engines/` | Engine containers, model recipes, benchmarks. |
+
+## Development
+
+### Bootstrap
+
+The initial commits were written by hand, no AI assistance, the old way: reading the OpenAI API docs, building a bare minimal agent, reading Pi code. Once the minimal agent worked, it started writing itself: clanker runs on a local model and edits its own repository. That is the bootstrap. The local models were mainly the Qwen3.8 family, mostly Qwen3.8-Flash-Next served by Strata with a 132K context, on an AMD Ryzen 9 9950X, 64 GB DDR5 RAM and an AMD Radeon RX 9070 XT. Frontier models touched only `engines/` and the `just` recipes that download and serve the models, where a hosted model helps with hardware, quantization and server choices.
+
+### Commands
+
+```sh
+just fmt        # cargo fmt
+just lint       # cargo clippy --all-targets --all-features
+just test       # cargo test
+just check      # fmt + lint + test
+just install    # release build into ~/.local/bin
+just chat-mitm  # chat through mitmweb, for debugging the wire traffic
+```

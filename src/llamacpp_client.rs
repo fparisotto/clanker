@@ -1,3 +1,6 @@
+//! HTTP client for a llama.cpp OpenAI-compatible server: `/props`,
+//! `/v1/models` and `/v1/chat/completions`, in sync or SSE streaming form.
+
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::time::Duration;
@@ -13,12 +16,14 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 use tokio_util::io::StreamReader;
 use tracing::warn;
 
+/// Chat response chunks in arrival order.
 pub type ChatResponseStream = Pin<Box<dyn Stream<Item = anyhow::Result<ChatResponse>> + Send>>;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_STREAM_LINE_BYTES: usize = 4 * 1024 * 1024;
 
+/// A `/v1/chat/completions` request body.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatRequest {
     pub model: String,
@@ -47,32 +52,42 @@ pub struct ChatRequest {
     pub timings_per_token: Option<bool>,
 }
 
+// Generation and sampling options, sent only when set. Doubles as the CLI
+// sampling flags. No doc comment here: clap applies a flattened `Args`
+// struct's doc comment as the parent command's about.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, clap::Args)]
 pub struct RequestOptions {
+    /// Sampling temperature.
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
 
+    /// Nucleus sampling mass.
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f32>,
 
+    /// Top-k sampling cutoff.
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_k: Option<u32>,
 
+    /// Min-p sampling cutoff.
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_p: Option<f32>,
 
+    /// Sampling seed.
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
 
+    /// Reasoning effort for models that support it.
     #[arg(long, value_enum)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
 
+    /// Maximum tokens generated per call.
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
@@ -136,6 +151,7 @@ pub struct FunctionTool {
     pub strict: Option<bool>,
 }
 
+/// A message of the chat history.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: ChatRole,
@@ -277,6 +293,7 @@ pub struct GenerationSettings {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// A chat completion response, or one chunk of a streamed response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatResponse {
     pub id: Option<String>,
@@ -292,6 +309,7 @@ pub struct ChatResponse {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Server-reported per-call timings (llama.cpp extension).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Timings {
     pub cache_n: u32,
@@ -313,6 +331,7 @@ pub struct Timings {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Server-reported token usage of one call.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Usage {
     pub completion_tokens: u64,
@@ -393,6 +412,8 @@ pub struct FunctionCall {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Client for one provider. Cloning is cheap: reqwest keeps a connection
+/// pool behind the inner `Client`.
 #[derive(Debug, Clone)]
 pub struct LlamaCppClient {
     url: Url,
@@ -449,6 +470,7 @@ impl LlamaCppClient {
         Ok(Self { url, http_client })
     }
 
+    /// Send `Authorization: Bearer <api_key>` on every request.
     pub fn with_api_key(self, api_key: &str) -> anyhow::Result<Self> {
         let mut value = HeaderValue::from_str(&format!("Bearer {api_key}"))?;
         value.set_sensitive(true);
@@ -468,6 +490,7 @@ impl LlamaCppClient {
             .read_timeout(READ_TIMEOUT)
     }
 
+    /// GET `/props`: model path, chat template, `n_ctx` and generation defaults.
     pub async fn props(&self) -> anyhow::Result<PropsResponse> {
         let response = self.http_client.get(self.url.join("props")?).send().await?;
         let response = check_status(response).await?;
@@ -476,6 +499,7 @@ impl LlamaCppClient {
         Ok(models)
     }
 
+    /// GET `/v1/models`.
     pub async fn models(&self) -> anyhow::Result<ModelsResponse> {
         let response = self
             .http_client
@@ -488,6 +512,8 @@ impl LlamaCppClient {
         Ok(models)
     }
 
+    /// POST `/v1/chat/completions` with `stream: true`, parsed as an SSE
+    /// chunk stream.
     pub async fn chat_streaming(&self, request: ChatRequest) -> anyhow::Result<ChatResponseStream> {
         let response = self
             .http_client
@@ -513,6 +539,7 @@ impl LlamaCppClient {
         Ok(Box::pin(stream))
     }
 
+    /// POST `/v1/chat/completions` with `stream: false`.
     pub async fn chat_sync(&self, request: ChatRequest) -> anyhow::Result<ChatResponse> {
         let response = self
             .http_client

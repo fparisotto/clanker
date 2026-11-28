@@ -1,3 +1,7 @@
+//! Terminal renderer for agent events: streamed text, tool lines, compaction
+//! reports, token summaries and the chat prompt. Colors are off when stdout
+//! is not a terminal or `NO_COLOR` is set.
+
 use std::io::{self, IsTerminal, Write};
 
 use serde_json::Value;
@@ -19,6 +23,7 @@ const BOLD_MAGENTA: &str = "1;35";
 
 const MAX_TITLE_CHARS: usize = 100;
 
+/// Render settings shared by every line the UI produces.
 #[derive(Debug, Clone, Copy)]
 pub struct Ui {
     ansi: bool,
@@ -28,6 +33,7 @@ pub struct Ui {
 }
 
 impl Ui {
+    /// Colors are on when stdout is a terminal and `NO_COLOR` is unset.
     pub fn new(show_reasoning: bool, show_summary: bool, read_only: bool) -> Self {
         let ansi = io::stdout().is_terminal()
             && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
@@ -43,6 +49,7 @@ impl Ui {
         paint(self.ansi, style, text)
     }
 
+    /// The chat prompt line: context usage badge, read-only badge, cursor.
     pub fn prompt(&self, tokens: usize, window: usize) -> String {
         let percent = (tokens * 100).checked_div(window).unwrap_or(0);
         let usage = format!(
@@ -68,6 +75,7 @@ impl Ui {
         )
     }
 
+    /// One line describing a compaction report.
     pub fn compaction(&self, report: &CompactionReport) -> String {
         let usage = report
             .usage
@@ -165,14 +173,17 @@ impl Ui {
         parts
     }
 
+    /// True when token summaries are printed.
     pub fn show_summary(&self) -> bool {
         self.show_summary
     }
 
+    /// Dim informational line.
     pub fn notice(&self, text: &str) -> String {
         self.paint(DIM, text)
     }
 
+    /// Red error line carrying the full chain of the error.
     pub fn error(&self, err: &anyhow::Error) -> String {
         self.paint(RED, &format!("✗ {err:#}"))
     }
@@ -380,6 +391,8 @@ impl Renderer {
     }
 }
 
+/// Print agent events until the sender closes. Returns the last model call
+/// seen, `None` when the stream carried none.
 pub async fn render(mut rx: Receiver<Output>, ui: Ui) -> anyhow::Result<Option<LastCall>> {
     let mut renderer = Renderer {
         ui,
