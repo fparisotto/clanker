@@ -433,7 +433,8 @@ async fn tool_call_write_file(root_dir: &Path, args: &HashMap<String, Value>) ->
 }
 
 async fn tool_call_read_file(args: &HashMap<String, Value>) -> ToolCallResult {
-    let limit = args.get("limit").and_then(|v| v.as_u64());
+    // `limit: 0` asks for no lines, which no caller means: clamp to one, like `offset`.
+    let limit = args.get("limit").and_then(|v| v.as_u64()).map(|l| l.max(1));
     let offset = args
         .get("offset")
         .and_then(|v| v.as_u64())
@@ -1323,10 +1324,10 @@ for i in range(1, 101):
             execute_tool_call_read_file(&file, Some(1), Some(0)).await?,
             "[Showing lines 1 - 1 of 3 (limit 1). Use offset=2 to continue.]\n   1 | one\n"
         );
-        // limit 0 answers with the header and no lines.
+        // limit 0 is clamped to one line.
         assert_eq!(
             execute_tool_call_read_file(&file, Some(0), None).await?,
-            "[Showing lines 1 - 0 of 3 (limit 0). Use offset=1 to continue.]\n"
+            "[Showing lines 1 - 1 of 3 (limit 1). Use offset=2 to continue.]\n   1 | one\n"
         );
         Ok(())
     }
