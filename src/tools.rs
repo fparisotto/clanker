@@ -1435,6 +1435,88 @@ for i in range(1, 101):
     }
 
     #[tokio::test]
+    async fn test_tool_call_list_dir_errors() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let file = tempdir.path().join("file.txt");
+        tokio::fs::write(&file, "x").await?;
+
+        let mut args = HashMap::new();
+        args.insert("path".to_owned(), Value::String(file.display().to_string()));
+        let err = tool_call_list_dir(&args).await.expect_err("not a dir");
+        assert_eq!(err, format!("Not a directory: {}", file.display()));
+
+        let missing = tempdir.path().join("missing");
+        args.insert(
+            "path".to_owned(),
+            Value::String(missing.display().to_string()),
+        );
+        let err = tool_call_list_dir(&args).await.expect_err("missing dir");
+        assert!(
+            err.starts_with(&format!(
+                "Unable to list dir, path: {}, error: ",
+                missing.display()
+            )),
+            "{err}"
+        );
+
+        let err = tool_call_list_dir(&HashMap::new())
+            .await
+            .expect_err("no path");
+        assert_eq!(err, "Missing or invalid 'path' argument (must be a string)");
+
+        // An empty directory is a result, not an error.
+        let empty = tempdir.path().join("empty");
+        tokio::fs::create_dir(&empty).await?;
+        args.insert(
+            "path".to_owned(),
+            Value::String(empty.display().to_string()),
+        );
+        assert_eq!(
+            tool_call_list_dir(&args).await.expect("empty dir"),
+            "(Directory is empty)\n"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_grep_argument_errors() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let root = tempdir.path();
+        let base = grep_args(root);
+
+        let mut args = base.clone();
+        args.insert("regex".to_owned(), Value::String("(".to_owned()));
+        let err = tool_call_grep(&args).await.expect_err("bad regex");
+        assert!(err.starts_with("Invalid regex, error: "), "{err}");
+
+        let mut args = base.clone();
+        args.insert("glob".to_owned(), Value::String("**/[a-z".to_owned()));
+        let err = tool_call_grep(&args).await.expect_err("bad glob");
+        assert!(err.starts_with("Invalid glob, error: "), "{err}");
+
+        for key in ["root", "glob", "regex"] {
+            let mut args = base.clone();
+            args.remove(key);
+            let err = tool_call_grep(&args).await.expect_err("missing arg");
+            assert_eq!(
+                err,
+                format!("Missing or invalid '{key}' argument (must be a string)")
+            );
+        }
+
+        // No match is an empty result, not an error.
+        let mut args = base;
+        args.insert("regex".to_owned(), Value::String("nothing-here".to_owned()));
+        assert_eq!(tool_call_grep(&args).await.expect("grep"), "");
+
+        // A root that does not exist is reported in the result, the call succeeds.
+        let missing = root.join("missing");
+        let result = tool_call_grep(&grep_args(&missing)).await.expect("grep");
+        assert!(result.starts_with("Errors:\n"), "{result}");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_tool_call_grep_match_limit() -> anyhow::Result<()> {
         let tempdir = tempfile::tempdir()?;
         let many: String = (0..300).map(|_| "needle\n").collect();
