@@ -83,6 +83,20 @@ impl Ui {
         )
     }
 
+    /// One line announcing a compaction call about to run: the context it
+    /// will summarize, in the shape of the prompt badge.
+    pub fn compaction_start(&self, tokens: usize, window: usize) -> String {
+        let percent = (tokens * 100).checked_div(window).unwrap_or(0);
+        self.paint(
+            YELLOW,
+            &format!(
+                "◆ compacting · ~{:.1}k/{:.1}k {percent}% · summarizing…",
+                tokens as f64 / 1000.0,
+                window as f64 / 1000.0,
+            ),
+        )
+    }
+
     /// One line describing a compaction report.
     pub fn compaction(&self, report: &CompactionReport) -> String {
         let usage = report
@@ -376,6 +390,15 @@ impl Renderer {
                 let line = self.ui.tool_result(success, &output);
                 self.write(&format!("{line}\n"))?;
                 self.set_wait("waiting for model")?;
+            }
+            Output::CompactionStart {
+                context_tokens,
+                context_window,
+            } => {
+                self.begin(Block::Tool)?;
+                let line = self.ui.compaction_start(context_tokens, context_window);
+                self.write(&format!("{line}\n"))?;
+                self.set_wait("compacting")?;
             }
             Output::Compaction(report) => {
                 self.begin(Block::Tool)?;

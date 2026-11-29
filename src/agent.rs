@@ -78,6 +78,10 @@ pub enum Output {
         output: String,
     },
     Summary(LastCall),
+    CompactionStart {
+        context_tokens: usize,
+        context_window: usize,
+    },
     Compaction(CompactionReport),
 }
 
@@ -248,6 +252,13 @@ impl AgentState {
     /// The context window the compaction settings target.
     pub fn context_window(&self) -> usize {
         self.compaction.context_window
+    }
+
+    /// True when `compact` would summarize something: a cut point exists.
+    /// Mirrors the start rule of `plan_compaction`.
+    pub fn can_compact(&self) -> bool {
+        let start = if self.summary.is_some() { 2 } else { 1 };
+        find_cut_point(&self.history, start, self.compaction.keep_recent_tokens).is_some()
     }
 
     pub fn record_usage(&mut self, usage: &Usage) {
@@ -426,12 +437,21 @@ pub async fn execute(
 
     let mut loop_counter: u32 = 0;
     loop {
-        let should_compact = {
+        let compaction_start = {
             let state = state.lock().await;
-            state.compaction.should_compact(state.context_tokens())
+            (state.compaction.should_compact(state.context_tokens()) && state.can_compact())
+                .then(|| (state.context_tokens(), state.context_window()))
         };
-        if should_compact && let Some(report) = compact(&state, client, None).await? {
-            event_sender.send(Output::Compaction(report)).await?;
+        if let Some((context_tokens, context_window)) = compaction_start {
+            event_sender
+                .send(Output::CompactionStart {
+                    context_tokens,
+                    context_window,
+                })
+                .await?;
+            if let Some(report) = compact(&state, client, None).await? {
+                event_sender.send(Output::Compaction(report)).await?;
+            }
         }
 
         let request = state.lock().await.request();

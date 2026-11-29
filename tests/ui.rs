@@ -65,6 +65,20 @@ fn timings() -> Timings {
 }
 
 #[test]
+fn test_compaction_start_line() {
+    let ui = plain();
+    assert_eq!(
+        ui.compaction_start(62_300, 128_000),
+        "◆ compacting · ~62.3k/128.0k 48% · summarizing…"
+    );
+    // A zero window must not divide by zero.
+    assert_eq!(
+        ui.compaction_start(10, 0),
+        "◆ compacting · ~0.0k/0.0k 0% · summarizing…"
+    );
+}
+
+#[test]
 fn test_compaction_line() {
     let ui = plain();
     let report = CompactionReport {

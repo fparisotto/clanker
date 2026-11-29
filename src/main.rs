@@ -175,6 +175,15 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
 
         match parse_slash_command(input) {
             Some(Slash::Compact(focus)) => {
+                let start = {
+                    let state = state.lock().await;
+                    state
+                        .can_compact()
+                        .then(|| (state.context_tokens(), state.context_window()))
+                };
+                if let Some((tokens, window)) = start {
+                    println!("{}", ui.compaction_start(tokens, window));
+                }
                 match agent::compact(&state, &client, focus.as_deref()).await {
                     Ok(Some(report)) => println!("{}", ui.compaction(&report)),
                     Ok(None) => println!("{}", ui.notice("Nothing to compact")),

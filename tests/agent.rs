@@ -549,11 +549,19 @@ async fn test_execute_compacts_before_request() -> anyhow::Result<()> {
     assert_eq!(contents(&history).len(), 4);
 
     let mut reports = Vec::new();
+    let mut starts = Vec::new();
     while let Ok(output) = rx.try_recv() {
-        if let Output::Compaction(report) = output {
-            reports.push(report);
+        match output {
+            Output::Compaction(report) => reports.push(report),
+            Output::CompactionStart {
+                context_tokens,
+                context_window,
+            } => starts.push((context_tokens, context_window)),
+            _ => {}
         }
     }
+    // The start event precedes the report and carries the pre-compaction size.
+    assert_eq!(starts, [(902, 1000)]);
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].summarized_messages, 2);
     assert_eq!(reports[0].tokens_before, 902);
@@ -593,6 +601,24 @@ async fn test_execute_compacts_before_request() -> anyhow::Result<()> {
         (2, 2100, 100, 2200, Some(35))
     );
     Ok(())
+}
+
+#[test]
+fn test_can_compact_tracks_cut_point() {
+    let tempdir = Path::new("/");
+    // The system prompt is the only message: nothing to summarize.
+    let state = small_state(tempdir, ToolPolicy::ReadWrite);
+    assert!(!state.can_compact());
+    // One oversized message cannot be cut: a cut point must sit above the
+    // start so the newest messages stay verbatim.
+    let mut state = small_state(tempdir, ToolPolicy::ReadWrite);
+    state.push_message(ChatMessage::user_message("a".repeat(1600)));
+    assert!(!state.can_compact());
+    // Two oversized messages: the newest stays, the older one is summarized.
+    let mut state = small_state(tempdir, ToolPolicy::ReadWrite);
+    state.push_message(ChatMessage::user_message("a".repeat(1600)));
+    state.push_message(ChatMessage::assistant_response("b".repeat(1600), None, []));
+    assert!(state.can_compact());
 }
 
 #[tokio::test]
