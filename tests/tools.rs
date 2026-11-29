@@ -1,17 +1,32 @@
-use clanker::llamacpp_client::ChatCompletionTool;
+use clanker::llamacpp_client::{ChatCompletionTool, FunctionTool};
+use clanker::tools::test_support::{
+    ReadFileArgs, ShellArgs, WriteFileArgs, check_advertised_schema, keep_tail,
+};
 use clanker::tools::{
-    TOOL_EDIT_FILE, TOOL_GREP, TOOL_LIST_DIR, TOOL_READ_FILE, TOOL_SHELL, TOOL_WRITE_FILE,
-    ToolCallResult, ToolPolicy, handle_tool_call,
+    SHELL_DEFAULT_TIMEOUT_SECS, SchemaMode, TOOL_EDIT_FILE, TOOL_GREP, TOOL_LIST_DIR,
+    TOOL_READ_FILE, TOOL_SHELL, TOOL_WRITE_FILE, ToolCallResult, ToolPolicy, as_u64_lenient,
+    expected_shape, handle_tool_call, parse_args, parse_tool_args, validate_tool_args,
 };
 use pretty_assertions::assert_eq;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Every tool call goes through the public dispatch, the same entry point the
-/// agent uses.
+/// agent uses. The session mode only chooses the advertised schema, the dispatch
+/// behaviour is the same in both, so the tool tests run in the standard mode.
 async fn call(policy: ToolPolicy, root: &Path, name: &str, args: Value) -> ToolCallResult {
-    handle_tool_call(policy, root, name, &args.to_string()).await
+    handle_tool_call(policy, SchemaMode::Standard, root, name, &args.to_string()).await
+}
+
+async fn call_in(
+    mode: SchemaMode,
+    policy: ToolPolicy,
+    root: &Path,
+    name: &str,
+    args: Value,
+) -> ToolCallResult {
+    handle_tool_call(policy, mode, root, name, &args.to_string()).await
 }
 
 async fn read_file(path: &Path, limit: Option<u32>, offset: Option<u32>) -> String {
@@ -300,8 +315,14 @@ async fn test_tool_call_edit_file_overlap() -> anyhow::Result<()> {
 async fn test_tool_call_edit_file_rejects_bad_edits() -> anyhow::Result<()> {
     // Shapes the model sends that must come back as an actionable message.
     let cases = [
-        (json!("alpha"), "Missing or invalid 'edits'"),
-        (json!([{"oldText": "alpha"}]), "Missing or invalid 'edits'"),
+        (
+            json!("alpha"),
+            "Invalid arguments for tool 'edit_file': edits: expected an array, got a string",
+        ),
+        (
+            json!([{"oldText": "alpha"}]),
+            "Invalid arguments for tool 'edit_file': edits[0]: missing required property \"newText\"",
+        ),
         (
             json!([]),
             "Missing or invalid 'edits' argument (must be a non-empty array)",
@@ -343,14 +364,18 @@ async fn test_tool_call_edit_file_requires_path() -> anyhow::Result<()> {
     let err = call(ToolPolicy::ReadWrite, root.path(), TOOL_EDIT_FILE, args)
         .await
         .expect_err("missing path");
-    assert_eq!(err, "Missing or invalid 'path' argument (must be a string)");
+    assert_eq!(
+        err,
+        "Invalid arguments for tool 'edit_file': missing required property \"path\". Expected: \
+        {\"edits\": array of {\"newText\": string, \"oldText\": string}, \"path\": string}"
+    );
     Ok(())
 }
 
 #[test]
 fn test_shell_tool_default_timeout() {
     let shell = ToolPolicy::ReadWrite
-        .schemas()
+        .schemas(SchemaMode::Standard)
         .into_iter()
         .find(|tool| {
             matches!(tool, ChatCompletionTool::Function { function } if function.name == TOOL_SHELL)
@@ -522,7 +547,11 @@ async fn test_tool_call_write_file_argument_errors() -> anyhow::Result<()> {
     )
     .await
     .expect_err("missing path");
-    assert_eq!(err, "Missing or invalid 'path' argument (must be a string)");
+    assert_eq!(
+        err,
+        "Invalid arguments for tool 'write_file': missing required property \"path\"; missing \
+        required property \"content\". Expected: {\"content\": string, \"path\": string}"
+    );
 
     let path = root.path().join("f.txt");
     let err = call(
@@ -535,10 +564,11 @@ async fn test_tool_call_write_file_argument_errors() -> anyhow::Result<()> {
     .expect_err("missing content");
     assert_eq!(
         err,
-        "Missing or invalid 'content' argument (must be a string)"
+        "Invalid arguments for tool 'write_file': missing required property \"content\". \
+        Expected: {\"content\": string, \"path\": string}"
     );
 
-    // A content the model sent as a number is the same error.
+    // A content the model sent as a number is rejected before the file is written.
     let err = call(
         ToolPolicy::ReadWrite,
         root.path(),
@@ -549,7 +579,8 @@ async fn test_tool_call_write_file_argument_errors() -> anyhow::Result<()> {
     .expect_err("content not a string");
     assert_eq!(
         err,
-        "Missing or invalid 'content' argument (must be a string)"
+        "Invalid arguments for tool 'write_file': content: expected a string, got an integer. \
+        Expected: {\"content\": string, \"path\": string}"
     );
     assert!(!tokio::fs::try_exists(root.path().join("f.txt")).await?);
     Ok(())
@@ -565,7 +596,11 @@ async fn test_tool_call_read_file_requires_path() -> anyhow::Result<()> {
     )
     .await
     .expect_err("missing path");
-    assert_eq!(err, "Missing or invalid 'path' argument (must be a string)");
+    assert_eq!(
+        err,
+        "Invalid arguments for tool 'read_file': missing required property \"path\". Expected: \
+        {\"limit\"?: integer|null, \"offset\"?: integer|null, \"path\": string}"
+    );
 
     let err = call(
         ToolPolicy::ReadWrite,
@@ -575,7 +610,11 @@ async fn test_tool_call_read_file_requires_path() -> anyhow::Result<()> {
     )
     .await
     .expect_err("path not a string");
-    assert_eq!(err, "Missing or invalid 'path' argument (must be a string)");
+    assert_eq!(
+        err,
+        "Invalid arguments for tool 'read_file': path: expected a string, got an integer. \
+        Expected: {\"limit\"?: integer|null, \"offset\"?: integer|null, \"path\": string}"
+    );
     Ok(())
 }
 
@@ -631,37 +670,46 @@ async fn test_tool_call_shell_timeout_string() -> anyhow::Result<()> {
         .await
         .expect("numeric string timeout");
 
-    // A non-numeric string is an argument error, not a silent default.
+    // A non-numeric string is rejected by the schema, before the command runs.
     let args = json!({"command": "sleep 1", "timeout": "soon"});
     let err = call(ToolPolicy::ReadWrite, Path::new("/"), TOOL_SHELL, args)
         .await
         .expect_err("bad timeout");
     assert_eq!(
         err,
-        "Missing or invalid 'timeout' argument (must be a number of seconds), got \"soon\""
+        "Invalid arguments for tool 'shell': timeout: expected an integer or null, got a string. \
+        Expected: {\"command\": string, \"timeout\"?: integer|null}"
     );
     Ok(())
 }
 
 #[tokio::test]
 async fn test_tool_call_shell_requires_command() -> anyhow::Result<()> {
-    for command in [Value::Null, Value::Number(7.into())] {
-        let args = json!({"command": command});
-        let err = call(ToolPolicy::ReadWrite, Path::new("/"), TOOL_SHELL, args)
-            .await
-            .expect_err("no command");
-        assert_eq!(
-            err,
-            "Missing or invalid 'command' argument (must be a string)"
+    let cases = [
+        (
+            json!({"command": null}),
+            "property \"command\" must not be null",
+        ),
+        (
+            json!({"command": 7}),
+            "command: expected a string, got an integer",
+        ),
+        (json!({}), "missing required property \"command\""),
+    ];
+    for (args, expected) in cases {
+        let err = call(
+            ToolPolicy::ReadWrite,
+            Path::new("/"),
+            TOOL_SHELL,
+            args.clone(),
+        )
+        .await
+        .expect_err("no command");
+        assert!(
+            err.starts_with(&format!("Invalid arguments for tool 'shell': {expected}")),
+            "{args}: {err}"
         );
     }
-    let err = call(ToolPolicy::ReadWrite, Path::new("/"), TOOL_SHELL, json!({}))
-        .await
-        .expect_err("missing command");
-    assert_eq!(
-        err,
-        "Missing or invalid 'command' argument (must be a string)"
-    );
     Ok(())
 }
 
@@ -702,7 +750,11 @@ async fn test_tool_call_list_dir_errors() -> anyhow::Result<()> {
     let err = call(ToolPolicy::ReadWrite, root, TOOL_LIST_DIR, json!({}))
         .await
         .expect_err("no path");
-    assert_eq!(err, "Missing or invalid 'path' argument (must be a string)");
+    assert_eq!(
+        err,
+        "Invalid arguments for tool 'list_dir': missing required property \"path\". Expected: \
+        {\"path\": string}"
+    );
 
     // An empty directory is a result, not an error.
     let empty = root.join("empty");
@@ -748,7 +800,10 @@ async fn test_tool_call_grep_argument_errors() -> anyhow::Result<()> {
             .expect_err("missing arg");
         assert_eq!(
             err,
-            format!("Missing or invalid '{key}' argument (must be a string)")
+            format!(
+                "Invalid arguments for tool 'grep': missing required property \"{key}\". \
+                Expected: {{\"glob\": string, \"regex\": string, \"root\": string}}"
+            )
         );
     }
 
@@ -869,9 +924,9 @@ async fn test_tool_call_read_file_binary() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn tool_names(policy: ToolPolicy) -> Vec<String> {
+fn tool_names(policy: ToolPolicy, mode: SchemaMode) -> Vec<String> {
     policy
-        .schemas()
+        .schemas(mode)
         .iter()
         .map(|tool| match tool {
             ChatCompletionTool::Function { function } => function.name.clone(),
@@ -883,11 +938,26 @@ fn tool_names(policy: ToolPolicy) -> Vec<String> {
 #[test]
 fn test_tool_policy_schemas() {
     assert_eq!(
-        tool_names(ToolPolicy::ReadOnly),
+        tool_names(ToolPolicy::ReadOnly, SchemaMode::Standard),
         [TOOL_READ_FILE, TOOL_LIST_DIR, TOOL_GREP]
     );
     assert_eq!(
-        tool_names(ToolPolicy::ReadWrite),
+        tool_names(ToolPolicy::ReadWrite, SchemaMode::Standard),
+        [
+            TOOL_READ_FILE,
+            TOOL_LIST_DIR,
+            TOOL_GREP,
+            TOOL_WRITE_FILE,
+            TOOL_EDIT_FILE,
+            TOOL_SHELL
+        ]
+    );
+    assert_eq!(
+        tool_names(ToolPolicy::ReadOnly, SchemaMode::Strict),
+        [TOOL_READ_FILE, TOOL_LIST_DIR, TOOL_GREP]
+    );
+    assert_eq!(
+        tool_names(ToolPolicy::ReadWrite, SchemaMode::Strict),
         [
             TOOL_READ_FILE,
             TOOL_LIST_DIR,
@@ -926,9 +996,15 @@ async fn test_read_only_dispatch_refuses_write_tools() -> anyhow::Result<()> {
         ),
     ];
     for (name, args) in cases {
-        let err = handle_tool_call(ToolPolicy::ReadOnly, root.path(), name, &args)
-            .await
-            .expect_err("refused");
+        let err = handle_tool_call(
+            ToolPolicy::ReadOnly,
+            SchemaMode::Standard,
+            root.path(),
+            name,
+            &args,
+        )
+        .await
+        .expect_err("refused");
         assert!(err.contains("not permitted"), "{err}");
     }
     assert!(!tokio::fs::try_exists(&target).await?);
@@ -938,15 +1014,44 @@ async fn test_read_only_dispatch_refuses_write_tools() -> anyhow::Result<()> {
 #[tokio::test]
 async fn test_handle_tool_call_rejects_invalid_args() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
-    // The model reads the parse error as the tool result, so it must name the tool.
-    for args in ["", "not json", "\"echo hi\"", "[1,2]", r#"{"command":}"#] {
-        let err = handle_tool_call(ToolPolicy::ReadWrite, root.path(), TOOL_SHELL, args)
-            .await
-            .expect_err("invalid args");
-        assert!(
-            err.starts_with("Invalid args for 'shell' tool, error: "),
-            "{args}: {err}"
-        );
+    // The model reads this as the tool result, so every shape it can send gets a
+    // message that names the tool and the accepted shape.
+    let cases = [
+        // llama.cpp sends "" for a call with no arguments.
+        (
+            "",
+            "Invalid arguments for tool 'shell': missing required property \"command\"",
+        ),
+        ("not json", "Invalid JSON arguments for tool 'shell': "),
+        (
+            r#"{"command":}"#,
+            "Invalid JSON arguments for tool 'shell': ",
+        ),
+        (
+            "\"echo hi\"",
+            "Invalid arguments for tool 'shell': expected an object, got a string",
+        ),
+        (
+            "[1,2]",
+            "Invalid arguments for tool 'shell': expected an object, got an array",
+        ),
+        // A stream that ends in the middle of the arguments.
+        (
+            r#"{"command": "ec"#,
+            "Invalid JSON arguments for tool 'shell': ",
+        ),
+    ];
+    for (args, expected) in cases {
+        let err = handle_tool_call(
+            ToolPolicy::ReadWrite,
+            SchemaMode::Standard,
+            root.path(),
+            TOOL_SHELL,
+            args,
+        )
+        .await
+        .expect_err("invalid args");
+        assert!(err.starts_with(expected), "{args}: {err}");
     }
     Ok(())
 }
@@ -954,11 +1059,65 @@ async fn test_handle_tool_call_rejects_invalid_args() -> anyhow::Result<()> {
 #[tokio::test]
 async fn test_handle_tool_call_rejects_unknown_tool() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
-    // A name outside the tool list passes the policy check and reaches the dispatch fallback.
-    let err = handle_tool_call(ToolPolicy::ReadWrite, root.path(), "drop_table", "{}")
+    // A name outside the tool list passes the policy check and reaches the schema lookup.
+    let err = handle_tool_call(
+        ToolPolicy::ReadWrite,
+        SchemaMode::Standard,
+        root.path(),
+        "drop_table",
+        "{}",
+    )
+    .await
+    .expect_err("unknown tool");
+    assert_eq!(
+        err,
+        "Unknown tool 'drop_table'. Available tools: edit_file, grep, list_dir, read_file, shell, \
+        write_file"
+    );
+
+    // In read-only mode the list names only the tools the session can use.
+    let err = handle_tool_call(
+        ToolPolicy::ReadOnly,
+        SchemaMode::Standard,
+        root.path(),
+        "drop_table",
+        "{}",
+    )
+    .await
+    .expect_err("unknown tool");
+    assert_eq!(
+        err,
+        "Unknown tool 'drop_table'. Available tools: grep, list_dir, read_file"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_handle_tool_call_rejects_a_bad_call_without_running_the_tool() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let marker = root.path().join("marker");
+    let target = root.path().join("target.txt");
+
+    // The command asks for a side effect. A rejected call must not spawn it.
+    let args = json!({"command": format!("touch {}", marker.display()), "timeout": "soon"});
+    let err = call(ToolPolicy::ReadWrite, root.path(), TOOL_SHELL, args)
         .await
-        .expect_err("unknown tool");
-    assert_eq!(err, "Tool unsupported: drop_table");
+        .expect_err("bad timeout");
+    assert!(
+        err.starts_with("Invalid arguments for tool 'shell': "),
+        "{err}"
+    );
+    assert!(!tokio::fs::try_exists(&marker).await?);
+
+    let args = json!({"path": target, "content": null});
+    let err = call(ToolPolicy::ReadWrite, root.path(), TOOL_WRITE_FILE, args)
+        .await
+        .expect_err("bad content");
+    assert!(
+        err.starts_with("Invalid arguments for tool 'write_file': "),
+        "{err}"
+    );
+    assert!(!tokio::fs::try_exists(&target).await?);
     Ok(())
 }
 
@@ -998,5 +1157,607 @@ async fn test_read_only_reads_outside_root() -> anyhow::Result<()> {
     .await
     .expect("grep");
     assert!(ok.contains("needle"), "{ok}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The pieces of the dispatch a model call does not go through on its own:
+// output truncation, schema validation, and the struct the validated JSON
+// becomes.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_keep_tail() {
+    assert_eq!(keep_tail("a\nb\nc\n", 5, 100), "a\nb\nc\n");
+    assert_eq!(
+        keep_tail("a\nb\nc\n", 2, 100),
+        "[Output truncated: showing the last 2 of 3 lines]\nb\nc"
+    );
+    assert_eq!(
+        keep_tail("aaaa\nbbbb\ncccc\n", 10, 10),
+        "[Output truncated: showing the last 2 of 3 lines]\nbbbb\ncccc"
+    );
+    // 'é' is 2 bytes: a cut at 3 bytes from the end moves to the next char boundary.
+    assert_eq!(
+        keep_tail("ééééé", 10, 3),
+        "[Output truncated: showing the end of the last line, 1 lines in total]\né"
+    );
+}
+
+/// The schema the ReadWrite policy advertises for one tool in the standard mode.
+fn schema_of(tool: &str) -> Value {
+    schema_of_in(ToolPolicy::ReadWrite, SchemaMode::Standard, tool)
+}
+
+fn schema_of_in(policy: ToolPolicy, mode: SchemaMode, tool: &str) -> Value {
+    policy
+        .schemas(mode)
+        .into_iter()
+        .find_map(|advertised| match advertised {
+            ChatCompletionTool::Function { function } if function.name == tool => {
+                Some(function.parameters.expect("tool parameters"))
+            }
+            ChatCompletionTool::Function { .. } | ChatCompletionTool::Custom { .. } => None,
+        })
+        .expect("the policy advertises the tool")
+}
+
+/// The whole advertised tool of one tool name: name, description, schema, strict.
+fn advertised(policy: ToolPolicy, mode: SchemaMode, tool: &str) -> FunctionTool {
+    policy
+        .schemas(mode)
+        .into_iter()
+        .find_map(|advertised| match advertised {
+            ChatCompletionTool::Function { function } if function.name == tool => Some(function),
+            ChatCompletionTool::Function { .. } | ChatCompletionTool::Custom { .. } => None,
+        })
+        .expect("the policy advertises the tool")
+}
+
+#[test]
+fn test_advertised_schemas_are_validatable() {
+    for policy in [ToolPolicy::ReadOnly, ToolPolicy::ReadWrite] {
+        for mode in [SchemaMode::Standard, SchemaMode::Strict] {
+            for tool in policy.schemas(mode) {
+                let ChatCompletionTool::Function { function } = tool else {
+                    unreachable!("a policy advertises only function tools")
+                };
+                let parameters = function.parameters.expect("tool parameters");
+                check_advertised_schema(&function.name, &parameters).expect("validatable schema");
+                // A required key the schema does not describe cannot be validated.
+                let properties = parameters["properties"].as_object().expect("properties");
+                for key in parameters["required"].as_array().expect("required") {
+                    let key = key.as_str().expect("string key");
+                    assert!(
+                        properties.contains_key(key),
+                        "tool '{}' requires '{key}', which is not in \"properties\"",
+                        function.name
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_validate_missing_required() {
+    let schema = schema_of(TOOL_READ_FILE);
+    let err = validate_tool_args(TOOL_READ_FILE, &schema, &json!({})).unwrap_err();
+    assert_eq!(
+        err,
+        "Invalid arguments for tool 'read_file': missing required property \"path\". \
+        Expected: {\"limit\"?: integer|null, \"offset\"?: integer|null, \"path\": string}"
+    );
+}
+
+#[test]
+fn test_validate_typo_is_reported_next_to_the_real_name() {
+    let schema = schema_of(TOOL_READ_FILE);
+    let err = validate_tool_args(TOOL_READ_FILE, &schema, &json!({"offsett": 20})).unwrap_err();
+    assert_eq!(
+        err,
+        "Invalid arguments for tool 'read_file': missing required property \"path\"; \
+        unknown property \"offsett\". Expected: {\"limit\"?: integer|null, \"offset\"?: \
+        integer|null, \"path\": string}"
+    );
+}
+
+#[test]
+fn test_validate_wrong_types() {
+    let schema = schema_of(TOOL_READ_FILE);
+    let cases: [(Value, &str); 5] = [
+        (
+            json!({"path": 7}),
+            "path: expected a string, got an integer",
+        ),
+        (
+            json!({"path": "a.rs", "offset": "soon"}),
+            "offset: expected an integer or null, got a string",
+        ),
+        (
+            json!({"path": "a.rs", "offset": -1}),
+            "offset: expected an integer >= 0, got -1",
+        ),
+        (json!({"path": null}), "property \"path\" must not be null"),
+        (json!("echo hi"), "expected an object, got a string"),
+    ];
+    for (args, expected) in cases {
+        let err = validate_tool_args(TOOL_READ_FILE, &schema, &args).unwrap_err();
+        assert!(
+            err.contains(expected),
+            "args {args}: expected {expected}, got {err}"
+        );
+    }
+}
+
+#[test]
+fn test_validate_accepts_numbers_the_model_sent_as_strings() {
+    let schema = schema_of(TOOL_READ_FILE);
+    validate_tool_args(
+        TOOL_READ_FILE,
+        &schema,
+        &json!({"path": "a.rs", "offset": "40", "limit": "20"}),
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_validate_treats_a_null_optional_as_absent() {
+    let schema = schema_of(TOOL_READ_FILE);
+    validate_tool_args(
+        TOOL_READ_FILE,
+        &schema,
+        &json!({"path": "a.rs", "offset": null, "limit": null}),
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_validate_nested_edits_report_the_element_index() {
+    let schema = schema_of(TOOL_EDIT_FILE);
+    let err = validate_tool_args(
+        TOOL_EDIT_FILE,
+        &schema,
+        &json!({"path": "a.txt", "edits": [{"oldText": "a", "newText": "b"}, {"oldText": "c"}]}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        "Invalid arguments for tool 'edit_file': edits[1]: missing required property \"newText\". \
+        Expected: {\"edits\": array of {\"newText\": string, \"oldText\": string}, \"path\": string}"
+    );
+}
+
+#[test]
+fn test_validate_edits_shape() {
+    let schema = schema_of(TOOL_EDIT_FILE);
+    let cases: [(Value, &str); 3] = [
+        (
+            json!({"path": "a.txt", "edits": "nope"}),
+            "edits: expected an array, got a string",
+        ),
+        (
+            json!({"path": "a.txt", "edits": [{"oldText": "a", "newText": "b", "extra": 1}]}),
+            "edits[0]: unknown property \"extra\"",
+        ),
+        (
+            json!({"path": "a.txt", "edits": [{"oldText": "a", "newText": null}]}),
+            "edits[0]: property \"newText\" must not be null",
+        ),
+    ];
+    for (args, expected) in cases {
+        let err = validate_tool_args(TOOL_EDIT_FILE, &schema, &args).unwrap_err();
+        assert!(
+            err.contains(expected),
+            "args {args}: expected {expected}, got {err}"
+        );
+    }
+}
+
+#[test]
+fn test_validate_error_cap() {
+    let schema = schema_of(TOOL_SHELL);
+    let args = json!({
+        "command": "echo",
+        "a": 1,
+        "b": 2,
+        "c": 3,
+        "d": 4,
+        "e": 5,
+        "f": 6,
+        "g": 7
+    });
+    let err = validate_tool_args(TOOL_SHELL, &schema, &args).unwrap_err();
+    assert_eq!(
+        err,
+        "Invalid arguments for tool 'shell': unknown property \"a\"; unknown property \"b\"; \
+        unknown property \"c\"; unknown property \"d\"; unknown property \"e\"; (+2 more). \
+        Expected: {\"command\": string, \"timeout\"?: integer|null}"
+    );
+}
+
+#[test]
+fn test_validate_rejects_a_schema_it_cannot_check() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"a": {"type": "string"}},
+        "required": ["a"],
+        "enum": ["x"]
+    });
+    let err = validate_tool_args(TOOL_GREP, &schema, &json!({"a": "x"})).unwrap_err();
+    assert_eq!(
+        err,
+        "Schema for tool 'grep' is invalid: keyword 'enum' is not supported by the validator"
+    );
+
+    let schema = json!({"type": "object", "properties": {}, "type2": "object"});
+    let err = validate_tool_args(TOOL_GREP, &schema, &json!({})).unwrap_err();
+    assert_eq!(
+        err,
+        "Schema for tool 'grep' is invalid: keyword 'type2' is not supported by the validator"
+    );
+
+    let schema = json!({"type": "object", "properties": {"a": {"type": "nope"}}});
+    let err = validate_tool_args(TOOL_GREP, &schema, &json!({"a": "x"})).unwrap_err();
+    assert_eq!(
+        err,
+        "Schema for tool 'grep' is invalid: unsupported type 'nope'"
+    );
+
+    let schema = json!({
+        "type": "object",
+        "properties": {"a": {"type": "string"}},
+        "additionalProperties": true
+    });
+    let err = validate_tool_args(TOOL_GREP, &schema, &json!({"a": "x"})).unwrap_err();
+    assert_eq!(
+        err,
+        "Schema for tool 'grep' is invalid: \"additionalProperties\" must be false: the \
+        validator rejects properties the schema does not list"
+    );
+}
+
+#[test]
+fn test_expected_shape_of_every_tool() {
+    let expected: [(&str, &str); 6] = [
+        (
+            TOOL_READ_FILE,
+            "{\"limit\"?: integer|null, \"offset\"?: integer|null, \"path\": string}",
+        ),
+        (TOOL_WRITE_FILE, "{\"content\": string, \"path\": string}"),
+        (
+            TOOL_EDIT_FILE,
+            "{\"edits\": array of {\"newText\": string, \"oldText\": string}, \"path\": string}",
+        ),
+        (TOOL_LIST_DIR, "{\"path\": string}"),
+        (
+            TOOL_GREP,
+            "{\"glob\": string, \"regex\": string, \"root\": string}",
+        ),
+        (
+            TOOL_SHELL,
+            "{\"command\": string, \"timeout\"?: integer|null}",
+        ),
+    ];
+    for (tool, shape) in expected {
+        assert_eq!(expected_shape(&schema_of(tool)), shape, "{tool}");
+    }
+}
+
+#[test]
+fn test_parse_tool_args() {
+    // llama.cpp sends "" for a call with no arguments.
+    assert_eq!(
+        parse_tool_args(TOOL_SHELL, "").unwrap(),
+        Value::Object(Map::new())
+    );
+    assert_eq!(
+        parse_tool_args(TOOL_SHELL, "  ").unwrap(),
+        Value::Object(Map::new())
+    );
+    let err = parse_tool_args(TOOL_SHELL, "{\"command\": \"echo").unwrap_err();
+    assert!(
+        err.starts_with("Invalid JSON arguments for tool 'shell': "),
+        "{err}"
+    );
+    assert!(err.ends_with("Arguments: {\"command\": \"echo"), "{err}");
+}
+
+#[test]
+fn test_as_u64_lenient() {
+    assert_eq!(as_u64_lenient(&json!(120)), Some(120));
+    assert_eq!(as_u64_lenient(&json!("120")), Some(120));
+    assert_eq!(as_u64_lenient(&json!("soon")), None);
+    assert_eq!(as_u64_lenient(&json!(-1)), None);
+    assert_eq!(as_u64_lenient(&json!(true)), None);
+}
+
+#[test]
+fn test_validate_union_type_of_an_optional() {
+    let schema = schema_of(TOOL_READ_FILE);
+    let err = validate_tool_args(
+        TOOL_READ_FILE,
+        &schema,
+        &json!({"path": "a.rs", "offset": {}}),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("offset: expected an integer or null, got an object"),
+        "{err}"
+    );
+}
+
+#[test]
+fn test_parse_args_reads_the_validated_payload() {
+    let args: ReadFileArgs = parse_args(
+        TOOL_READ_FILE,
+        json!({"path": "a.rs", "offset": "40", "limit": null}),
+    )
+    .unwrap();
+    assert_eq!(args.path, "a.rs");
+    assert_eq!(args.offset, Some(40));
+    assert_eq!(args.limit, None);
+
+    let args: ShellArgs = parse_args(TOOL_SHELL, json!({"command": "echo hi"})).unwrap();
+    assert_eq!(args.timeout, None);
+}
+
+#[test]
+fn test_parse_args_reports_a_schema_that_does_not_match_the_struct() {
+    let err = parse_args::<WriteFileArgs>(TOOL_WRITE_FILE, json!({"path": "a.rs"})).unwrap_err();
+    assert!(
+        err.starts_with("Schema for tool 'write_file' does not match its arguments: "),
+        "{err}"
+    );
+}
+
+#[test]
+fn test_shell_timeout_description_carries_the_default() {
+    let schema = schema_of(TOOL_SHELL);
+    let description = schema["properties"]["timeout"]["description"]
+        .as_str()
+        .expect("the timeout property has a description");
+    assert!(
+        description.contains(&format!("default {SHELL_DEFAULT_TIMEOUT_SECS}")),
+        "{description}"
+    );
+}
+
+/// The `required` list of a schema, in the order the schema lists it.
+fn required_of(schema: &Value) -> Vec<String> {
+    schema["required"]
+        .as_array()
+        .expect("required")
+        .iter()
+        .map(|key| key.as_str().expect("string key").to_owned())
+        .collect()
+}
+
+#[test]
+fn test_strict_flag_of_the_advertised_tools() {
+    for policy in [ToolPolicy::ReadOnly, ToolPolicy::ReadWrite] {
+        for name in tool_names(policy, SchemaMode::Strict) {
+            let standard = advertised(policy, SchemaMode::Standard, &name);
+            assert_eq!(standard.strict, None, "{name} in standard mode");
+            let strict = advertised(policy, SchemaMode::Strict, &name);
+            assert_eq!(strict.strict, Some(true), "{name} in strict mode");
+        }
+    }
+}
+
+#[test]
+fn test_strict_schema_requires_every_property() {
+    let cases: [(&str, &[&str]); 6] = [
+        (TOOL_READ_FILE, &["limit", "offset", "path"]),
+        (TOOL_LIST_DIR, &["path"]),
+        (TOOL_GREP, &["glob", "regex", "root"]),
+        (TOOL_WRITE_FILE, &["content", "path"]),
+        (TOOL_EDIT_FILE, &["edits", "path"]),
+        (TOOL_SHELL, &["command", "timeout"]),
+    ];
+    for (name, expected) in cases {
+        let schema = schema_of_in(ToolPolicy::ReadWrite, SchemaMode::Strict, name);
+        assert_eq!(
+            required_of(&schema),
+            expected,
+            "{name} requires every property in strict mode"
+        );
+        assert_eq!(
+            schema["additionalProperties"],
+            json!(false),
+            "{name} closes the object"
+        );
+        assert!(
+            schema.get("default").is_none(),
+            "{name} drops the default of the struct"
+        );
+    }
+    // The nested edit object gets the same shape: a grammar builder reads the
+    // same shape at every level.
+    let schema = schema_of_in(ToolPolicy::ReadWrite, SchemaMode::Strict, TOOL_EDIT_FILE);
+    let items = &schema["properties"]["edits"]["items"];
+    assert_eq!(required_of(items), ["newText", "oldText"]);
+    assert_eq!(items["additionalProperties"], json!(false));
+}
+
+#[test]
+fn test_strict_schema_keeps_the_optional_fields_nullable() {
+    let schema = schema_of_in(ToolPolicy::ReadWrite, SchemaMode::Strict, TOOL_READ_FILE);
+    assert_eq!(
+        schema["properties"]["offset"]["type"],
+        json!(["integer", "null"]),
+        "an optional field stays a union with null"
+    );
+    assert_eq!(
+        schema["properties"]["offset"]["minimum"],
+        json!(0),
+        "the bound the validator checks survives"
+    );
+    assert_eq!(
+        schema["properties"]["path"]["type"],
+        json!("string"),
+        "a required field does not allow null"
+    );
+    // The standard schema keeps marking them optional, which is what the model
+    // needs to know to omit them.
+    let standard = schema_of(TOOL_READ_FILE);
+    assert_eq!(required_of(&standard), ["path"]);
+}
+
+#[test]
+fn test_validate_against_the_strict_schema() {
+    let schema = schema_of_in(ToolPolicy::ReadWrite, SchemaMode::Strict, TOOL_READ_FILE);
+    // The grammar sends every property, the optional ones as null: that is the
+    // strict-mode form of "not set", not a type error.
+    validate_tool_args(
+        TOOL_READ_FILE,
+        &schema,
+        &json!({"path": "a.rs", "offset": null, "limit": null}),
+    )
+    .expect("null on a nullable required property");
+    validate_tool_args(
+        TOOL_READ_FILE,
+        &schema,
+        &json!({"path": "a.rs", "offset": "40", "limit": 10}),
+    )
+    .expect("numbers as strings are accepted in both modes");
+    let err = validate_tool_args(
+        TOOL_READ_FILE,
+        &schema,
+        &json!({"path": null, "offset": null, "limit": null}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        "Invalid arguments for tool 'read_file': property \"path\" must not be null. \
+        Expected: {\"limit\": integer|null, \"offset\": integer|null, \"path\": string}"
+    );
+    // A property the tool has never had is refused in strict mode as well.
+    let err = validate_tool_args(
+        TOOL_READ_FILE,
+        &schema,
+        &json!({"path": "a.rs", "offset": null, "limit": null, "lines": 3}),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("unknown property \"lines\""),
+        "strict mode adds no freedom: {err}"
+    );
+}
+
+#[test]
+fn test_expected_shape_of_the_strict_schema() {
+    let expected: [(&str, &str); 6] = [
+        (
+            TOOL_READ_FILE,
+            "{\"limit\": integer|null, \"offset\": integer|null, \"path\": string}",
+        ),
+        (TOOL_WRITE_FILE, "{\"content\": string, \"path\": string}"),
+        (
+            TOOL_EDIT_FILE,
+            "{\"edits\": array of {\"newText\": string, \"oldText\": string}, \"path\": string}",
+        ),
+        (TOOL_LIST_DIR, "{\"path\": string}"),
+        (
+            TOOL_GREP,
+            "{\"glob\": string, \"regex\": string, \"root\": string}",
+        ),
+        (
+            TOOL_SHELL,
+            "{\"command\": string, \"timeout\": integer|null}",
+        ),
+    ];
+    for (tool, shape) in expected {
+        let schema = schema_of_in(ToolPolicy::ReadWrite, SchemaMode::Strict, tool);
+        assert_eq!(expected_shape(&schema), shape, "{tool}");
+    }
+}
+
+#[tokio::test]
+async fn test_dispatch_runs_a_strict_call() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let target = tempdir.path().join("target.txt");
+    tokio::fs::write(&target, "alpha\nbravo\n").await?;
+
+    // A payload of the shape the grammar enforces: every property present, the
+    // optional ones null. Same tool, same behaviour as in standard mode.
+    let args = json!({"path": target, "offset": null, "limit": null});
+    let result = call_in(
+        SchemaMode::Strict,
+        ToolPolicy::ReadWrite,
+        tempdir.path(),
+        TOOL_READ_FILE,
+        args,
+    )
+    .await
+    .expect("read file");
+    assert_eq!(
+        result.lines().next().expect("header"),
+        "[Showing lines 1 - 2 of 2 (End of file)]"
+    );
+
+    let args = json!({"path": target, "offset": 2, "limit": null});
+    let result = call_in(
+        SchemaMode::Strict,
+        ToolPolicy::ReadWrite,
+        tempdir.path(),
+        TOOL_READ_FILE,
+        args,
+    )
+    .await
+    .expect("read file");
+    assert_eq!(
+        result.lines().next().expect("header"),
+        "[Showing lines 2 - 2 of 2 (End of file)]"
+    );
+
+    let args = json!({"command": "echo bravo", "timeout": null});
+    let result = call_in(
+        SchemaMode::Strict,
+        ToolPolicy::ReadWrite,
+        tempdir.path(),
+        TOOL_SHELL,
+        args,
+    )
+    .await
+    .expect("shell");
+    assert!(result.contains("bravo"), "{result}");
+
+    // The bounds of the schema are checked in strict mode as well.
+    let args = json!({"path": target, "offset": -1, "limit": null});
+    let err = call_in(
+        SchemaMode::Strict,
+        ToolPolicy::ReadWrite,
+        tempdir.path(),
+        TOOL_READ_FILE,
+        args,
+    )
+    .await
+    .expect_err("negative offset");
+    assert!(
+        err.contains("offset: expected an integer >= 0, got -1"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_dispatch_refuses_strict_mode_write_tools() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let target = root.path().join("target.txt");
+    let args = json!({"path": target, "content": "x"});
+    let err = call_in(
+        SchemaMode::Strict,
+        ToolPolicy::ReadOnly,
+        root.path(),
+        TOOL_WRITE_FILE,
+        args,
+    )
+    .await
+    .expect_err("read-only refuses the write tool");
+    assert!(
+        err.starts_with("Tool 'write_file' is not permitted in this session (read-only mode)"),
+        "{err}"
+    );
     Ok(())
 }

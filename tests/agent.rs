@@ -10,7 +10,7 @@ use clanker::compaction::CompactionSettings;
 use clanker::llamacpp_client::{
     ChatMessage, LlamaCppClient, Model, Object, ReasoningEffort, RequestOptions, Usage,
 };
-use clanker::tools::ToolPolicy;
+use clanker::tools::{SchemaMode, ToolPolicy};
 use common::{fake_server, fake_status_server, summary_body, usage};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -46,6 +46,10 @@ fn usage_chunk(prompt: u64, completion: u64, reasoning: Option<u64>, cached: u64
 }
 
 fn new_state(root_dir: &Path, policy: ToolPolicy) -> Arc<Mutex<AgentState>> {
+    new_state_in(root_dir, policy, SchemaMode::Standard)
+}
+
+fn new_state_in(root_dir: &Path, policy: ToolPolicy, mode: SchemaMode) -> Arc<Mutex<AgentState>> {
     let model = Model {
         id: "test-model".to_owned(),
         object: Some(Object::Model),
@@ -58,6 +62,7 @@ fn new_state(root_dir: &Path, policy: ToolPolicy) -> Arc<Mutex<AgentState>> {
         model,
         root_dir.to_path_buf(),
         policy,
+        mode,
         "system".to_owned(),
         RequestOptions::default(),
         CompactionSettings::for_context_window(65536),
@@ -476,6 +481,7 @@ fn small_state(root_dir: &Path, policy: ToolPolicy) -> AgentState {
         model,
         root_dir.to_path_buf(),
         policy,
+        SchemaMode::Standard,
         "system".to_owned(),
         options,
         settings,
@@ -927,5 +933,275 @@ async fn test_build_system_prompt_per_policy() -> anyhow::Result<()> {
     assert!(read_write.contains("- Use shell for file operations"));
     assert!(read_write.contains("- Use write_file only for new files"));
     assert!(!read_write.contains("Read-only mode"));
+    Ok(())
+}
+
+/// One tool call in a streamed response, as the server sends it.
+fn tool_call(id: &str, name: &str, args: &str) -> Value {
+    delta(
+        json!({"tool_calls": [{"index": 0, "id": id, "type": "function",
+                "function": {"name": name, "arguments": args}}]}),
+        None,
+    )
+}
+
+fn stop() -> Value {
+    delta(json!({}), Some("stop"))
+}
+
+fn tool_calls_done() -> Value {
+    delta(json!({}), Some("tool_calls"))
+}
+
+#[tokio::test]
+async fn test_execute_rejects_invalid_tool_call_args() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let target = tempdir.path().join("x.txt");
+    // The shape a model sends when it serializes the content as a number.
+    let args = json!({"path": target, "content": 7}).to_string();
+    let first = sse(&[
+        tool_call("call_bad", "write_file", &args),
+        tool_calls_done(),
+    ]);
+    let second = sse(&[delta(json!({"content": "done"}), None), stop()]);
+    let (url, server) = fake_server(vec![first, second]).await?;
+
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let (tx, mut rx) = mpsc::channel(100);
+    execute(state.clone(), &client, tx).await?;
+
+    let mut results = Vec::new();
+    while let Ok(output) = rx.try_recv() {
+        if let Output::ToolResult {
+            name,
+            success,
+            output,
+        } = output
+        {
+            results.push((name, success, output));
+        }
+    }
+    assert_eq!(results.len(), 1);
+    let (name, success, content) = &results[0];
+    assert_eq!(name, "write_file");
+    assert!(!success);
+    assert_eq!(
+        content,
+        "Invalid arguments for tool 'write_file': content: expected a string, got an integer. \
+        Expected: {\"content\": string, \"path\": string}"
+    );
+
+    // The rejected call never runs: the file the command asked for does not exist.
+    assert!(!tokio::fs::try_exists(&target).await?);
+
+    // The assistant message keeps the call, and the tool answer carries the reason,
+    // so the model reads its own bad call next to the fix.
+    let history = serde_json::to_value(state.lock().await.history().collect::<Vec<_>>())?;
+    let roles: Vec<_> = history
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|m| m["role"].as_str().expect("role").to_owned())
+        .collect();
+    assert_eq!(roles, ["system", "user", "assistant", "tool", "assistant"]);
+    assert_eq!(history[2]["tool_calls"][0]["function"]["arguments"], args);
+    assert_eq!(history[3]["tool_call_id"], "call_bad");
+    assert!(
+        history[3]["content"]
+            .as_str()
+            .expect("content")
+            .starts_with("Invalid arguments for tool 'write_file': "),
+        "{}",
+        history[3]["content"]
+    );
+
+    // The next request carries the reason back to the model.
+    let requests = server.await??;
+    assert_eq!(requests[1]["messages"][3]["role"], "tool");
+    assert!(
+        requests[1]["messages"][3]["content"]
+            .as_str()
+            .expect("content")
+            .contains("Expected: {\"content\": string, \"path\": string}"),
+        "{}",
+        requests[1]["messages"][3]["content"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_execute_rejects_unknown_tool_name() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let first = sse(&[tool_call("call_x", "drop_table", "{}"), tool_calls_done()]);
+    let second = sse(&[delta(json!({"content": "done"}), None), stop()]);
+    let (url, server) = fake_server(vec![first, second]).await?;
+
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let (tx, mut rx) = mpsc::channel(100);
+    execute(state.clone(), &client, tx).await?;
+
+    let mut refused = None;
+    while let Ok(output) = rx.try_recv() {
+        if let Output::ToolResult {
+            name,
+            success,
+            output,
+        } = output
+        {
+            assert_eq!(name, "drop_table");
+            refused = Some((success, output));
+        }
+    }
+    let (success, content) = refused.expect("tool result");
+    assert!(!success);
+    assert_eq!(
+        content,
+        "Unknown tool 'drop_table'. Available tools: edit_file, grep, list_dir, read_file, shell, \
+        write_file"
+    );
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_execute_runs_the_valid_call_next_to_an_invalid_one() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let a = tempdir.path().join("a.txt");
+    let b = tempdir.path().join("b.txt");
+    tokio::fs::write(&a, "alpha").await?;
+    tokio::fs::write(&b, "bravo").await?;
+
+    let bad = json!({"path": a, "offsett": 1}).to_string();
+    let good = json!({"path": b}).to_string();
+    let first = sse(&[
+        delta(
+            json!({"tool_calls": [{"index": 0, "id": "call_bad", "type": "function",
+                    "function": {"name": "read_file", "arguments": bad}}]}),
+            None,
+        ),
+        delta(
+            json!({"tool_calls": [{"index": 1, "id": "call_good", "type": "function",
+                    "function": {"name": "read_file", "arguments": good}}]}),
+            None,
+        ),
+        tool_calls_done(),
+    ]);
+    let second = sse(&[delta(json!({"content": "done"}), None), stop()]);
+    let (url, server) = fake_server(vec![first, second]).await?;
+
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let (tx, mut rx) = mpsc::channel(100);
+    execute(state.clone(), &client, tx).await?;
+
+    let mut results = Vec::new();
+    while let Ok(output) = rx.try_recv() {
+        if let Output::ToolResult {
+            name,
+            success,
+            output,
+        } = output
+        {
+            assert_eq!(name, "read_file");
+            results.push((success, output));
+        }
+    }
+    assert_eq!(results.len(), 2);
+    assert!(!results[0].0);
+    assert!(
+        results[0].1.contains("unknown property \"offsett\""),
+        "{}",
+        results[0].1
+    );
+    assert!(results[1].0, "{}", results[1].1);
+    assert!(results[1].1.contains("bravo"), "{}", results[1].1);
+
+    let history = serde_json::to_value(state.lock().await.history().collect::<Vec<_>>())?;
+    let roles: Vec<_> = history
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|m| m["role"].as_str().expect("role").to_owned())
+        .collect();
+    assert_eq!(
+        roles,
+        ["system", "user", "assistant", "tool", "tool", "assistant"]
+    );
+    assert_eq!(history[3]["tool_call_id"], "call_bad");
+    assert_eq!(history[4]["tool_call_id"], "call_good");
+    server.await??;
+    Ok(())
+}
+
+/// The tool list of a request body: the schemas the model was shown.
+fn advertised_tools(request: &Value) -> Vec<Value> {
+    request["tools"].as_array().expect("tools").to_vec()
+}
+
+#[tokio::test]
+async fn test_execute_advertises_the_strict_schemas() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let reply = sse(&[delta(json!({"content": "done"}), None), stop()]);
+    let (url, server) = fake_server(vec![reply]).await?;
+
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state_in(tempdir.path(), ToolPolicy::ReadWrite, SchemaMode::Strict);
+    let (tx, _rx) = mpsc::channel(100);
+    execute(state, &client, tx).await?;
+
+    let requests = server.await??;
+    let tools = advertised_tools(&requests[0]);
+    assert_eq!(tools.len(), 6);
+    for tool in &tools {
+        assert_eq!(tool["function"]["strict"], json!(true), "{tool}");
+    }
+    let read_file = tools
+        .iter()
+        .find(|tool| tool["function"]["name"] == json!("read_file"))
+        .expect("read_file");
+    assert_eq!(
+        read_file["function"]["parameters"]["required"],
+        json!(["limit", "offset", "path"]),
+        "a strict schema requires every property"
+    );
+    assert_eq!(
+        read_file["function"]["parameters"]["additionalProperties"],
+        json!(false)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_execute_advertises_the_standard_schemas() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let reply = sse(&[delta(json!({"content": "done"}), None), stop()]);
+    let (url, server) = fake_server(vec![reply]).await?;
+
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadOnly);
+    let (tx, _rx) = mpsc::channel(100);
+    execute(state, &client, tx).await?;
+
+    let requests = server.await??;
+    let tools = advertised_tools(&requests[0]);
+    assert_eq!(
+        tools.len(),
+        3,
+        "the read-only policy advertises its 3 tools"
+    );
+    for tool in &tools {
+        assert_eq!(tool["function"]["strict"], json!(null), "{tool}");
+    }
+    let read_file = tools
+        .iter()
+        .find(|tool| tool["function"]["name"] == json!("read_file"))
+        .expect("read_file");
+    assert_eq!(
+        read_file["function"]["parameters"]["required"],
+        json!(["path"]),
+        "the standard schema keeps the optional fields optional"
+    );
     Ok(())
 }

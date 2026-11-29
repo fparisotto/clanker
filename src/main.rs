@@ -11,7 +11,7 @@ use clanker::compaction::CompactionSettings;
 use clanker::llamacpp_client::{
     ChatMessage, DEFAULT_READ_TIMEOUT_SECS, LlamaCppClient, Model, ModelsResponse, RequestOptions,
 };
-use clanker::tools::ToolPolicy;
+use clanker::tools::{SchemaMode, ToolPolicy};
 use clanker::ui::{Ui, render};
 use clap::{Parser, Subcommand};
 use reqwest::Url;
@@ -95,6 +95,11 @@ struct Options {
     /// Read-only session: only read_file, list_dir and grep are permitted.
     #[arg(long, default_value = "false", env = "CLANKER_READ_ONLY")]
     read_only: bool,
+
+    /// Advertise the strict tool schemas and ask the server to build a grammar
+    /// from them. Turn it on only for an engine you measured against them.
+    #[arg(long, default_value = "false", env = "CLANKER_TOOL_STRICT")]
+    tool_strict: bool,
 
     #[command(flatten)]
     request: RequestOptions,
@@ -197,6 +202,7 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
         options.request.clone(),
         compaction_settings(&client, &options).await?,
         options.read_only,
+        options.tool_strict,
     )
     .await?;
 
@@ -312,6 +318,7 @@ async fn prompt(
         options.request.clone(),
         compaction_settings(&client, &options).await?,
         options.read_only,
+        options.tool_strict,
     )
     .await?;
     state
@@ -361,11 +368,17 @@ async fn new_state(
     request: RequestOptions,
     compaction: CompactionSettings,
     read_only: bool,
+    tool_strict: bool,
 ) -> anyhow::Result<Arc<Mutex<AgentState>>> {
     let policy = if read_only {
         ToolPolicy::ReadOnly
     } else {
         ToolPolicy::ReadWrite
+    };
+    let mode = if tool_strict {
+        SchemaMode::Strict
+    } else {
+        SchemaMode::Standard
     };
     let root_dir = tokio::fs::canonicalize(Path::new(".")).await?;
     let context_files = if tokio::fs::try_exists("AGENTS.md").await? {
@@ -375,7 +388,15 @@ async fn new_state(
     };
     let system_prompt = build_system_prompt(&root_dir, &context_files, policy).await?;
     debug!("SYSTEM_PROMPT:\n{system_prompt}");
-    let state = AgentState::new(model, root_dir, policy, system_prompt, request, compaction);
+    let state = AgentState::new(
+        model,
+        root_dir,
+        policy,
+        mode,
+        system_prompt,
+        request,
+        compaction,
+    );
     Ok(Arc::new(Mutex::new(state)))
 }
 
@@ -413,6 +434,7 @@ mod test {
             keep_recent_tokens: None,
             no_auto_compact: false,
             read_only: false,
+            tool_strict: false,
             request: RequestOptions::default(),
         }
     }

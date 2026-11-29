@@ -42,6 +42,7 @@ clanker [OPTIONS] <COMMAND>
 | `--keep-recent-tokens` | window/4 | Newest tokens kept verbatim when compacting. |
 | `--no-auto-compact` | off | Never compact automatically; use `/compact`. |
 | `--read-only` | env `CLANKER_READ_ONLY`, off | Only the read tools are permitted. |
+| `--tool-strict` | env `CLANKER_TOOL_STRICT`, off | Advertise the strict tool schemas, `strict: true` on every tool. |
 | `--temperature` `--top-p` `--top-k` `--min-p` `--seed` `--max-tokens` | server default | Sampling, sent only when set. |
 | `--reasoning-effort` | server default | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
 
@@ -59,6 +60,7 @@ clanker [OPTIONS] <COMMAND>
 | `SHELL` | shell used by the `shell` tool, default `sh`. |
 | `CLANKER_API_KEY` | default for `--api-key`. |
 | `CLANKER_READ_ONLY` | default for `--read-only`. |
+| `CLANKER_TOOL_STRICT` | default for `--tool-strict`. |
 
 ## Tools
 
@@ -74,6 +76,8 @@ clanker [OPTIONS] <COMMAND>
 `write_file` and `edit_file` refuse paths outside the working directory. The read tools have no path restriction, so the model can read dependency sources outside the repository. `shell` runs with your user rights: there is no confirmation step yet. `--read-only` advertises only the read tools and refuses the others at dispatch.
 
 An `AGENTS.md` in the working directory is injected into the system prompt as project instructions.
+
+The arguments of a tool call are checked against the schema the tool advertised, before the tool runs. A missing property, a typo in a name, a number in the wrong place gets an answer naming the property path and the shape to resend, and the tool does not run. `--tool-strict` sends the schemas in the shape grammar-constrained decoding asks for: every property required, the optional ones written as nullable, `strict: true` on the tool. A server that builds a grammar from such a schema generates calls that fit it. Turn it on only for a server you measured against it: the check above is the net for the rest.
 
 ## Context compaction
 

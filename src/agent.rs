@@ -16,7 +16,7 @@ use crate::llamacpp_client::{
     ChatCompletionTool, ChatMessage, ChatRequest, LlamaCppClient, Model, RequestOptions,
     StreamOptions, Timings, Usage,
 };
-use crate::tools::{ToolPolicy, handle_tool_call};
+use crate::tools::{SchemaMode, ToolPolicy, handle_tool_call};
 
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::Sender;
@@ -197,6 +197,7 @@ pub struct AgentState {
     model: Model,
     root_dir: PathBuf,
     policy: ToolPolicy,
+    schema_mode: SchemaMode,
     history: Vec<ChatMessage>,
     options: RequestOptions,
     pub compaction: CompactionSettings,
@@ -211,6 +212,7 @@ impl AgentState {
         model: Model,
         root_dir: PathBuf,
         policy: ToolPolicy,
+        schema_mode: SchemaMode,
         system_prompt: String,
         options: RequestOptions,
         compaction: CompactionSettings,
@@ -219,6 +221,7 @@ impl AgentState {
             model,
             root_dir,
             policy,
+            schema_mode,
             history: vec![ChatMessage::system(system_prompt)],
             options,
             compaction,
@@ -318,7 +321,7 @@ impl AgentState {
             stream_options: Some(StreamOptions {
                 include_usage: true,
             }),
-            tools: self.policy.schemas(),
+            tools: self.policy.schemas(self.schema_mode),
             parallel_tool_calls: Some(true),
             cache_prompt: Some(true),
             response_format: None,
@@ -345,7 +348,9 @@ pub async fn build_system_prompt(
     policy: ToolPolicy,
 ) -> anyhow::Result<String> {
     let mut tools = String::new();
-    for tool in policy.schemas().iter() {
+    // The tool list is the same in every schema mode: names and descriptions do
+    // not change, only the shape of `parameters`.
+    for tool in policy.schemas(SchemaMode::Standard).iter() {
         if let ChatCompletionTool::Function { function } = tool {
             tools.push_str(&format!("- {}: {}\n", function.name, function.description));
         }
@@ -430,9 +435,9 @@ pub async fn execute(
         }
 
         let request = state.lock().await.request();
-        let (root_dir, policy) = {
+        let (root_dir, policy, schema_mode) = {
             let state = state.lock().await;
-            (state.root_dir.clone(), state.policy)
+            (state.root_dir.clone(), state.policy, state.schema_mode)
         };
 
         debug!(
@@ -487,11 +492,11 @@ pub async fn execute(
                 })
                 .await?;
 
-            let (success, content) = match handle_tool_call(policy, &root_dir, name, raw_args).await
-            {
-                Ok(content) => (true, content),
-                Err(err) => (false, err),
-            };
+            let (success, content) =
+                match handle_tool_call(policy, schema_mode, &root_dir, name, raw_args).await {
+                    Ok(content) => (true, content),
+                    Err(err) => (false, err),
+                };
             debug!("Tool call result, name: {name}, success: {success}, output: {content}");
             event_sender
                 .send(Output::ToolResult {

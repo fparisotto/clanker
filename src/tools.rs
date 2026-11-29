@@ -1,17 +1,23 @@
 //! The tools the model can call: the schemas advertised to the provider, and
 //! the dispatch that executes the calls.
 
-use anyhow::Context;
 use grep_regex::RegexMatcher;
 use grep_searcher::Searcher;
 use grep_searcher::sinks::UTF8;
 use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
-use serde::{Deserialize, Serialize};
+use schemars::JsonSchema;
+use schemars::generate::SchemaSettings;
+use serde::Deserialize;
+use serde::Deserializer;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Map;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -26,7 +32,7 @@ pub const TOOL_GREP: &str = "grep";
 pub const TOOL_SHELL: &str = "shell";
 
 const READ_FILE_MAX_BYTES: usize = 50 * 1024;
-const SHELL_DEFAULT_TIMEOUT_SECS: u64 = 120;
+pub const SHELL_DEFAULT_TIMEOUT_SECS: u64 = 120;
 const SHELL_MAX_OUTPUT_LINES: usize = 500;
 const SHELL_MAX_OUTPUT_BYTES: usize = 30 * 1024;
 const GREP_MAX_MATCHES: usize = 200;
@@ -55,68 +61,858 @@ impl ToolPolicy {
         }
     }
 
-    /// The tool schemas to advertise to the provider for this policy.
-    pub fn schemas(self) -> Vec<ChatCompletionTool> {
+    /// The slot of this policy in the schema index.
+    fn slot(self) -> usize {
+        usize::from(self == Self::ReadWrite)
+    }
+
+    /// The tool schemas to advertise to the provider for this policy, in `mode`.
+    pub fn schemas(self, mode: SchemaMode) -> Vec<ChatCompletionTool> {
         let mut tools = vec![
             ChatCompletionTool::Function {
-                function: read_file_tool(),
+                function: read_file_tool(mode),
             },
             ChatCompletionTool::Function {
-                function: list_dir_tool(),
+                function: list_dir_tool(mode),
             },
             ChatCompletionTool::Function {
-                function: grep_tool(),
+                function: grep_tool(mode),
             },
         ];
         if self == Self::ReadWrite {
             tools.push(ChatCompletionTool::Function {
-                function: write_file_tool(),
+                function: write_file_tool(mode),
             });
             tools.push(ChatCompletionTool::Function {
-                function: edit_file_tool(),
+                function: edit_file_tool(mode),
             });
             tools.push(ChatCompletionTool::Function {
-                function: shell_tool(),
+                function: shell_tool(mode),
             });
         }
         tools
     }
 }
 
-/// Execute one tool call: refuse tools outside the policy, parse the JSON
-/// arguments, dispatch.
+/// Execute one tool call: refuse tools outside the policy, check the JSON
+/// arguments against the schema advertised for the tool, dispatch.
+///
+/// A schema failure is an error the model reads as the tool result, so it can
+/// resend a well shaped call in the same turn. The tool never runs on a
+/// rejected call.
 pub async fn handle_tool_call(
     policy: ToolPolicy,
+    mode: SchemaMode,
     root_dir: &Path,
     name: &str,
     raw_args: &str,
 ) -> ToolCallResult {
+    let schemas = mode.schemas_for(policy);
+    let Some(schema) = schemas.get(name) else {
+        return Err(policy_refusal(policy, name, schemas));
+    };
+    // Guards a drift between `allows` and the schemas of the policy: a tool the
+    // policy advertises must be a tool the policy permits.
     if !policy.allows(name) {
-        return Err(format!(
-            "Tool '{name}' is not permitted in this session (read-only mode). Use only the tools \
-            listed in the system prompt."
-        ));
+        return Err(policy_refusal(policy, name, schemas));
     }
-    let args: HashMap<String, Value> =
-        match serde_json::from_str::<HashMap<String, Value>>(raw_args) {
-            Ok(args) => args,
-            Err(err) => {
-                return Err(format!("Invalid args for '{name}' tool, error: {err}"));
-            }
-        };
+    let args = parse_tool_args(name, raw_args)?;
+    validate_tool_args(name, schema, &args)?;
 
     match name {
-        TOOL_GREP => tool_call_grep(&args).await,
-        TOOL_WRITE_FILE => tool_call_write_file(root_dir, &args).await,
-        TOOL_LIST_DIR => tool_call_list_dir(&args).await,
-        TOOL_READ_FILE => tool_call_read_file(&args).await,
-        TOOL_EDIT_FILE => tool_call_edit_file(root_dir, &args).await,
-        TOOL_SHELL => tool_call_shell(&args).await,
-        _ => Err(format!("Tool unsupported: {name}")),
+        TOOL_GREP => tool_call_grep(&parse_args(name, args)?).await,
+        TOOL_WRITE_FILE => tool_call_write_file(root_dir, &parse_args(name, args)?).await,
+        TOOL_LIST_DIR => tool_call_list_dir(&parse_args(name, args)?).await,
+        TOOL_READ_FILE => tool_call_read_file(&parse_args(name, args)?).await,
+        TOOL_EDIT_FILE => tool_call_edit_file(root_dir, &parse_args(name, args)?).await,
+        TOOL_SHELL => tool_call_shell(&parse_args(name, args)?).await,
+        _ => Err(unknown_tool(name, schemas)),
     }
 }
 
-fn read_file_tool() -> FunctionTool {
+/// The last gate: the validated JSON becomes the struct the dispatch reads. A
+/// failure here means the schema and the struct disagree, which is a bug in this
+/// crate, not a bad call from the model.
+pub fn parse_args<T>(name: &str, args: Value) -> Result<T, String>
+where
+    T: DeserializeOwned,
+{
+    serde_json::from_value(args)
+        .map_err(|err| format!("Schema for tool '{name}' does not match its arguments: {err}"))
+}
+
+/// The tools only the read-write policy advertises. A read-only session refuses
+/// these by name; every other name is one the model invented.
+const WRITE_ONLY_TOOLS: &[&str] = &[TOOL_WRITE_FILE, TOOL_EDIT_FILE, TOOL_SHELL];
+
+/// The refusal for a tool name this policy does not advertise. A write tool the
+/// policy gates gets the read-only refusal. A name no policy advertises is not a
+/// policy question, so it gets the list of names the session can use.
+fn policy_refusal(policy: ToolPolicy, name: &str, schemas: &BTreeMap<String, Value>) -> String {
+    if !policy.allows(name) && WRITE_ONLY_TOOLS.contains(&name) {
+        format!(
+            "Tool '{name}' is not permitted in this session (read-only mode). Use only the tools \
+            listed in the system prompt."
+        )
+    } else {
+        unknown_tool(name, schemas)
+    }
+}
+
+/// The refusal for a tool name the model was never given. Lists the names of
+/// this policy, so a name that exists in no policy does not get read-only advice.
+fn unknown_tool(name: &str, schemas: &BTreeMap<String, Value>) -> String {
+    let available = schemas
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<&str>>()
+        .join(", ");
+    format!("Unknown tool '{name}'. Available tools: {available}")
+}
+
+// ---------------------------------------------------------------------------
+// Schema validation of the tool call arguments
+// ---------------------------------------------------------------------------
+
+/// Maximum number of property errors reported for one tool call. A payload that
+/// is entirely wrong gets a short message, not a long one.
+const MAX_VALIDATION_ERRORS: usize = 5;
+
+/// Maximum schema nesting the validator walks. `edit_file` needs 3: object,
+/// array, array items, item properties.
+const MAX_SCHEMA_DEPTH: usize = 4;
+
+/// Keywords the validator understands. A schema that uses any other keyword
+/// fails loudly, so a tool cannot advertise a constraint the validator ignores.
+const SUPPORTED_SCHEMA_KEYS: &[&str] = &[
+    "additionalProperties",
+    "default",
+    "description",
+    "format",
+    "items",
+    "maximum",
+    "minimum",
+    "properties",
+    "required",
+    "type",
+];
+
+/// The schema shape a session advertises, and the `strict` flag that goes with
+/// it. Grammar-constrained decoding is a property of the engine, so the mode is
+/// chosen per run: measure the engine before you turn it on, see
+/// TOOL_CALL_VALIDATION_PLAN.md.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SchemaMode {
+    /// The schema exactly as the argument structs generate it. Every
+    /// OpenAI-compatible server accepts it, and validation is the only gate on
+    /// the arguments.
+    Standard,
+    /// The same schema in the shape grammar-constrained decoding asks for: every
+    /// property required, the optional ones written as nullable, `strict: true`
+    /// on the tool. See `strictify`.
+    Strict,
+}
+
+impl SchemaMode {
+    /// The slot of this mode in the schema index.
+    fn slot(self) -> usize {
+        usize::from(self == Self::Strict)
+    }
+
+    /// The `strict` field of an advertised tool. `None` leaves the field out.
+    fn strict_flag(self) -> Option<bool> {
+        match self {
+            Self::Standard => None,
+            Self::Strict => Some(true),
+        }
+    }
+
+    /// The schemas a session in this mode validates its tool calls against: the
+    /// shape the session advertised is the shape it checks.
+    fn schemas_for(self, policy: ToolPolicy) -> &'static BTreeMap<String, Value> {
+        &SCHEMAS[policy.slot()][self.slot()]
+    }
+}
+
+/// The six schemas of one policy in one mode, keyed by tool name. Built once:
+/// every schema is generated from the struct the dispatch parses, so validation
+/// runs on the values the model was shown.
+fn schema_index(policy: ToolPolicy, mode: SchemaMode) -> BTreeMap<String, Value> {
+    policy
+        .schemas(mode)
+        .into_iter()
+        .filter_map(|tool| match tool {
+            ChatCompletionTool::Function { function } => {
+                Some((function.name, function.parameters.unwrap_or(Value::Null)))
+            }
+            ChatCompletionTool::Custom { .. } => None,
+        })
+        .collect()
+}
+
+/// Every advertised schema: `[read-only, read-write][standard, strict]`,
+/// computed at first use.
+static SCHEMAS: LazyLock<[[BTreeMap<String, Value>; 2]; 2]> = LazyLock::new(|| {
+    [
+        [
+            schema_index(ToolPolicy::ReadOnly, SchemaMode::Standard),
+            schema_index(ToolPolicy::ReadOnly, SchemaMode::Strict),
+        ],
+        [
+            schema_index(ToolPolicy::ReadWrite, SchemaMode::Standard),
+            schema_index(ToolPolicy::ReadWrite, SchemaMode::Strict),
+        ],
+    ]
+});
+
+/// Parse the `arguments` string of a tool call. An empty string is what the
+/// servers send for a call with no arguments: treat it as an empty object so the
+/// schema reports the missing required properties instead of a parse error.
+pub fn parse_tool_args(name: &str, raw_args: &str) -> Result<Value, String> {
+    if raw_args.trim().is_empty() {
+        return Ok(Value::Object(Map::new()));
+    }
+    serde_json::from_str(raw_args).map_err(|err| {
+        format!(
+            "Invalid JSON arguments for tool '{name}': {err}. Arguments: {}",
+            truncate(raw_args, 200)
+        )
+    })
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let end = (0..=max)
+        .rev()
+        .find(|&i| text.is_char_boundary(i))
+        .unwrap_or(0);
+    format!("{}...", &text[..end])
+}
+
+/// The type name of a JSON value, for the model-facing messages.
+fn json_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(number) if number.is_i64() || number.is_u64() => "an integer",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// Accept an integer as a number or as a numeric string. Models serialize
+/// numbers as strings, the schema allows both, so the dispatch must read both.
+pub fn as_u64_lenient(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => text.parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+/// The property-level failures collected for one tool call.
+struct Validator<'a> {
+    tool: &'a str,
+    errors: Vec<String>,
+    dropped: usize,
+}
+
+impl Validator<'_> {
+    /// Record one failure, prefixed with the JSON path it concerns. The cap
+    /// counts what it drops so the message can say so.
+    fn push(&mut self, path: &str, message: String) {
+        let text = if path.is_empty() {
+            message
+        } else {
+            format!("{path}: {message}")
+        };
+        if self.errors.len() < MAX_VALIDATION_ERRORS {
+            self.errors.push(text);
+        } else {
+            self.dropped += 1;
+        }
+    }
+
+    /// A schema the validator cannot check. This is a bug in this crate, not a
+    /// bad call from the model, so it is reported as its own error.
+    fn schema_error(&self, detail: impl std::fmt::Display) -> String {
+        format!("Schema for tool '{}' is invalid: {detail}", self.tool)
+    }
+
+    fn check_schema_keys(&self, schema: &Value) -> Result<(), String> {
+        let Some(node) = schema.as_object() else {
+            return Err(self.schema_error("every schema node must be an object".to_owned()));
+        };
+        for key in node.keys() {
+            if !SUPPORTED_SCHEMA_KEYS.contains(&key.as_str()) {
+                return Err(
+                    self.schema_error(format!("keyword '{key}' is not supported by the validator"))
+                );
+            }
+        }
+        if node
+            .get("additionalProperties")
+            .is_some_and(|value| value.as_bool() != Some(false))
+        {
+            return Err(self.schema_error(
+                "\"additionalProperties\" must be false: the validator rejects properties the \
+                schema does not list"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate(
+        &mut self,
+        schema: &Value,
+        value: &Value,
+        path: &str,
+        depth: usize,
+    ) -> Result<(), String> {
+        self.check_schema_keys(schema)?;
+        if depth > MAX_SCHEMA_DEPTH {
+            return Ok(());
+        }
+        let kinds = match schema.get("type") {
+            None => return Ok(()),
+            Some(Value::String(kind)) => vec![kind.as_str()],
+            Some(Value::Array(list)) => {
+                let mut kinds = Vec::with_capacity(list.len());
+                for item in list {
+                    kinds.push(item.as_str().ok_or_else(|| {
+                        self.schema_error("\"type\" array entries must be strings")
+                    })?);
+                }
+                if kinds.is_empty() {
+                    return Err(self.schema_error("\"type\" array must not be empty"));
+                }
+                kinds
+            }
+            Some(_) => {
+                return Err(self.schema_error("\"type\" must be a string or an array of strings"));
+            }
+        };
+        if kinds.len() == 1 {
+            return self.validate_kind(schema, value, path, depth, kinds[0]);
+        }
+        // A union type, which `schemars` generates for `Option<T>`. A union of
+        // objects or arrays is not generated by this crate, so the validator does
+        // not recurse into one.
+        if kinds.iter().any(|kind| matches!(*kind, "object" | "array")) {
+            return Err(self.schema_error(format!(
+                "union type {} is not supported",
+                join_types(&kinds)
+            )));
+        }
+        // Check the value against the one kind it has: the bounds of the schema
+        // (`minimum`, `maximum`) belong to that kind.
+        if let Some(kind) = kinds.iter().copied().find(|kind| matches_type(value, kind)) {
+            return self.validate_kind(schema, value, path, depth, kind);
+        }
+        self.push(
+            path,
+            format!("expected {}, got {}", join_types(&kinds), json_name(value)),
+        );
+        Ok(())
+    }
+
+    fn validate_kind(
+        &mut self,
+        schema: &Value,
+        value: &Value,
+        path: &str,
+        depth: usize,
+        kind: &str,
+    ) -> Result<(), String> {
+        match kind {
+            "object" => self.validate_object(schema, value, path, depth)?,
+            "array" => self.validate_array(schema, value, path, depth)?,
+            "string" => {
+                if !value.is_string() {
+                    self.push(path, format!("expected a string, got {}", json_name(value)));
+                }
+            }
+            "integer" => self.validate_integer(schema, value, path)?,
+            "number" => {
+                if !value.is_number() {
+                    self.push(path, format!("expected a number, got {}", json_name(value)));
+                }
+            }
+            "boolean" => {
+                if !value.is_boolean() {
+                    self.push(
+                        path,
+                        format!("expected a boolean, got {}", json_name(value)),
+                    );
+                }
+            }
+            "null" => {
+                if !value.is_null() {
+                    self.push(path, format!("expected null, got {}", json_name(value)));
+                }
+            }
+            other => return Err(self.schema_error(format!("unsupported type '{other}'"))),
+        }
+        Ok(())
+    }
+
+    fn validate_object(
+        &mut self,
+        schema: &Value,
+        value: &Value,
+        path: &str,
+        depth: usize,
+    ) -> Result<(), String> {
+        let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+            return Err(self.schema_error("an object schema needs \"properties\"".to_owned()));
+        };
+        let Some(object) = value.as_object() else {
+            self.push(
+                path,
+                format!("expected an object, got {}", json_name(value)),
+            );
+            return Ok(());
+        };
+        let required: Vec<&str> = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|keys| {
+                keys.iter()
+                    .map(|key| key.as_str().unwrap_or_default())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for key in &required {
+            match object.get(*key) {
+                None => self.push(path, format!("missing required property \"{key}\"")),
+                // A required property whose schema allows null is the strict-mode
+                // form of an optional field: null is how the model says "not set".
+                Some(Value::Null) if !properties.get(*key).is_some_and(schema_accepts_null) => {
+                    self.push(path, format!("property \"{key}\" must not be null"))
+                }
+                Some(_) => {}
+            }
+        }
+        for (key, child) in object {
+            match properties.get(key) {
+                Some(sub) => {
+                    if child.is_null() {
+                        // A null is the model's way of sending no value. A
+                        // required property with a null was reported above.
+                        if schema_accepts_null(sub) || required.contains(&key.as_str()) {
+                            continue;
+                        }
+                    }
+                    let child_path = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    self.validate(sub, child, &child_path, depth + 1)?;
+                }
+                None => self.push(path, format!("unknown property \"{key}\"")),
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_array(
+        &mut self,
+        schema: &Value,
+        value: &Value,
+        path: &str,
+        depth: usize,
+    ) -> Result<(), String> {
+        let Some(items) = schema.get("items") else {
+            return Err(self.schema_error("an array schema needs \"items\"".to_owned()));
+        };
+        let Some(array) = value.as_array() else {
+            self.push(path, format!("expected an array, got {}", json_name(value)));
+            return Ok(());
+        };
+        for (index, item) in array.iter().enumerate() {
+            self.validate(items, item, &format!("{path}[{index}]"), depth + 1)?;
+        }
+        Ok(())
+    }
+
+    /// `integer` accepts a JSON number, a numeric string, and nothing else.
+    /// Models serialize numbers as strings; the schema allows both, so the
+    /// validator checks both. `minimum` and `maximum` come from the schema.
+    fn validate_integer(
+        &mut self,
+        schema: &Value,
+        value: &Value,
+        path: &str,
+    ) -> Result<(), String> {
+        // Read the value as a signed integer so a negative number reaches the
+        // bounds and gets the message about the bounds, not a type error.
+        let number = match value {
+            Value::Number(number) => number
+                .as_i64()
+                .map(i128::from)
+                .or_else(|| number.as_u64().map(i128::from)),
+            Value::String(text) => text.parse::<i128>().ok(),
+            other => {
+                self.push(
+                    path,
+                    format!("expected an integer, got {}", json_name(other)),
+                );
+                return Ok(());
+            }
+        };
+        let Some(number) = number else {
+            // A number with a fraction, a number outside the integer range, or a
+            // string that is not a number.
+            self.push(
+                path,
+                format!(
+                    "expected an integer, got {}",
+                    truncate(&value.to_string(), 40)
+                ),
+            );
+            return Ok(());
+        };
+        if let Some(min) = schema.get("minimum") {
+            let min = i128::from(self.schema_bound(min, "minimum")?);
+            if number < min {
+                self.push(path, format!("expected an integer >= {min}, got {number}"));
+            }
+        }
+        if let Some(max) = schema.get("maximum") {
+            let max = i128::from(self.schema_bound(max, "maximum")?);
+            if number > max {
+                self.push(path, format!("expected an integer <= {max}, got {number}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// A `minimum`/`maximum` bound. The bounds of this crate are small integers;
+    /// a bound that is not a non-negative integer is a schema this validator
+    /// cannot check.
+    fn schema_bound(&self, bound: &Value, key: &str) -> Result<u64, String> {
+        bound.as_u64().ok_or_else(|| {
+            self.schema_error(format!(
+                "\"{key}\" must be a non-negative integer, got {bound}"
+            ))
+        })
+    }
+}
+
+/// Check the arguments of a tool call against the schema advertised for that
+/// tool. `Ok(())` means the dispatch may run. Failures are model-facing: they
+/// name the property path and the accepted shape, so the model can resend.
+pub fn validate_tool_args(tool: &str, schema: &Value, args: &Value) -> Result<(), String> {
+    let mut validator = Validator {
+        tool,
+        errors: Vec::new(),
+        dropped: 0,
+    };
+    validator.validate(schema, args, "", 0)?;
+    if validator.errors.is_empty() {
+        return Ok(());
+    }
+    let mut message = format!(
+        "Invalid arguments for tool '{tool}': {}",
+        validator.errors.join("; ")
+    );
+    if validator.dropped > 0 {
+        message.push_str(&format!("; (+{} more)", validator.dropped));
+    }
+    message.push_str(". Expected: ");
+    message.push_str(&expected_shape(schema));
+    Err(message)
+}
+
+/// Check a schema this crate advertises: every keyword is one the validator
+/// understands and `additionalProperties` is false. A failure is a bug in this
+/// crate, not a bad call from the model. Public for the integration tests, see
+/// `test_support`.
+#[doc(hidden)]
+pub fn check_advertised_schema(tool: &str, schema: &Value) -> Result<(), String> {
+    let validator = Validator {
+        tool,
+        errors: Vec::new(),
+        dropped: 0,
+    };
+    validator.check_schema_keys(schema)
+}
+
+/// Maximum nesting the shape renderer walks. `edit_file` needs 3: object,
+/// array, array items, item properties.
+const MAX_SHAPE_DEPTH: usize = 3;
+
+/// Render the accepted shape of a schema, for the model to resend. Derived from
+/// the schema we advertise, so it cannot rot away from the real schema.
+pub fn expected_shape(schema: &Value) -> String {
+    shape_of(schema, 0)
+}
+
+fn shape_of(schema: &Value, depth: usize) -> String {
+    let kinds = shape_kinds(schema);
+    match kinds.as_deref() {
+        Some("object") => {
+            let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+                return "object".to_owned();
+            };
+            if depth >= MAX_SHAPE_DEPTH {
+                return "object".to_owned();
+            }
+            let required = schema.get("required").and_then(Value::as_array);
+            let parts: Vec<String> = properties
+                .iter()
+                .map(|(key, sub)| {
+                    let required = required.is_some_and(|list| {
+                        list.iter().any(|item| item.as_str() == Some(key.as_str()))
+                    });
+                    let mark = if required { "" } else { "?" };
+                    format!("\"{key}\"{mark}: {}", shape_of(sub, depth + 1))
+                })
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+        Some("array") => match schema.get("items") {
+            Some(items) => format!("array of {}", shape_of(items, depth + 1)),
+            None => "array".to_owned(),
+        },
+        Some(kinds) => kinds.to_owned(),
+        None => "any".to_owned(),
+    }
+}
+
+/// The `type` of a schema as the words the shape string uses: `integer`, or
+/// `integer|null` for the union `schemars` generates for `Option<T>`.
+fn shape_kinds(schema: &Value) -> Option<String> {
+    match schema.get("type")? {
+        Value::String(kind) => Some(kind.to_owned()),
+        Value::Array(list) => {
+            let kinds: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+            if kinds.is_empty() {
+                None
+            } else {
+                Some(kinds.join("|"))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Does this schema node accept a null? The strict-mode form of an optional
+/// field is a required property whose type includes `"null"`.
+fn schema_accepts_null(schema: &Value) -> bool {
+    match schema.get("type") {
+        Some(Value::Array(list)) => list.iter().any(|kind| kind.as_str() == Some("null")),
+        Some(Value::String(kind)) => kind == "null",
+        // A node with no `type` accepts any JSON value.
+        _ => true,
+    }
+}
+
+/// Does the value have the JSON type the schema asks for?
+fn matches_type(value: &Value, kind: &str) -> bool {
+    match kind {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "integer" => {
+            value.as_u64().is_some()
+                || value.as_i64().is_some()
+                || value
+                    .as_str()
+                    .is_some_and(|text| text.parse::<u64>().is_ok())
+        }
+        "number" => value.is_number(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        _ => false,
+    }
+}
+
+/// `"an integer"`, `"a string or null"`: types as prose, for error messages.
+fn join_types(kinds: &[&str]) -> String {
+    kinds
+        .iter()
+        .map(|kind| match *kind {
+            "integer" | "number" => "an integer",
+            "string" => "a string",
+            "boolean" => "a boolean",
+            "null" => "null",
+            other => other,
+        })
+        .collect::<Vec<&str>>()
+        .join(" or ")
+}
+
+// ---------------------------------------------------------------------------
+// Tool arguments
+//
+// One struct per tool declares both the schema the model is given and the shape
+// the dispatch reads, so the two cannot drift apart. The schema is generated by
+// `schemars`; the dispatch deserializes the same struct.
+// ---------------------------------------------------------------------------
+
+/// Build the JSON Schema of a tool's arguments, in the shape `mode` advertises.
+/// `inline_subschemas` keeps the schema free of `$ref`/`$defs`, which the
+/// inference servers do not resolve. The `meta_schema` URI is dropped: the
+/// provider knows what it is sent.
+fn tool_schema<T: JsonSchema>(mode: SchemaMode) -> Value {
+    let settings = SchemaSettings::default().with(|settings| {
+        settings.meta_schema = None;
+        settings.inline_subschemas = true;
+    });
+    let mut schema = Value::from(settings.into_generator().into_root_schema_for::<T>());
+    // The title is the name of the Rust struct, the description is its doc
+    // comment. Neither says anything to the model, and the validator rejects a
+    // keyword it cannot check.
+    if let Some(object) = schema.as_object_mut() {
+        object.remove("title");
+        object.remove("description");
+    }
+    if mode == SchemaMode::Strict {
+        strictify(&mut schema);
+    }
+    schema
+}
+
+/// Rewrite a generated schema into the shape grammar-constrained decoding asks
+/// for. `strict: true` is a promise about the arguments the server produces, so
+/// the schema has to state exactly that shape:
+/// - every property of an object is `required`. The fields the tools treat as
+///   optional already carry `"type": ["integer", "null"]`, so a null is their
+///   way of saying "not set": `schema_accepts_null` and `optional_u64_lenient`
+///   read it that way;
+/// - every object closes with `additionalProperties: false`;
+/// - `default` is dropped. It tells a reader how to fill an absent field, and we
+///   read the arguments ourselves.
+///
+/// `minimum`, `maximum` and `format` stay: the validator checks the bounds, and
+/// a grammar builder that ignores them loses no shape.
+fn strictify(schema: &mut Value) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    object.remove("default");
+    if let Some(mut items) = object.remove("items") {
+        strictify(&mut items);
+        object.insert("items".to_owned(), items);
+    }
+    let Some(mut properties) = object.remove("properties") else {
+        return;
+    };
+    if let Some(map) = properties.as_object_mut() {
+        for (_, child) in map.iter_mut() {
+            strictify(child);
+        }
+        let names = map.keys().map(|key| Value::String(key.clone())).collect();
+        object.insert("required".to_owned(), Value::Array(names));
+    }
+    object.insert("properties".to_owned(), properties);
+    object.insert("additionalProperties".to_owned(), Value::Bool(false));
+}
+
+/// Accept an integer the model sent as a numeric string, and `null` on an
+/// optional field as no value. The schema validator has already rejected any
+/// other shape, so this only has to read the two the schema allows.
+fn optional_u64_lenient<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    as_u64_lenient(&value)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("expected an integer, or an integer as a string"))
+}
+
+/// The `read_file` arguments. Public, with public fields, so the integration
+/// tests can read what the dispatch deserialized, see `test_support`.
+#[doc(hidden)]
+#[derive(Debug, JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadFileArgs {
+    /// Path of the file, relative to the working directory or absolute.
+    pub path: String,
+    /// The 1-based line number to start reading from. Defaults to 1 if omitted.
+    #[serde(default, deserialize_with = "optional_u64_lenient")]
+    pub offset: Option<u64>,
+    /// The maximum number of lines to read. Use to avoid overflowing context on large files.
+    #[serde(default, deserialize_with = "optional_u64_lenient")]
+    pub limit: Option<u64>,
+}
+
+/// The `write_file` arguments. Public, with public fields, so the integration
+/// tests can read what the dispatch deserialized, see `test_support`.
+#[doc(hidden)]
+#[derive(Debug, JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteFileArgs {
+    /// Path to the file to write (relative or absolute)
+    pub path: String,
+    /// Content to write to the file
+    pub content: String,
+}
+
+#[derive(Debug, JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListDirArgs {
+    /// Path of the directory, relative to the working directory or absolute.
+    path: String,
+}
+
+#[derive(Debug, JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrepArgs {
+    /// Root directory for the search to start
+    root: String,
+    /// Glob pattern to filter target files
+    glob: String,
+    /// Regex pattern to match text to search on
+    regex: String,
+}
+
+/// The `shell` arguments. Public, with public fields, so the integration tests
+/// can read what the dispatch deserialized, see `test_support`.
+#[doc(hidden)]
+#[derive(Debug, JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShellArgs {
+    /// Shell command to execute
+    pub command: String,
+    /// Timeout in seconds (optional, default 120)
+    #[serde(default, deserialize_with = "optional_u64_lenient")]
+    pub timeout: Option<u64>,
+}
+
+#[derive(Debug, Clone, JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edit {
+    /// Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call.
+    #[serde(rename = "oldText")]
+    old_text: String,
+    /// Replacement text for this targeted edit.
+    #[serde(rename = "newText")]
+    new_text: String,
+}
+
+#[derive(Debug, JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditFileArgs {
+    /// Path to the file to edit (relative or absolute)
+    path: String,
+    /// One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.
+    edits: Vec<Edit>,
+}
+
+fn read_file_tool(mode: SchemaMode) -> FunctionTool {
     FunctionTool {
         name: TOOL_READ_FILE.to_owned(),
         description: format!(
@@ -125,115 +921,46 @@ fn read_file_tool() -> FunctionTool {
             {READ_FILE_MAX_BYTES} bytes. Use offset/limit for large files. When you need the full file, continue \
             with offset until complete."
         ),
-        parameters: Some(serde_json::json!({
-            "type": "object",
-            "required": ["path"],
-            "properties": {
-                "path": {
-                  "type": "string",
-                  "description": "Path of the file, relative to the working directory or absolute."
-                },
-                "offset": {
-                  "type": "integer",
-                  "description": "The 1-based line number to start reading from. Defaults to 1 if omitted."
-                },
-                "limit": {
-                  "type": "integer",
-                  "description": "The maximum number of lines to read. Use to avoid overflowing context on large files."
-                }
-            }
-        })),
-        strict: None,
+        parameters: Some(tool_schema::<ReadFileArgs>(mode)),
+        strict: mode.strict_flag(),
     }
 }
 
-fn edit_file_tool() -> FunctionTool {
+fn edit_file_tool(mode: SchemaMode) -> FunctionTool {
     FunctionTool {
         name: TOOL_EDIT_FILE.to_owned(),
         description: "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, \
             non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge \
             them into one  edit instead of emitting overlapping edits. Do not include large unchanged regions just to \
             connect distant changes.".to_owned(),
-        parameters: Some(serde_json::json!({
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "Path to the file to edit (relative or absolute)"
-                },
-                "edits": {
-                    "type": "array",
-                    "description": "One or more targeted replacements. Each edit is matched against the original file, \
-                        not incrementally. Do not include overlapping or nested edits. If two changes touch the same \
-                        block or nearby lines, merge them into one edit instead.",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "oldText": {
-                                "type": "string",
-                                "description": "Exact text for one targeted replacement. It must be unique in the \
-                                    original file and must not overlap with any other edits[].oldText in the same call."
-                            },
-                            "newText": {
-                                "type": "string",
-                                "description": "Replacement text for this targeted edit."
-                            }
-                        },
-                        "required": ["oldText", "newText"]
-                    }
-                }
-            },
-            "required": ["path", "edits"]
-        })),
-        strict: None,
+        parameters: Some(tool_schema::<EditFileArgs>(mode)),
+        strict: mode.strict_flag(),
     }
 }
 
-fn write_file_tool() -> FunctionTool {
+fn write_file_tool(mode: SchemaMode) -> FunctionTool {
     FunctionTool {
         name: TOOL_WRITE_FILE.to_owned(),
         description:
             "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically \
             creates parent directories.".to_owned(),
-        parameters: Some(serde_json::json!({
-            "type": "object",
-            "required": ["path"],
-            "properties": {
-                "path": {
-                  "type": "string",
-                  "description": "Path to the file to write (relative or absolute)"
-                },
-                "content": {
-                  "type": "string",
-                  "description": "Content to write to the file"
-                },
-            }
-        })),
-        strict: None,
+        parameters: Some(tool_schema::<WriteFileArgs>(mode)),
+        strict: mode.strict_flag(),
     }
 }
 
-fn list_dir_tool() -> FunctionTool {
+fn list_dir_tool(mode: SchemaMode) -> FunctionTool {
     FunctionTool {
         name: TOOL_LIST_DIR.to_owned(),
         description: "List the entries of a directory, sorted by path. Directory names end with '/'. Entries that \
             .gitignore excludes and the .git directory are not listed."
             .to_owned(),
-        parameters: Some(serde_json::json!({
-            "type": "object",
-            "required": ["path"],
-            "properties": {
-                "path": {
-                  "type": "string",
-                  "description": "Path of the directory, relative to the working directory or absolute."
-                },
-            }
-        })),
-        strict: None,
+        parameters: Some(tool_schema::<ListDirArgs>(mode)),
+        strict: mode.strict_flag(),
     }
 }
 
-fn grep_tool() -> FunctionTool {
+fn grep_tool(mode: SchemaMode) -> FunctionTool {
     FunctionTool {
         name: TOOL_GREP.to_owned(),
         description: format!(
@@ -241,29 +968,12 @@ fn grep_tool() -> FunctionTool {
             search by default. Returns at most {GREP_MAX_MATCHES} matching lines. A matched line longer than \
             {GREP_MAX_LINE_CHARS} characters is cut."
         ),
-        parameters: Some(serde_json::json!({
-            "type": "object",
-            "required": ["root", "glob", "regex"],
-            "properties": {
-                "root": {
-                  "type": "string",
-                  "description": "Root directory for the search to start"
-                },
-                "glob": {
-                  "type": "string",
-                  "description": "Glob pattern to filter target files",
-                },
-                "regex": {
-                  "type": "string",
-                  "description": "Regex pattern to match text to search on"
-                },
-            }
-        })),
-        strict: None,
+        parameters: Some(tool_schema::<GrepArgs>(mode)),
+        strict: mode.strict_flag(),
     }
 }
 
-fn shell_tool() -> FunctionTool {
+fn shell_tool(mode: SchemaMode) -> FunctionTool {
     FunctionTool {
         name: TOOL_SHELL.to_owned(),
         description: format!(
@@ -273,21 +983,8 @@ fn shell_tool() -> FunctionTool {
             killed after {SHELL_DEFAULT_TIMEOUT_SECS} seconds unless 'timeout' sets another limit.",
             SHELL_MAX_OUTPUT_BYTES / 1024
         ),
-        parameters: Some(serde_json::json!({
-            "type": "object",
-            "required": ["command"],
-            "properties": {
-                "command": {
-                  "type": "string",
-                  "description": "Shell command to execute"
-                },
-                "timeout": {
-                  "type": "integer",
-                  "description": format!("Timeout in seconds (optional, default {SHELL_DEFAULT_TIMEOUT_SECS})")
-                },
-            }
-        })),
-        strict: None,
+        parameters: Some(tool_schema::<ShellArgs>(mode)),
+        strict: mode.strict_flag(),
     }
 }
 
@@ -311,7 +1008,10 @@ async fn is_inside_root(root: &Path, path: &Path) -> anyhow::Result<bool> {
     Ok(canonical_path.starts_with(&canonical_root))
 }
 
-fn keep_tail(text: &str, max_lines: usize, max_bytes: usize) -> String {
+/// Keep the tail of command output: the last `max_lines` lines, capped at
+/// `max_bytes`. Public for the integration tests, see `test_support`.
+#[doc(hidden)]
+pub fn keep_tail(text: &str, max_lines: usize, max_bytes: usize) -> String {
     let total_lines = text.lines().count();
     let mut kept = Vec::new();
     let mut bytes = 0;
@@ -342,23 +1042,9 @@ fn keep_tail(text: &str, max_lines: usize, max_bytes: usize) -> String {
     )
 }
 
-async fn tool_call_shell(args: &HashMap<String, Value>) -> ToolCallResult {
-    let command = args
-        .get("command")
-        .and_then(|v| v.as_str())
-        .context("Missing or invalid 'command' argument (must be a string)")
-        .map_err(|err| format!("{err}"))?;
-    // Models serialize numbers as strings; accept "120", refuse "soon" instead of
-    // silently falling back to the default.
-    let limit = match args.get("timeout") {
-        Some(Value::String(text)) => Some(text.parse::<u64>().map_err(|_| {
-            format!(
-                "Missing or invalid 'timeout' argument (must be a number of seconds), got {text:?}"
-            )
-        })?),
-        Some(value) => value.as_u64(),
-        None => None,
-    };
+async fn tool_call_shell(args: &ShellArgs) -> ToolCallResult {
+    let command = args.command.as_str();
+    let limit = args.timeout;
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string());
     let child = Command::new(shell)
         .arg("-c")
@@ -404,11 +1090,8 @@ async fn tool_call_shell(args: &HashMap<String, Value>) -> ToolCallResult {
     }
 }
 
-async fn tool_call_write_file(root_dir: &Path, args: &HashMap<String, Value>) -> ToolCallResult {
-    let path_str = args
-        .get("path")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "Missing or invalid 'path' argument (must be a string)".to_string())?;
+async fn tool_call_write_file(root_dir: &Path, args: &WriteFileArgs) -> ToolCallResult {
+    let path_str = args.path.as_str();
     let path = std::path::Path::new(path_str);
     if !is_inside_root(root_dir, path).await.map_err(|err| {
         format!(
@@ -429,10 +1112,7 @@ async fn tool_call_write_file(root_dir: &Path, args: &HashMap<String, Value>) ->
             .await
             .map_err(|e| format!("Failed to create parent directories for {path_str}: {e}"))?;
     }
-    let content = args
-        .get("content")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "Missing or invalid 'content' argument (must be a string)".to_string())?;
+    let content = args.content.as_str();
     tokio::fs::write(path, content)
         .await
         .map_err(|e| format!("Failed to save content to path {path_str}: {e}"))?;
@@ -442,21 +1122,12 @@ async fn tool_call_write_file(root_dir: &Path, args: &HashMap<String, Value>) ->
     ))
 }
 
-async fn tool_call_read_file(args: &HashMap<String, Value>) -> ToolCallResult {
+async fn tool_call_read_file(args: &ReadFileArgs) -> ToolCallResult {
     // `limit: 0` asks for no lines, which no caller means: clamp to one, like `offset`.
-    let limit = args.get("limit").and_then(|v| v.as_u64()).map(|l| l.max(1));
-    let offset = args
-        .get("offset")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(1)
-        .max(1);
+    let limit = args.limit.map(|limit| limit.max(1));
+    let offset = args.offset.unwrap_or(1).max(1);
 
-    let path = args
-        .get("path")
-        .and_then(|v| v.as_str())
-        .map(Path::new)
-        .context("Missing or invalid 'path' argument (must be a string)")
-        .map_err(|err| format!("{err}"))?;
+    let path = Path::new(&args.path);
 
     let bytes = tokio::fs::read(&path).await.map_err(|err| {
         format!(
@@ -536,13 +1207,8 @@ async fn tool_call_read_file(args: &HashMap<String, Value>) -> ToolCallResult {
     Ok(output)
 }
 
-async fn tool_call_list_dir(args: &HashMap<String, Value>) -> ToolCallResult {
-    let path = args
-        .get("path")
-        .and_then(|v| v.as_str())
-        .map(Path::new)
-        .context("Missing or invalid 'path' argument (must be a string)")
-        .map_err(|err| format!("{err}"))?;
+async fn tool_call_list_dir(args: &ListDirArgs) -> ToolCallResult {
+    let path = Path::new(&args.path);
 
     if !tokio::fs::metadata(path)
         .await
@@ -592,23 +1258,10 @@ async fn tool_call_list_dir(args: &HashMap<String, Value>) -> ToolCallResult {
     Ok(output)
 }
 
-async fn tool_call_grep(args: &HashMap<String, Value>) -> ToolCallResult {
-    let root = args
-        .get("root")
-        .and_then(|v| v.as_str())
-        .map(Path::new)
-        .context("Missing or invalid 'root' argument (must be a string)")
-        .map_err(|err| format!("{err}"))?;
-    let glob = args
-        .get("glob")
-        .and_then(|v| v.as_str())
-        .context("Missing or invalid 'glob' argument (must be a string)")
-        .map_err(|err| format!("{err}"))?;
-    let regex = args
-        .get("regex")
-        .and_then(|v| v.as_str())
-        .context("Missing or invalid 'regex' argument (must be a string)")
-        .map_err(|err| format!("{err}"))?;
+async fn tool_call_grep(args: &GrepArgs) -> ToolCallResult {
+    let root = Path::new(&args.root);
+    let glob = args.glob.as_str();
+    let regex = args.regex.as_str();
 
     let matcher = RegexMatcher::new(regex).map_err(|err| format!("Invalid regex, error: {err}"))?;
 
@@ -685,21 +1338,8 @@ async fn tool_call_grep(args: &HashMap<String, Value>) -> ToolCallResult {
     Ok(output)
 }
 
-async fn tool_call_edit_file(root_dir: &Path, args: &HashMap<String, Value>) -> ToolCallResult {
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    struct Edit {
-        #[serde(rename = "oldText")]
-        old_text: String,
-        #[serde(rename = "newText")]
-        new_text: String,
-    }
-
-    let path = args
-        .get("path")
-        .and_then(|v| v.as_str())
-        .map(Path::new)
-        .context("Missing or invalid 'path' argument (must be a string)")
-        .map_err(|err| format!("{err}"))?;
+async fn tool_call_edit_file(root_dir: &Path, args: &EditFileArgs) -> ToolCallResult {
+    let path = Path::new(&args.path);
 
     if !is_inside_root(root_dir, path).await.map_err(|err| {
         format!(
@@ -715,19 +1355,10 @@ async fn tool_call_edit_file(root_dir: &Path, args: &HashMap<String, Value>) -> 
         ));
     }
 
-    let edits: Vec<Edit> = {
-        const EDITS_MSG: &str =
-            "Missing or invalid 'edits' argument (must be an array of {oldText, newText})";
-        let value = args.get("edits").ok_or(EDITS_MSG.to_owned())?;
-        let edits: Vec<Edit> = serde_json::from_value(value.to_owned())
-            .map_err(|e| format!("{EDITS_MSG}, error:{e}"))?;
-        if edits.is_empty() {
-            return Err(
-                "Missing or invalid 'edits' argument (must be a non-empty array)".to_owned(),
-            );
-        }
-        edits
-    };
+    let edits = &args.edits;
+    if edits.is_empty() {
+        return Err("Missing or invalid 'edits' argument (must be a non-empty array)".to_owned());
+    }
 
     let old_content = tokio::fs::read_to_string(&path).await.map_err(|e| {
         format!(
@@ -791,25 +1422,17 @@ async fn tool_call_edit_file(root_dir: &Path, args: &HashMap<String, Value>) -> 
     ))
 }
 
-#[cfg(test)]
-mod test {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Integration test surface
+//
+// The tool behaviour the model reaches is tested through `handle_tool_call` in
+// `tests/tools.rs`. A few pieces have no model-facing entry point: the output
+// truncation, the schema keys the validator accepts, and the structs the
+// dispatch deserializes. They are public only for those tests, hidden from the
+// documentation, and carry no stability promise.
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn test_keep_tail() {
-        assert_eq!(keep_tail("a\nb\nc\n", 5, 100), "a\nb\nc\n");
-        assert_eq!(
-            keep_tail("a\nb\nc\n", 2, 100),
-            "[Output truncated: showing the last 2 of 3 lines]\nb\nc"
-        );
-        assert_eq!(
-            keep_tail("aaaa\nbbbb\ncccc\n", 10, 10),
-            "[Output truncated: showing the last 2 of 3 lines]\nbbbb\ncccc"
-        );
-        // 'é' is 2 bytes: a cut at 3 bytes from the end moves to the next char boundary.
-        assert_eq!(
-            keep_tail("ééééé", 10, 3),
-            "[Output truncated: showing the end of the last line, 1 lines in total]\né"
-        );
-    }
+#[doc(hidden)]
+pub mod test_support {
+    pub use super::{ReadFileArgs, ShellArgs, WriteFileArgs, check_advertised_schema, keep_tail};
 }
