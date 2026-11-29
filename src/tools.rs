@@ -1332,6 +1332,58 @@ for i in range(1, 101):
     }
 
     #[tokio::test]
+    async fn test_tool_call_write_file_argument_errors() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+
+        let args = HashMap::new();
+        let err = tool_call_write_file(root.path(), &args)
+            .await
+            .expect_err("missing path");
+        assert_eq!(err, "Missing or invalid 'path' argument (must be a string)");
+
+        let mut args = HashMap::new();
+        args.insert(
+            "path".to_owned(),
+            Value::String(root.path().join("f.txt").display().to_string()),
+        );
+        let err = tool_call_write_file(root.path(), &args)
+            .await
+            .expect_err("missing content");
+        assert_eq!(
+            err,
+            "Missing or invalid 'content' argument (must be a string)"
+        );
+
+        // A content the model sent as a number is the same error.
+        args.insert("content".to_owned(), Value::Number(7.into()));
+        let err = tool_call_write_file(root.path(), &args)
+            .await
+            .expect_err("content not a string");
+        assert_eq!(
+            err,
+            "Missing or invalid 'content' argument (must be a string)"
+        );
+        assert!(!tokio::fs::try_exists(root.path().join("f.txt")).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_read_file_requires_path() -> anyhow::Result<()> {
+        let err = tool_call_read_file(&HashMap::new())
+            .await
+            .expect_err("missing path");
+        assert_eq!(err, "Missing or invalid 'path' argument (must be a string)");
+
+        let mut args = HashMap::new();
+        args.insert("path".to_owned(), Value::Number(7.into()));
+        let err = tool_call_read_file(&args)
+            .await
+            .expect_err("path not a string");
+        assert_eq!(err, "Missing or invalid 'path' argument (must be a string)");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_tool_call_shell_failure_output() -> anyhow::Result<()> {
         let mut args = HashMap::new();
         args.insert(
