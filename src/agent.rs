@@ -821,6 +821,51 @@ mod test {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn test_execute_stops_at_max_loop() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        // The model asks for the same tool call every turn, so the loop only
+        // ends on its own cap: 201 turns is one past MAX_EXECUTE_LOOP.
+        let args = json!({"path": tempdir.path()}).to_string();
+        let body = sse(&[
+            delta(
+                json!({"tool_calls": [{"index": 0, "id": "call_l", "type": "function",
+                    "function": {"name": "list_dir", "arguments": args}}]}),
+                None,
+            ),
+            usage_chunk(10, 5, None, 0),
+        ]);
+        let (url, server) = fake_server(vec![body; 201]).await?;
+
+        let client = LlamaCppClient::new(url.as_str())?;
+        let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+        let (tx, mut rx) = mpsc::channel(100);
+        // Two events per turn, more than the channel holds, so they have to be
+        // drained while the loop runs.
+        let drain = tokio::spawn(async move {
+            let mut events = 0;
+            while rx.recv().await.is_some() {
+                events += 1;
+            }
+            events
+        });
+        let err = execute(state.clone(), &client, tx)
+            .await
+            .expect_err("max loop");
+        assert_eq!(err.to_string(), "Max execute iterations reach, aborting...");
+        // One turn is a tool call, its result and the summary of the response.
+        assert_eq!(drain.await?, 3 * 201);
+        // The system prompt and the user message, then 201 turns of
+        // (assistant, tool result).
+        assert_eq!(state.lock().await.history().count(), 2 + 2 * 201);
+        assert_eq!(
+            state.lock().await.tokens().row(TokenReason::Agent).calls,
+            201
+        );
+        server.await??;
+        Ok(())
+    }
+
     fn small_state(root_dir: &Path, policy: ToolPolicy) -> AgentState {
         let model = Model {
             id: "test-model".to_owned(),
