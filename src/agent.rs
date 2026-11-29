@@ -629,7 +629,7 @@ mod test {
 
     use super::*;
     use crate::llamacpp_client::{Object, ReasoningEffort};
-    use crate::test_util::{fake_server, summary_body, usage};
+    use crate::test_util::{fake_server, fake_status_server, summary_body, usage};
 
     fn sse(chunks: &[Value]) -> String {
         let mut body: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
@@ -960,6 +960,52 @@ mod test {
         assert_eq!(history[2].content, "done");
         assert!(history[2].tool_calls.is_none());
         assert_eq!(state.tokens().row(TokenReason::Agent).calls, 1);
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_execute_reports_chat_request_failure() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let url =
+            fake_status_server("500 Internal Server Error", r#"{"error":"no slots"}"#).await?;
+        let client = LlamaCppClient::new(url.as_str())?;
+        let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+        let (tx, _rx) = mpsc::channel(100);
+        let err = execute(state.clone(), &client, tx)
+            .await
+            .expect_err("request failed");
+        // The server body has to reach the user, it is the whole explanation.
+        let msg = format!("{err:#}");
+        assert!(
+            msg.starts_with("Response error: Fail to call chat api, error: HTTP 500"),
+            "{msg}"
+        );
+        assert!(msg.contains("no slots"), "{msg}");
+        // The system prompt and the user message, nothing added by the turn.
+        assert_eq!(state.lock().await.history().count(), 2);
+        assert_eq!(state.lock().await.tokens().row(TokenReason::Agent).calls, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_execute_reports_stream_failure() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        // llama.cpp reports a mid-stream failure as an in-band error chunk.
+        let body = sse(&[json!({"error": {"message": "slot is busy"}})]);
+        let (url, server) = fake_server(vec![body]).await?;
+        let client = LlamaCppClient::new(url.as_str())?;
+        let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+        let (tx, _rx) = mpsc::channel(100);
+        let err = execute(state.clone(), &client, tx)
+            .await
+            .expect_err("stream failed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Stream fail, error: Server error: slot is busy"),
+            "{msg}"
+        );
+        assert_eq!(state.lock().await.history().count(), 2);
         server.await??;
         Ok(())
     }
