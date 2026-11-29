@@ -557,6 +557,7 @@ impl LlamaCppClient {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::test_util::fake_status_server;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -602,6 +603,29 @@ mod test {
         let url = format!("http://{}", listener.local_addr()?);
         let head = request_head(LlamaCppClient::new(url.as_str())?, listener).await?;
         assert!(!head.contains("authorization:"), "{head}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_failed_request_reports_status_and_body() -> anyhow::Result<()> {
+        // The server body is the only explanation of a failed request, it has to
+        // reach the caller.
+        let url = fake_status_server(
+            "500 Internal Server Error",
+            r#"{"error":"model load failed"}"#,
+        )
+        .await?;
+        let client = LlamaCppClient::new(url.as_str())?;
+        let err = client.models().await.expect_err("server error");
+        assert_eq!(
+            err.to_string(),
+            "HTTP 500 Internal Server Error: {\"error\":\"model load failed\"}"
+        );
+
+        let url = fake_status_server("404 Not Found", "no route").await?;
+        let client = LlamaCppClient::new(url.as_str())?;
+        let err = client.models().await.expect_err("not found");
+        assert_eq!(err.to_string(), "HTTP 404 Not Found: no route");
         Ok(())
     }
 

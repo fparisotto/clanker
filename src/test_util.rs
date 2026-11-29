@@ -36,6 +36,29 @@ pub async fn fake_server(
     Ok((url, handle))
 }
 
+/// Serve one request with a chosen status line and body. Used to test how the
+/// client reports a failed request.
+pub async fn fake_status_server(status: &str, body: &str) -> anyhow::Result<String> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let status = status.to_owned();
+    let body = body.to_owned();
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let _ = read_request_body(&mut socket).await;
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+            connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write_all(response.as_bytes()).await;
+        let _ = socket.shutdown().await;
+    });
+    Ok(url)
+}
+
 async fn read_request_body(socket: &mut TcpStream) -> anyhow::Result<Vec<u8>> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
