@@ -1010,6 +1010,63 @@ mod test {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn test_execute_sends_summary_event() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let reply = sse(&[
+            delta(json!({"content": "done"}), Some("stop")),
+            usage_chunk(100, 20, Some(5), 40),
+        ]);
+        let (url, server) = fake_server(vec![reply]).await?;
+        let client = LlamaCppClient::new(url.as_str())?;
+        let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+        let (tx, mut rx) = mpsc::channel(100);
+        execute(state.clone(), &client, tx).await?;
+
+        let mut summaries = Vec::new();
+        while let Ok(output) = rx.try_recv() {
+            if let Output::Summary(call) = output {
+                summaries.push(call);
+            }
+        }
+        assert_eq!(summaries.len(), 1);
+        let call = &summaries[0];
+        assert_eq!(call.reason, TokenReason::Agent);
+        assert_eq!(
+            (call.usage.prompt_tokens, call.usage.completion_tokens),
+            (100, 20)
+        );
+        assert_eq!(call.usage.reasoning_tokens(), Some(5));
+        assert_eq!(call.finish_reason.as_deref(), Some("stop"));
+        // A streamed call carries the server timings.
+        assert_eq!(call.timings.as_ref().expect("timings").predicted_n, 20);
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_execute_without_usage_sends_no_summary() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        // A stream that reports no usage produces no token report.
+        let reply = sse(&[delta(json!({"content": "done"}), Some("stop"))]);
+        let (url, server) = fake_server(vec![reply]).await?;
+        let client = LlamaCppClient::new(url.as_str())?;
+        let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+        let (tx, mut rx) = mpsc::channel(100);
+        execute(state.clone(), &client, tx).await?;
+
+        let mut summaries = 0;
+        while let Ok(output) = rx.try_recv() {
+            if matches!(output, Output::Summary(_)) {
+                summaries += 1;
+            }
+        }
+        assert_eq!(summaries, 0);
+        assert_eq!(state.lock().await.tokens().row(TokenReason::Agent).calls, 0);
+        server.await??;
+        Ok(())
+    }
+
     fn small_state(root_dir: &Path, policy: ToolPolicy) -> AgentState {
         let model = Model {
             id: "test-model".to_owned(),
