@@ -1022,27 +1022,34 @@ for i in range(1, 101):
         Ok(())
     }
 
-    async fn run_edit_file(
+    async fn run_edit_file_value(
         content: &str,
-        edits: &[(&str, &str)],
+        edits: &Value,
     ) -> anyhow::Result<(ToolCallResult, String)> {
         let tempdir = tempfile::tempdir()?;
         let target = tempdir.path().join("target.txt");
         tokio::fs::write(&target, content).await?;
 
-        let edits = edits
-            .iter()
-            .map(|(old, new)| serde_json::json!({"oldText": old, "newText": new}))
-            .collect();
         let mut args = HashMap::new();
         args.insert(
             "path".to_owned(),
             Value::String(target.display().to_string()),
         );
-        args.insert("edits".to_owned(), Value::Array(edits));
+        args.insert("edits".to_owned(), edits.clone());
         let result = tool_call_edit_file(tempdir.path(), &args).await;
         let new_content = tokio::fs::read_to_string(&target).await?;
         Ok((result, new_content))
+    }
+
+    async fn run_edit_file(
+        content: &str,
+        edits: &[(&str, &str)],
+    ) -> anyhow::Result<(ToolCallResult, String)> {
+        let edits = edits
+            .iter()
+            .map(|(old, new)| serde_json::json!({"oldText": old, "newText": new}))
+            .collect();
+        run_edit_file_value(content, &Value::Array(edits)).await
     }
 
     /// Original content, edits as `(oldText, newText)`, expected content.
@@ -1088,6 +1095,61 @@ for i in range(1, 101):
         let err = result.expect_err("overlap");
         assert!(err.contains("edits[1] and edits[0] overlap"), "{err}");
         assert_eq!(new_content, content);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_edit_file_rejects_bad_edits() -> anyhow::Result<()> {
+        // Shapes the model sends that must come back as an actionable message.
+        let cases = [
+            (serde_json::json!("alpha"), "Missing or invalid 'edits'"),
+            (
+                serde_json::json!([{"oldText": "alpha"}]),
+                "Missing or invalid 'edits'",
+            ),
+            (serde_json::json!([]), "No changes after edits"),
+            (
+                serde_json::json!([{"oldText": "zzz", "newText": "x"}]),
+                "No match found in file content for target zzz",
+            ),
+            (
+                serde_json::json!([{"oldText": "alpha", "newText": "alpha"}]),
+                "No changes after edits",
+            ),
+        ];
+        for (edits, expected) in cases {
+            let (result, new_content) = run_edit_file_value("alpha\nbravo\n", &edits).await?;
+            let err = result.expect_err("bad edits");
+            assert!(err.starts_with(expected), "{edits}: {err}");
+            assert_eq!(new_content, "alpha\nbravo\n");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_edit_file_ambiguous_match() -> anyhow::Result<()> {
+        let (result, new_content) = run_edit_file("alpha\nalpha\n", &[("alpha", "a")]).await?;
+        let err = result.expect_err("ambiguous");
+        assert_eq!(
+            err,
+            "More than one match for text 'alpha', refine your 'oldText' target"
+        );
+        assert_eq!(new_content, "alpha\nalpha\n");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_edit_file_requires_path() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut args = HashMap::new();
+        args.insert(
+            "edits".to_owned(),
+            serde_json::json!([{"oldText": "a", "newText": "b"}]),
+        );
+        let err = tool_call_edit_file(root.path(), &args)
+            .await
+            .expect_err("missing path");
+        assert_eq!(err, "Missing or invalid 'path' argument (must be a string)");
         Ok(())
     }
 
