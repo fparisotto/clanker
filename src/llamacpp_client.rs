@@ -32,7 +32,7 @@ const COMPACTION_READ_TIMEOUT: Duration = Duration::from_secs(1200);
 const MAX_STREAM_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Read timeout of `chat_sync`: the configured one, never below the floor.
-fn compaction_read_timeout(read_timeout: Duration) -> Duration {
+pub fn compaction_read_timeout(read_timeout: Duration) -> Duration {
     read_timeout.max(COMPACTION_READ_TIMEOUT)
 }
 
@@ -437,7 +437,10 @@ pub struct LlamaCppClient {
     sync_client: Client,
 }
 
-fn parse_sse_line(line: &str) -> Option<anyhow::Result<ChatResponse>> {
+/// Parse one line of an SSE stream. `Some(Ok)` for a chunk, `Some(Err)` for an
+/// in-band `error` payload, `None` for anything the stream carries no meaning
+/// for: keep-alives, `[DONE]`, lines that do not parse.
+pub fn parse_sse_line(line: &str) -> Option<anyhow::Result<ChatResponse>> {
     let payload = line
         .strip_prefix("data:")
         .or_else(|| line.strip_prefix("error:"))?
@@ -500,6 +503,18 @@ impl LlamaCppClient {
         Self::build(self.url, read_timeout, self.default_headers)
     }
 
+    /// Provider base URL, with the trailing slash `new` guarantees.
+    #[doc(hidden)]
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    /// Read timeout set by `with_read_timeout`, before the compaction floor.
+    #[doc(hidden)]
+    pub fn read_timeout(&self) -> Duration {
+        self.read_timeout
+    }
+
     fn build(url: Url, read_timeout: Duration, headers: Option<HeaderMap>) -> anyhow::Result<Self> {
         let client = |timeout: Duration| {
             let mut builder = Client::builder()
@@ -518,7 +533,6 @@ impl LlamaCppClient {
             default_headers: headers,
         })
     }
-
     /// GET `/props`: model path, chat template, `n_ctx` and generation defaults.
     pub async fn props(&self) -> anyhow::Result<PropsResponse> {
         let response = self.http_client.get(self.url.join("props")?).send().await?;
@@ -585,120 +599,15 @@ impl LlamaCppClient {
     }
 }
 
-#[cfg(test)]
-mod test {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Integration test surface
+//
+// The stream line parser and the timeout rule are pinned by `tests/client.rs`
+// against captured server payloads. They are public only for those tests,
+// hidden from the documentation, and carry no stability promise.
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn test_base_url_keeps_path() -> anyhow::Result<()> {
-        let cases = [
-            ("http://localhost:8100", "http://localhost:8100/v1/models"),
-            ("http://host/llama", "http://host/llama/v1/models"),
-            ("http://host/llama/", "http://host/llama/v1/models"),
-        ];
-        for (base, expected) in cases {
-            let client = LlamaCppClient::new(base)?;
-            assert_eq!(client.url.join("v1/models")?.as_str(), expected);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_read_timeout_defaults() -> anyhow::Result<()> {
-        let client = LlamaCppClient::new("http://localhost:8100")?;
-        assert_eq!(client.read_timeout, Duration::from_secs(300));
-        assert_eq!(
-            compaction_read_timeout(client.read_timeout),
-            Duration::from_secs(1200)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_with_read_timeout_keeps_compaction_floor() -> anyhow::Result<()> {
-        let client = LlamaCppClient::new("http://localhost:8100")?;
-        let client = client.with_read_timeout(Duration::from_secs(60))?;
-        assert_eq!(client.read_timeout, Duration::from_secs(60));
-        assert_eq!(
-            compaction_read_timeout(client.read_timeout),
-            Duration::from_secs(1200)
-        );
-        let client = client.with_read_timeout(Duration::from_secs(1800))?;
-        assert_eq!(
-            compaction_read_timeout(client.read_timeout),
-            Duration::from_secs(1800)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_parse_sse_line_chunk() {
-        let line = r#"data: {"choices":[{"index":0,"finish_reason":null,"delta":{"content":"Hi"}}],"created":1763800000,"id":"c1","model":"m","object":"chat.completion.chunk"}"#;
-        let response = parse_sse_line(line).expect("chunk").expect("ok");
-        let delta = response.choices[0].delta.as_ref().expect("delta");
-        assert_eq!(delta.content.as_deref(), Some("Hi"));
-    }
-
-    #[test]
-    fn test_parse_sse_line_chunk_without_optional_fields() {
-        let line = r#"data: {"choices":[],"usage":{"completion_tokens":1,"prompt_tokens":2,"total_tokens":3}}"#;
-        let response = parse_sse_line(line).expect("chunk").expect("ok");
-        assert!(response.choices.is_empty());
-        assert_eq!(response.usage.expect("usage").total_tokens, 3);
-    }
-
-    #[test]
-    fn test_parse_sse_line_no_chunk() {
-        for line in ["", ": keep-alive", "data: [DONE]", "data: not json"] {
-            assert!(parse_sse_line(line).is_none(), "{line}");
-        }
-    }
-
-    #[test]
-    fn test_parse_usage_with_completion_details() {
-        // Captured from the Strata 0.2.21 server.
-        let line = r#"data: {"choices":[],"usage":{"prompt_tokens":54,"completion_tokens":8,
-            "total_tokens":62,"prompt_tokens_details":{"cached_tokens":0},
-            "completion_tokens_details":{"reasoning_tokens":8}},
-            "timings":{"cache_n":49,"prompt_n":5,"prompt_ms":116.9,"prompt_per_token_ms":23.38,
-            "prompt_per_second":42.8,"predicted_n":8,"predicted_ms":98.3,
-            "predicted_per_token_ms":12.287,"predicted_per_second":81.4,
-            "draft_n":6,"draft_n_accepted":5}}"#;
-        let response = parse_sse_line(line).expect("chunk").expect("ok");
-        let usage = response.usage.expect("usage");
-        assert_eq!(usage.reasoning_tokens(), Some(8));
-        assert_eq!(usage.cached_tokens(), Some(0));
-        let timings = response.timings.expect("timings");
-        assert_eq!(
-            (timings.draft_n, timings.draft_n_accepted),
-            (Some(6), Some(5))
-        );
-    }
-
-    #[test]
-    fn test_parse_usage_without_completion_details() {
-        // Captured from the llama.cpp build 12679 server.
-        let line = r#"data: {"choices":[],"usage":{"completion_tokens":771,"prompt_tokens":42923,
-            "total_tokens":43694,"prompt_tokens_details":{"cached_tokens":42858}},
-            "timings":{"cache_n":42858,"prompt_n":65,"prompt_ms":100.0,
-            "prompt_per_token_ms":1.5,"prompt_per_second":650.0,"predicted_n":771,
-            "predicted_ms":1000.0,"predicted_per_token_ms":1.3,"predicted_per_second":770.0}}"#;
-        let response = parse_sse_line(line).expect("chunk").expect("ok");
-        let usage = response.usage.expect("usage");
-        assert_eq!(usage.reasoning_tokens(), None);
-        assert_eq!(usage.cached_tokens(), Some(42858));
-        let timings = response.timings.expect("timings");
-        assert_eq!((timings.draft_n, timings.draft_n_accepted), (None, None));
-    }
-
-    #[test]
-    fn test_parse_sse_line_in_band_error() {
-        for line in [
-            r#"data: {"error":{"code":500,"message":"context full","type":"server_error"}}"#,
-            r#"error: {"error":{"code":500,"message":"context full","type":"server_error"}}"#,
-        ] {
-            let err = parse_sse_line(line).expect("error").expect_err("error");
-            assert_eq!(err.to_string(), "Server error: context full");
-        }
-    }
+#[doc(hidden)]
+pub mod test_support {
+    pub use super::{compaction_read_timeout, parse_sse_line};
 }

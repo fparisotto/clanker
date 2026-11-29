@@ -24,6 +24,7 @@
 - Stay inside the edition and the MSRV declared in `Cargo.toml`. Do not use nightly-only features in a stable crate.
 - Prefer borrowed parameters (`&str`, `&[T]`) over owned ones.
 - Never edit generated files directly. Update the generator, then regenerate.
+- All tests live in a crate's `tests/` directory as integration test files. No `#[cfg(test)] mod tests` blocks and no `#[test]` functions in `src/`.
 - Always ask before you remove functionality or code that appears intentional.
 - Do not preserve backward compatibility unless the user asks for it.
 

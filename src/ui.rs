@@ -196,7 +196,8 @@ impl Ui {
         self.paint(RED, &format!("✗ {err:#}"))
     }
 
-    fn tool_call(&self, name: &str, args: &str) -> String {
+    /// One tool call line: marker, tool name, one-line title of the arguments.
+    pub fn tool_call(&self, name: &str, args: &str) -> String {
         format!(
             "{} {} {}",
             self.paint(CYAN, "●"),
@@ -205,7 +206,8 @@ impl Ui {
         )
     }
 
-    fn tool_result(&self, success: bool, output: &str) -> String {
+    /// One tool result line: `ok · N lines`, or the first line of the failure.
+    pub fn tool_result(&self, success: bool, output: &str) -> String {
         let lines = output.lines().count();
         let text = if success {
             self.paint(GREEN, &format!("ok · {lines} lines"))
@@ -227,7 +229,8 @@ fn tool_title(args: &str) -> String {
     clip(title, MAX_TITLE_CHARS)
 }
 
-fn clip(text: &str, max_chars: usize) -> String {
+/// One line of tool arguments, cut at `max_chars` with an ellipsis.
+pub fn clip(text: &str, max_chars: usize) -> String {
     match text.char_indices().nth(max_chars) {
         Some((idx, _)) => format!("{}…", &text[..idx]),
         None => text.to_owned(),
@@ -436,77 +439,15 @@ pub async fn render(mut rx: Receiver<Output>, ui: Ui) -> anyhow::Result<Option<L
     Ok(renderer.last)
 }
 
-#[cfg(test)]
-mod test {
-    use super::*;
-    use pretty_assertions::assert_eq;
-    use serde_json::json;
+// ---------------------------------------------------------------------------
+// Integration test surface
+//
+// The prompt badge, the tool lines and the argument title are pinned by
+// `tests/ui.rs` as exact strings. `clip` is public only for that test, hidden
+// from the documentation, and carries no stability promise.
+// ---------------------------------------------------------------------------
 
-    fn plain() -> Ui {
-        Ui {
-            ansi: false,
-            show_reasoning: false,
-            show_summary: false,
-            read_only: false,
-        }
-    }
-
-    #[test]
-    fn test_prompt() {
-        let ui = plain();
-        assert_eq!(ui.prompt(12_345, 65_536), "[12.3k/65.5k 18%] ❯ ");
-        assert_eq!(ui.prompt(10, 0), "[0.0k/0.0k 0%] ❯ ");
-        let ui = Ui { ansi: true, ..ui };
-        assert!(
-            ui.prompt(60_000, 65_536)
-                .starts_with("\x1b[31m[60.0k/65.5k 91%]")
-        );
-        assert!(ui.prompt(40_000, 65_536).starts_with("\x1b[33m"));
-    }
-
-    #[test]
-    fn test_prompt_read_only_badge() {
-        let ui = Ui {
-            read_only: true,
-            ..plain()
-        };
-        assert_eq!(ui.prompt(10, 0), "[0.0k/0.0k 0%] read-only ❯ ");
-    }
-
-    #[test]
-    fn test_tool_lines() {
-        let ui = plain();
-        let args = json!({"command": "cargo test\necho done"}).to_string();
-        assert_eq!(ui.tool_call("shell", &args), "● shell cargo test");
-        assert_eq!(ui.tool_call("other", "not json"), "● other ");
-        assert_eq!(ui.tool_result(true, "a\nb\n"), "  └ ok · 2 lines");
-        assert_eq!(
-            ui.tool_result(false, "\n--- FAILED (Status: exit status: 3) ---\n"),
-            "  └ --- FAILED (Status: exit status: 3) ---"
-        );
-    }
-
-    #[test]
-    fn test_notice_and_error() {
-        let ui = plain();
-        assert_eq!(ui.notice("Nothing to compact"), "Nothing to compact");
-        // The error line carries the full chain: contexts joined with ': '.
-        let err = anyhow::anyhow!("connection refused").context("Fail to call chat api");
-        assert_eq!(
-            ui.error(&err),
-            "✗ Fail to call chat api: connection refused"
-        );
-
-        let ui = Ui { ansi: true, ..ui };
-        assert_eq!(
-            ui.notice("Nothing to compact"),
-            "\x1b[2mNothing to compact\x1b[0m"
-        );
-    }
-
-    #[test]
-    fn test_clip() {
-        assert_eq!(clip(&"é".repeat(5), 3), "ééé…");
-        assert_eq!(clip("abc", 3), "abc");
-    }
+#[doc(hidden)]
+pub mod test_support {
+    pub use super::clip;
 }

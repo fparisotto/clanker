@@ -7,9 +7,10 @@
 use anyhow::Context;
 use chrono::Local;
 use clanker::agent::{self, AgentState, build_system_prompt};
+use clanker::cli::{Options, Slash, parse_slash_command, pick_model, resolve_settings};
 use clanker::compaction::CompactionSettings;
 use clanker::llamacpp_client::{
-    ChatMessage, DEFAULT_READ_TIMEOUT_SECS, LlamaCppClient, Model, ModelsResponse, RequestOptions,
+    ChatMessage, DEFAULT_READ_TIMEOUT_SECS, LlamaCppClient, Model, RequestOptions,
 };
 use clanker::tools::{SchemaMode, ToolPolicy};
 use clanker::ui::{Ui, render};
@@ -62,49 +63,6 @@ enum Commands {
     Chat,
 }
 
-#[derive(Debug, clap::Args, Clone)]
-struct Options {
-    /// Model id, defaults to the first model of the provider.
-    #[arg(long)]
-    model: Option<String>,
-
-    /// Stream the reasoning block of models that produce one.
-    #[arg(long, default_value = "false")]
-    show_reasoning: bool,
-
-    /// Print per-call token lines and a session token report.
-    #[arg(long, default_value = "false")]
-    show_summary: bool,
-
-    /// Context window in tokens, read from /props when unset.
-    #[arg(long)]
-    context_window: Option<usize>,
-
-    /// Tokens kept free of the context window for the answer.
-    #[arg(long)]
-    reserve_tokens: Option<usize>,
-
-    /// Newest tokens kept verbatim when compacting.
-    #[arg(long)]
-    keep_recent_tokens: Option<usize>,
-
-    /// Never compact automatically; use /compact by hand.
-    #[arg(long, default_value = "false")]
-    no_auto_compact: bool,
-
-    /// Read-only session: only read_file, list_dir and grep are permitted.
-    #[arg(long, default_value = "false", env = "CLANKER_READ_ONLY")]
-    read_only: bool,
-
-    /// Advertise the strict tool schemas and ask the server to build a grammar
-    /// from them. Turn it on only for an engine you measured against them.
-    #[arg(long, default_value = "false", env = "CLANKER_TOOL_STRICT")]
-    tool_strict: bool,
-
-    #[command(flatten)]
-    request: RequestOptions,
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::registry()
@@ -142,16 +100,6 @@ async fn load_model(client: &LlamaCppClient, model: Option<String>) -> anyhow::R
     pick_model(&models, model.as_deref())
 }
 
-/// The model to run: the requested id, or the provider's first model.
-fn pick_model(models: &ModelsResponse, target: Option<&str>) -> anyhow::Result<Model> {
-    let result = match target {
-        Some(target) => models.data.iter().find(|e| e.id == target),
-        None => models.data.first(),
-    };
-    let model = result.map(|e| e.to_owned()).context("Model not found")?;
-    Ok(model)
-}
-
 async fn models(client: LlamaCppClient) -> anyhow::Result<()> {
     let models = client.models().await?;
     println!("{}", serde_json::to_string_pretty(&models)?);
@@ -181,19 +129,6 @@ async fn compaction_settings(
     let settings = resolve_settings(context_window, options);
     debug!("Compaction settings: {settings:?}");
     Ok(settings)
-}
-
-/// The compaction defaults for a context window, with the CLI overrides applied.
-fn resolve_settings(context_window: usize, options: &Options) -> CompactionSettings {
-    let mut settings = CompactionSettings::for_context_window(context_window);
-    settings.auto = !options.no_auto_compact;
-    if let Some(tokens) = options.reserve_tokens {
-        settings.reserve_tokens = tokens;
-    }
-    if let Some(tokens) = options.keep_recent_tokens {
-        settings.keep_recent_tokens = tokens;
-    }
-    settings
 }
 
 async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow::Result<()> {
@@ -269,28 +204,6 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
             eprintln!("{}", ui.error(&err));
         }
         println!();
-    }
-}
-
-/// A chat input the loop intercepts instead of sending to the model.
-#[derive(Debug, PartialEq, Eq)]
-enum Slash {
-    /// Optional focus text: `/compact` or `/compact focus`.
-    Compact(Option<String>),
-    Dump,
-}
-
-/// `/compactor` is not a command: the remainder `or` is neither empty nor
-/// whitespace-prefixed, so it goes to the model as text.
-fn parse_slash_command(input: &str) -> Option<Slash> {
-    if input == "/dump" {
-        return Some(Slash::Dump);
-    }
-    match input.strip_prefix("/compact") {
-        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => Some(
-            Slash::Compact((!rest.trim().is_empty()).then(|| rest.trim().to_owned())),
-        ),
-        _ => None,
     }
 }
 
@@ -398,93 +311,4 @@ async fn new_state(
         compaction,
     );
     Ok(Arc::new(Mutex::new(state)))
-}
-
-#[cfg(test)]
-mod test {
-    use super::*;
-    use clanker::llamacpp_client::Object;
-
-    fn model(id: &str) -> Model {
-        Model {
-            id: id.to_owned(),
-            object: Some(Object::Model),
-            created: 0,
-            owned_by: None,
-            meta: Default::default(),
-            extra: Default::default(),
-        }
-    }
-
-    fn models(data: Vec<Model>) -> ModelsResponse {
-        ModelsResponse {
-            object: Some(Object::List),
-            data,
-            extra: Default::default(),
-        }
-    }
-
-    fn options() -> Options {
-        Options {
-            model: None,
-            show_reasoning: false,
-            show_summary: false,
-            context_window: None,
-            reserve_tokens: None,
-            keep_recent_tokens: None,
-            no_auto_compact: false,
-            read_only: false,
-            tool_strict: false,
-            request: RequestOptions::default(),
-        }
-    }
-
-    #[test]
-    fn test_parse_slash_command() {
-        assert_eq!(parse_slash_command("/compact"), Some(Slash::Compact(None)));
-        assert_eq!(
-            parse_slash_command("/compact focus text"),
-            Some(Slash::Compact(Some("focus text".to_owned())))
-        );
-        assert_eq!(
-            parse_slash_command("/compact   spaced"),
-            Some(Slash::Compact(Some("spaced".to_owned())))
-        );
-        assert_eq!(parse_slash_command("/dump"), Some(Slash::Dump));
-        // The quirk pinned: `/compactor` is not a command, the model reads it.
-        assert_eq!(parse_slash_command("/compactor"), None);
-        assert_eq!(parse_slash_command("/compactx"), None);
-        assert_eq!(parse_slash_command("/dump extra"), None);
-        assert_eq!(parse_slash_command("hello /dump"), None);
-    }
-
-    #[test]
-    fn test_pick_model() {
-        let list = models(vec![model("a"), model("b")]);
-        assert_eq!(pick_model(&list, None).expect("first").id, "a");
-        assert_eq!(pick_model(&list, Some("b")).expect("target").id, "b");
-        let err = pick_model(&list, Some("missing")).expect_err("unknown id");
-        assert_eq!(err.to_string(), "Model not found");
-        let empty = models(vec![]);
-        let err = pick_model(&empty, None).expect_err("empty list");
-        assert_eq!(err.to_string(), "Model not found");
-    }
-
-    #[test]
-    fn test_resolve_settings() {
-        let settings = resolve_settings(65_536, &options());
-        assert_eq!(settings, CompactionSettings::for_context_window(65_536));
-
-        let opts = Options {
-            no_auto_compact: true,
-            reserve_tokens: Some(100),
-            keep_recent_tokens: Some(200),
-            ..options()
-        };
-        let settings = resolve_settings(65_536, &opts);
-        assert!(!settings.auto);
-        assert_eq!(settings.context_window, 65_536);
-        assert_eq!(settings.reserve_tokens, 100);
-        assert_eq!(settings.keep_recent_tokens, 200);
-    }
 }

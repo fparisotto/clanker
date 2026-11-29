@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
+use anyhow::anyhow;
 use clanker::agent::{CompactionReport, LastCall, TokenLedger, TokenReason};
 use clanker::llamacpp_client::{Timings, Usage};
 use clanker::ui::Ui;
+use clanker::ui::test_support::clip;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 
@@ -153,4 +155,60 @@ fn test_token_report_empty_ledger() {
         ui.token_report(&TokenLedger::default(), None),
         "◆ session · in 0 · out 0 · total 0"
     );
+}
+
+#[test]
+fn test_prompt() {
+    let ui = plain();
+    assert_eq!(ui.prompt(12_345, 65_536), "[12.3k/65.5k 18%] ❯ ");
+    assert_eq!(ui.prompt(10, 0), "[0.0k/0.0k 0%] ❯ ");
+    let ui = ui.with_ansi(true);
+    assert!(
+        ui.prompt(60_000, 65_536)
+            .starts_with("\x1b[31m[60.0k/65.5k 91%]")
+    );
+    assert!(ui.prompt(40_000, 65_536).starts_with("\x1b[33m"));
+}
+
+#[test]
+fn test_prompt_read_only_badge() {
+    let ui = Ui::new(false, false, true).with_ansi(false);
+    assert_eq!(ui.prompt(10, 0), "[0.0k/0.0k 0%] read-only ❯ ");
+}
+
+#[test]
+fn test_tool_lines() {
+    let ui = plain();
+    let args = json!({"command": "cargo test\necho done"}).to_string();
+    assert_eq!(ui.tool_call("shell", &args), "● shell cargo test");
+    assert_eq!(ui.tool_call("other", "not json"), "● other ");
+    assert_eq!(ui.tool_result(true, "a\nb\n"), "  └ ok · 2 lines");
+    assert_eq!(
+        ui.tool_result(false, "\n--- FAILED (Status: exit status: 3) ---\n"),
+        "  └ --- FAILED (Status: exit status: 3) ---"
+    );
+}
+
+#[test]
+fn test_notice_and_error() {
+    let ui = plain();
+    assert_eq!(ui.notice("Nothing to compact"), "Nothing to compact");
+    // The error line carries the full chain: contexts joined with ': '.
+    let err = anyhow!("connection refused").context("Fail to call chat api");
+    assert_eq!(
+        ui.error(&err),
+        "✗ Fail to call chat api: connection refused"
+    );
+
+    let ui = ui.with_ansi(true);
+    assert_eq!(
+        ui.notice("Nothing to compact"),
+        "\x1b[2mNothing to compact\x1b[0m"
+    );
+}
+
+#[test]
+fn test_clip() {
+    assert_eq!(clip(&"é".repeat(5), 3), "ééé…");
+    assert_eq!(clip("abc", 3), "abc");
 }
