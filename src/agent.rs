@@ -866,6 +866,104 @@ mod test {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn test_execute_synthesizes_missing_tool_call_id() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let args = json!({"path": tempdir.path()}).to_string();
+        // Servers do send a tool call delta with no id. The assistant message and
+        // its tool answers still have to pair up, so the id is synthesized.
+        let body = sse(&[
+            delta(
+                json!({"tool_calls": [{"index": 0, "id": "call_w", "type": "function",
+                    "function": {"name": "list_dir", "arguments": args}}]}),
+                None,
+            ),
+            delta(
+                json!({"tool_calls": [{"index": 1, "type": "function",
+                    "function": {"name": "list_dir", "arguments": args}}]}),
+                None,
+            ),
+            delta(json!({}), Some("stop")),
+            usage_chunk(20, 5, None, 0),
+        ]);
+        let done = sse(&[
+            delta(json!({"content": "done"}), Some("stop")),
+            usage_chunk(22, 2, None, 0),
+        ]);
+        let (url, server) = fake_server(vec![body, done]).await?;
+
+        let client = LlamaCppClient::new(url.as_str())?;
+        let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+        let (tx, mut rx) = mpsc::channel(100);
+        execute(state.clone(), &client, tx).await?;
+
+        let mut results = Vec::new();
+        while let Ok(output) = rx.try_recv() {
+            if let Output::ToolResult { name, success, .. } = output {
+                results.push((name, success));
+            }
+        }
+        assert_eq!(
+            results,
+            [("list_dir".to_owned(), true), ("list_dir".to_owned(), true)]
+        );
+
+        let state = state.lock().await;
+        let history = state.history().collect::<Vec<_>>();
+        let calls: Vec<_> = history
+            .iter()
+            .flat_map(|message| message.tool_calls.iter().flatten())
+            .map(|call| call.id.as_deref())
+            .collect();
+        assert_eq!(calls, [Some("call_w"), Some("call_1")]);
+        let answers: Vec<_> = history
+            .iter()
+            .filter_map(|message| message.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(answers, ["call_w", "call_1"]);
+        drop(state);
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_execute_ignores_tool_call_delta_without_index() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        // A delta with no index cannot be placed in the accumulating call list,
+        // so it is dropped and the turn ends as a plain message.
+        let body = sse(&[
+            delta(
+                json!({"content": "done", "tool_calls": [{"id": "no-index", "type": "function",
+                    "function": {"name": "list_dir", "arguments": "{}"}}]}),
+                Some("stop"),
+            ),
+            usage_chunk(20, 3, None, 0),
+        ]);
+        let (url, server) = fake_server(vec![body]).await?;
+
+        let client = LlamaCppClient::new(url.as_str())?;
+        let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+        let (tx, mut rx) = mpsc::channel(100);
+        execute(state.clone(), &client, tx).await?;
+
+        let mut tool_results = 0;
+        while let Ok(output) = rx.try_recv() {
+            if matches!(output, Output::ToolResult { .. }) {
+                tool_results += 1;
+            }
+        }
+        assert_eq!(tool_results, 0);
+        let state = state.lock().await;
+        let history = state.history().collect::<Vec<_>>();
+        // System prompt, user message, the assistant answer. No tool messages.
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[2].content, "done");
+        assert!(history[2].tool_calls.is_none());
+        assert_eq!(state.tokens().row(TokenReason::Agent).calls, 1);
+        server.await??;
+        Ok(())
+    }
+
     fn small_state(root_dir: &Path, policy: ToolPolicy) -> AgentState {
         let model = Model {
             id: "test-model".to_owned(),
