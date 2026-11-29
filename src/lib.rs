@@ -10,6 +10,3 @@ pub mod compaction;
 pub mod llamacpp_client;
 pub mod tools;
 pub mod ui;
-
-#[cfg(test)]
-pub mod test_util;

@@ -1,0 +1,156 @@
+use std::collections::BTreeMap;
+
+use clanker::agent::{CompactionReport, LastCall, TokenLedger, TokenReason};
+use clanker::llamacpp_client::{Timings, Usage};
+use clanker::ui::Ui;
+use pretty_assertions::assert_eq;
+use serde_json::json;
+
+/// Colors pinned off: `Ui::new` reads the terminal state of stdout, which is
+/// true when `cargo test` runs on a tty, so the fixture overrides it.
+fn plain() -> Ui {
+    Ui::new(false, false, false).with_ansi(false)
+}
+
+fn usage(prompt: u64, completion: u64, reasoning: Option<u64>, cached: Option<u64>) -> Usage {
+    let mut prompt_details = BTreeMap::new();
+    if let Some(cached) = cached {
+        prompt_details.insert("cached_tokens".to_string(), json!(cached));
+    }
+    let mut completion_details = BTreeMap::new();
+    if let Some(reasoning) = reasoning {
+        completion_details.insert("reasoning_tokens".to_string(), json!(reasoning));
+    }
+    Usage {
+        completion_tokens: completion,
+        prompt_tokens: prompt,
+        total_tokens: prompt + completion,
+        prompt_tokens_details: prompt_details,
+        completion_tokens_details: completion_details,
+        extra: Default::default(),
+    }
+}
+
+fn call(
+    reason: TokenReason,
+    usage: Usage,
+    timings: Option<Timings>,
+    finish_reason: Option<&str>,
+) -> LastCall {
+    LastCall {
+        reason,
+        usage,
+        timings,
+        finish_reason: finish_reason.map(str::to_string),
+    }
+}
+
+fn timings() -> Timings {
+    Timings {
+        cache_n: 42_900,
+        predicted_ms: 100.0,
+        predicted_n: 149,
+        predicted_per_second: Some(63.2),
+        predicted_per_token_ms: Some(15.8),
+        prompt_ms: 1300.0,
+        prompt_n: 800,
+        prompt_per_second: Some(18_800.0),
+        prompt_per_token_ms: Some(1.6),
+        draft_n: Some(6),
+        draft_n_accepted: Some(5),
+        extra: Default::default(),
+    }
+}
+
+#[test]
+fn test_compaction_line() {
+    let ui = plain();
+    let report = CompactionReport {
+        tokens_before: 60_000,
+        tokens_after: 12_000,
+        summarized_messages: 14,
+        usage: None,
+    };
+    assert_eq!(
+        ui.compaction(&report),
+        "◆ compacted 14 messages · ~60.0k → ~12.0k tokens"
+    );
+    let report = CompactionReport {
+        usage: Some(usage(50_000, 210, None, None)),
+        ..report
+    };
+    assert_eq!(
+        ui.compaction(&report),
+        "◆ compacted 14 messages · ~60.0k → ~12.0k tokens · summarizer in 50.0k out 210"
+    );
+}
+
+#[test]
+fn test_token_call() {
+    let ui = plain();
+    let call = call(
+        TokenReason::Agent,
+        usage(43_700, 149, Some(96), Some(42_900)),
+        Some(timings()),
+        Some("tool_calls"),
+    );
+    assert_eq!(
+        ui.token_call(&call),
+        "● agent · in 43.7k (cache 42.9k 98%) · out 149 (reason 96 · text 53) · prefill 18.8k tok/s · decode 63.2 tok/s · draft 5/6 · tool_calls · 1.4s"
+    );
+}
+
+#[test]
+fn test_token_call_without_split_or_timings() {
+    let ui = plain();
+    let call = call(
+        TokenReason::Compaction,
+        usage(500, 50, None, None),
+        None,
+        Some("stop"),
+    );
+    assert_eq!(
+        ui.token_call(&call),
+        "◆ compact · in 500 · out 50 (reason n/a) · stop"
+    );
+}
+
+#[test]
+fn test_token_report() {
+    let ui = plain();
+    let mut ledger = TokenLedger::default();
+    ledger.record(TokenReason::Agent, &usage(1000, 100, Some(60), Some(800)));
+    ledger.record(TokenReason::Agent, &usage(2000, 200, Some(140), Some(1600)));
+    ledger.record(TokenReason::Compaction, &usage(500, 50, Some(20), None));
+    let last = call(
+        TokenReason::Agent,
+        usage(47_700, 822, Some(600), Some(46_700)),
+        Some(Timings {
+            prompt_per_second: None,
+            draft_n: None,
+            draft_n_accepted: None,
+            prompt_ms: 12_000.0,
+            ..timings()
+        }),
+        Some("stop"),
+    );
+    assert_eq!(
+            ui.token_report(&ledger, Some(&last)),
+            [
+                "◆ session · in 3.5k · out 350 · total 3.9k",
+                "  agent      2 calls · in 3.0k (cache 2.4k 80%) · out 300 (reason 200 · text 100)",
+                "  compaction 1 call · in 500 (cache 0 0%) · out 50 (reason 20 · text 30)",
+                "◆ last · in 47.7k (cache 46.7k 97%) · out 822 (reason 600 · text 222) · decode 63.2 tok/s · stop · 12.1s",
+            ]
+            .join("\n")
+        );
+}
+
+#[test]
+fn test_token_report_empty_ledger() {
+    let ui = plain();
+    assert_eq!(
+        ui.token_report(&TokenLedger::default(), None),
+        "◆ session · in 0 · out 0 · total 0"
+    );
+}

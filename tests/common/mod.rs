@@ -1,8 +1,10 @@
-//! Test-only HTTP plumbing: a fake OpenAI-compatible server on a local socket.
+//! Shared test helpers: a fake OpenAI-compatible HTTP server on a local
+//! socket, so no test touches the network.
 //!
-//! The unit tests of `agent` and `compaction` drive `LlamaCppClient` against it,
-//! so no test touches the network. Each call to `fake_server` answers one
-//! request per body, in order, and returns the request bodies it received.
+//! Each integration test file declares `mod common;` and gets its own copy of
+//! this module. Helpers unused in a given file are expected, so dead code is
+//! allowed for the whole module.
+#![allow(dead_code)]
 
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -36,27 +38,51 @@ pub async fn fake_server(
     Ok((url, handle))
 }
 
-/// Serve one request with a chosen status line and body. Used to test how the
-/// client reports a failed request.
+/// A local HTTP server that answers every request with a fixed status line
+/// and body, so a client's non-2xx path can be tested.
 pub async fn fake_status_server(status: &str, body: &str) -> anyhow::Result<String> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
     let status = status.to_owned();
     let body = body.to_owned();
     tokio::spawn(async move {
-        let Ok((mut socket, _)) = listener.accept().await else {
-            return;
-        };
-        let _ = read_request_body(&mut socket).await;
-        let response = format!(
-            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-            connection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let _ = socket.write_all(response.as_bytes()).await;
-        let _ = socket.shutdown().await;
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = read_request_body(&mut socket).await;
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
     });
     Ok(url)
+}
+
+/// Server usage object. `None` reasoning means the engine does not report
+/// the split, so the key is absent, not zero.
+pub fn usage(prompt: u64, completion: u64, reasoning: Option<u64>, cached: u64) -> Value {
+    let mut value = serde_json::json!({
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+        "prompt_tokens_details": {"cached_tokens": cached},
+    });
+    if let Some(tokens) = reasoning {
+        value["completion_tokens_details"] = serde_json::json!({"reasoning_tokens": tokens});
+    }
+    value
+}
+
+/// A `chat_sync` body carrying a finished summary message.
+pub fn summary_body(text: &str, usage: Value) -> String {
+    serde_json::json!({"choices": [{"index": 0, "finish_reason": "stop",
+        "message": {"role": "assistant", "content": text}}], "usage": usage})
+    .to_string()
 }
 
 async fn read_request_body(socket: &mut TcpStream) -> anyhow::Result<Vec<u8>> {
@@ -81,26 +107,4 @@ async fn read_request_body(socket: &mut TcpStream) -> anyhow::Result<Vec<u8>> {
             return Ok(buf[body_start..body_start + length].to_vec());
         }
     }
-}
-
-/// Server usage object. `None` reasoning means the engine does not report
-/// the split, so the key is absent, not zero.
-pub fn usage(prompt: u64, completion: u64, reasoning: Option<u64>, cached: u64) -> Value {
-    let mut value = serde_json::json!({
-        "prompt_tokens": prompt,
-        "completion_tokens": completion,
-        "total_tokens": prompt + completion,
-        "prompt_tokens_details": {"cached_tokens": cached},
-    });
-    if let Some(tokens) = reasoning {
-        value["completion_tokens_details"] = serde_json::json!({"reasoning_tokens": tokens});
-    }
-    value
-}
-
-/// A `chat_sync` body carrying a finished summary message.
-pub fn summary_body(text: &str, usage: Value) -> String {
-    serde_json::json!({"choices": [{"index": 0, "finish_reason": "stop",
-        "message": {"role": "assistant", "content": text}}], "usage": usage})
-    .to_string()
 }

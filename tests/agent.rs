@@ -1,0 +1,931 @@
+mod common;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use clanker::agent::{
+    AgentState, Output, TokenLedger, TokenReason, TokenRow, build_system_prompt, compact, execute,
+};
+use clanker::compaction::CompactionSettings;
+use clanker::llamacpp_client::{
+    ChatMessage, LlamaCppClient, Model, Object, ReasoningEffort, RequestOptions, Usage,
+};
+use clanker::tools::ToolPolicy;
+use common::{fake_server, fake_status_server, summary_body, usage};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use tokio::sync::mpsc;
+fn sse(chunks: &[Value]) -> String {
+    let mut body: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
+fn delta(delta: Value, finish_reason: Option<&str>) -> Value {
+    json!({"choices": [{"index": 0, "finish_reason": finish_reason, "delta": delta}]})
+}
+
+/// Server usage object. `None` reasoning means the engine does not report
+/// the split, so the key is absent, not zero.
+fn usage_chunk(prompt: u64, completion: u64, reasoning: Option<u64>, cached: u64) -> Value {
+    json!({
+        "choices": [],
+        "usage": usage(prompt, completion, reasoning, cached),
+        "timings": {
+            "cache_n": cached,
+            "prompt_n": prompt - cached,
+            "prompt_ms": 100.0,
+            "prompt_per_token_ms": 1.0,
+            "prompt_per_second": 1000.0,
+            "predicted_n": completion,
+            "predicted_ms": 100.0,
+            "predicted_per_token_ms": 1.0,
+            "predicted_per_second": 1000.0,
+        },
+    })
+}
+
+fn new_state(root_dir: &Path, policy: ToolPolicy) -> Arc<Mutex<AgentState>> {
+    let model = Model {
+        id: "test-model".to_owned(),
+        object: Some(Object::Model),
+        created: 0,
+        owned_by: Some("test".to_owned()),
+        meta: Default::default(),
+        extra: Default::default(),
+    };
+    let mut state = AgentState::new(
+        model,
+        root_dir.to_path_buf(),
+        policy,
+        "system".to_owned(),
+        RequestOptions::default(),
+        CompactionSettings::for_context_window(65536),
+    );
+    state.push_message(ChatMessage::user_message("read both files"));
+    Arc::new(Mutex::new(state))
+}
+
+#[tokio::test]
+async fn test_execute_parallel_tool_calls() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let a = tempdir.path().join("a.txt");
+    let b = tempdir.path().join("b.txt");
+    tokio::fs::write(&a, "alpha").await?;
+    tokio::fs::write(&b, "bravo").await?;
+    let args_a = json!({"path": a}).to_string();
+    let args_b = json!({"path": b}).to_string();
+    let (args_b_head, args_b_tail) = args_b.split_at(5);
+
+    let first = sse(&[
+        delta(json!({"reasoning_content": "Read both."}), None),
+        delta(
+            json!({"tool_calls": [{"index": 0, "id": "call_a", "type": "function",
+                    "function": {"name": "read_file", "arguments": args_a}}]}),
+            None,
+        ),
+        delta(
+            json!({"tool_calls": [{"index": 1, "id": "call_b", "type": "function",
+                    "function": {"name": "read_file", "arguments": args_b_head}}]}),
+            None,
+        ),
+        delta(
+            json!({"tool_calls": [{"index": 1, "function": {"arguments": args_b_tail}}]}),
+            None,
+        ),
+        delta(json!({}), Some("tool_calls")),
+    ]);
+    let second = sse(&[
+        delta(json!({"content": "done"}), None),
+        delta(json!({}), Some("stop")),
+    ]);
+    let (url, server) = fake_server(vec![first, second]).await?;
+
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let (tx, mut rx) = mpsc::channel(100);
+    execute(state.clone(), &client, tx).await?;
+
+    let history = serde_json::to_value(state.lock().await.history().collect::<Vec<_>>())?;
+    let roles: Vec<_> = history
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|m| m["role"].as_str().expect("role").to_owned())
+        .collect();
+    assert_eq!(
+        roles,
+        ["system", "user", "assistant", "tool", "tool", "assistant"]
+    );
+    let assistant = &history[2];
+    assert_eq!(assistant["reasoning_content"], "Read both.");
+    assert_eq!(assistant["tool_calls"][0]["id"], "call_a");
+    assert_eq!(assistant["tool_calls"][1]["id"], "call_b");
+    assert_eq!(assistant["tool_calls"][1]["function"]["arguments"], args_b);
+    assert_eq!(history[3]["tool_call_id"], "call_a");
+    assert!(
+        history[3]["content"]
+            .as_str()
+            .expect("content")
+            .contains("alpha")
+    );
+    assert_eq!(history[4]["tool_call_id"], "call_b");
+    assert!(
+        history[4]["content"]
+            .as_str()
+            .expect("content")
+            .contains("bravo")
+    );
+    assert_eq!(history[5]["content"], "done");
+
+    let requests = server.await??;
+    for key in [
+        "seed",
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "max_tokens",
+    ] {
+        assert!(requests[0].get(key).is_none(), "{key}");
+    }
+    assert_eq!(
+        requests[1]["messages"][2]["reasoning_content"],
+        "Read both."
+    );
+
+    let mut results = Vec::new();
+    while let Ok(output) = rx.try_recv() {
+        if let Output::ToolResult { name, success, .. } = output {
+            results.push((name, success));
+        }
+    }
+    assert_eq!(
+        results,
+        [
+            ("read_file".to_owned(), true),
+            ("read_file".to_owned(), true)
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_execute_stops_on_length() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let target = tempdir.path().join("x.txt");
+    let args = json!({"path": target, "content": "x"}).to_string();
+    let (args_head, _) = args.split_at(10);
+    let body = sse(&[
+        delta(
+            json!({"tool_calls": [{"index": 0, "id": "call_w", "type": "function",
+                    "function": {"name": "write_file", "arguments": args_head}}]}),
+            None,
+        ),
+        delta(json!({}), Some("length")),
+        usage_chunk(500, 30, Some(10), 100),
+    ]);
+    let (url, server) = fake_server(vec![body]).await?;
+
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let (tx, _rx) = mpsc::channel(100);
+    let err = execute(state.clone(), &client, tx)
+        .await
+        .expect_err("cut off");
+    assert!(err.to_string().contains("finish_reason: length"), "{err}");
+    assert_eq!(state.lock().await.history().count(), 2);
+    let agent = state.lock().await.tokens().row(TokenReason::Agent);
+    assert_eq!(
+        (agent.calls, agent.prompt_tokens, agent.completion_tokens),
+        (1, 500, 30)
+    );
+    assert!(!tokio::fs::try_exists(&target).await?);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_execute_stops_at_max_loop() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    // The model asks for the same tool call every turn, so the loop only
+    // ends on its own cap: 201 turns is one past MAX_EXECUTE_LOOP.
+    let args = json!({"path": tempdir.path()}).to_string();
+    let body = sse(&[
+        delta(
+            json!({"tool_calls": [{"index": 0, "id": "call_l", "type": "function",
+                    "function": {"name": "list_dir", "arguments": args}}]}),
+            None,
+        ),
+        usage_chunk(10, 5, None, 0),
+    ]);
+    let (url, server) = fake_server(vec![body; 201]).await?;
+
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let (tx, mut rx) = mpsc::channel(100);
+    // Two events per turn, more than the channel holds, so they have to be
+    // drained while the loop runs.
+    let drain = tokio::spawn(async move {
+        let mut events = 0;
+        while rx.recv().await.is_some() {
+            events += 1;
+        }
+        events
+    });
+    let err = execute(state.clone(), &client, tx)
+        .await
+        .expect_err("max loop");
+    assert_eq!(err.to_string(), "Max execute iterations reach, aborting...");
+    // One turn is a tool call, its result and the summary of the response.
+    assert_eq!(drain.await?, 3 * 201);
+    // The system prompt and the user message, then 201 turns of
+    // (assistant, tool result).
+    assert_eq!(state.lock().await.history().count(), 2 + 2 * 201);
+    assert_eq!(
+        state.lock().await.tokens().row(TokenReason::Agent).calls,
+        201
+    );
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_execute_synthesizes_missing_tool_call_id() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let args = json!({"path": tempdir.path()}).to_string();
+    // Servers do send a tool call delta with no id. The assistant message and
+    // its tool answers still have to pair up, so the id is synthesized.
+    let body = sse(&[
+        delta(
+            json!({"tool_calls": [{"index": 0, "id": "call_w", "type": "function",
+                    "function": {"name": "list_dir", "arguments": args}}]}),
+            None,
+        ),
+        delta(
+            json!({"tool_calls": [{"index": 1, "type": "function",
+                    "function": {"name": "list_dir", "arguments": args}}]}),
+            None,
+        ),
+        delta(json!({}), Some("stop")),
+        usage_chunk(20, 5, None, 0),
+    ]);
+    let done = sse(&[
+        delta(json!({"content": "done"}), Some("stop")),
+        usage_chunk(22, 2, None, 0),
+    ]);
+    let (url, server) = fake_server(vec![body, done]).await?;
+
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let (tx, mut rx) = mpsc::channel(100);
+    execute(state.clone(), &client, tx).await?;
+
+    let mut results = Vec::new();
+    while let Ok(output) = rx.try_recv() {
+        if let Output::ToolResult { name, success, .. } = output {
+            results.push((name, success));
+        }
+    }
+    assert_eq!(
+        results,
+        [("list_dir".to_owned(), true), ("list_dir".to_owned(), true)]
+    );
+
+    let state = state.lock().await;
+    let history = state.history().collect::<Vec<_>>();
+    let calls: Vec<_> = history
+        .iter()
+        .flat_map(|message| message.tool_calls.iter().flatten())
+        .map(|call| call.id.as_deref())
+        .collect();
+    assert_eq!(calls, [Some("call_w"), Some("call_1")]);
+    let answers: Vec<_> = history
+        .iter()
+        .filter_map(|message| message.tool_call_id.as_deref())
+        .collect();
+    assert_eq!(answers, ["call_w", "call_1"]);
+    drop(state);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_execute_ignores_tool_call_delta_without_index() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    // A delta with no index cannot be placed in the accumulating call list,
+    // so it is dropped and the turn ends as a plain message.
+    let body = sse(&[
+        delta(
+            json!({"content": "done", "tool_calls": [{"id": "no-index", "type": "function",
+                    "function": {"name": "list_dir", "arguments": "{}"}}]}),
+            Some("stop"),
+        ),
+        usage_chunk(20, 3, None, 0),
+    ]);
+    let (url, server) = fake_server(vec![body]).await?;
+
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let (tx, mut rx) = mpsc::channel(100);
+    execute(state.clone(), &client, tx).await?;
+
+    let mut tool_results = 0;
+    while let Ok(output) = rx.try_recv() {
+        if matches!(output, Output::ToolResult { .. }) {
+            tool_results += 1;
+        }
+    }
+    assert_eq!(tool_results, 0);
+    let state = state.lock().await;
+    let history = state.history().collect::<Vec<_>>();
+    // System prompt, user message, the assistant answer. No tool messages.
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[2].content, "done");
+    assert!(history[2].tool_calls.is_none());
+    assert_eq!(state.tokens().row(TokenReason::Agent).calls, 1);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_execute_reports_chat_request_failure() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let url = fake_status_server("500 Internal Server Error", r#"{"error":"no slots"}"#).await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let (tx, _rx) = mpsc::channel(100);
+    let err = execute(state.clone(), &client, tx)
+        .await
+        .expect_err("request failed");
+    // The server body has to reach the user, it is the whole explanation.
+    let msg = format!("{err:#}");
+    assert!(
+        msg.starts_with("Response error: Fail to call chat api, error: HTTP 500"),
+        "{msg}"
+    );
+    assert!(msg.contains("no slots"), "{msg}");
+    // The system prompt and the user message, nothing added by the turn.
+    assert_eq!(state.lock().await.history().count(), 2);
+    assert_eq!(state.lock().await.tokens().row(TokenReason::Agent).calls, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_execute_reports_stream_failure() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    // llama.cpp reports a mid-stream failure as an in-band error chunk.
+    let body = sse(&[json!({"error": {"message": "slot is busy"}})]);
+    let (url, server) = fake_server(vec![body]).await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let (tx, _rx) = mpsc::channel(100);
+    let err = execute(state.clone(), &client, tx)
+        .await
+        .expect_err("stream failed");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("Stream fail, error: Server error: slot is busy"),
+        "{msg}"
+    );
+    assert_eq!(state.lock().await.history().count(), 2);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_execute_sends_summary_event() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let reply = sse(&[
+        delta(json!({"content": "done"}), Some("stop")),
+        usage_chunk(100, 20, Some(5), 40),
+    ]);
+    let (url, server) = fake_server(vec![reply]).await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let (tx, mut rx) = mpsc::channel(100);
+    execute(state.clone(), &client, tx).await?;
+
+    let mut summaries = Vec::new();
+    while let Ok(output) = rx.try_recv() {
+        if let Output::Summary(call) = output {
+            summaries.push(call);
+        }
+    }
+    assert_eq!(summaries.len(), 1);
+    let call = &summaries[0];
+    assert_eq!(call.reason, TokenReason::Agent);
+    assert_eq!(
+        (call.usage.prompt_tokens, call.usage.completion_tokens),
+        (100, 20)
+    );
+    assert_eq!(call.usage.reasoning_tokens(), Some(5));
+    assert_eq!(call.finish_reason.as_deref(), Some("stop"));
+    // A streamed call carries the server timings.
+    assert_eq!(call.timings.as_ref().expect("timings").predicted_n, 20);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_execute_without_usage_sends_no_summary() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    // A stream that reports no usage produces no token report.
+    let reply = sse(&[delta(json!({"content": "done"}), Some("stop"))]);
+    let (url, server) = fake_server(vec![reply]).await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let (tx, mut rx) = mpsc::channel(100);
+    execute(state.clone(), &client, tx).await?;
+
+    let mut summaries = 0;
+    while let Ok(output) = rx.try_recv() {
+        if matches!(output, Output::Summary(_)) {
+            summaries += 1;
+        }
+    }
+    assert_eq!(summaries, 0);
+    assert_eq!(state.lock().await.tokens().row(TokenReason::Agent).calls, 0);
+    server.await??;
+    Ok(())
+}
+
+fn small_state(root_dir: &Path, policy: ToolPolicy) -> AgentState {
+    let model = Model {
+        id: "test-model".to_owned(),
+        object: Some(Object::Model),
+        created: 0,
+        owned_by: Some("test".to_owned()),
+        meta: Default::default(),
+        extra: Default::default(),
+    };
+    let settings = CompactionSettings {
+        auto: true,
+        context_window: 1000,
+        reserve_tokens: 200,
+        keep_recent_tokens: 100,
+    };
+    let options = RequestOptions {
+        temperature: Some(0.5),
+        seed: Some(7),
+        reasoning_effort: Some(ReasoningEffort::Low),
+        max_tokens: Some(100),
+        ..Default::default()
+    };
+    AgentState::new(
+        model,
+        root_dir.to_path_buf(),
+        policy,
+        "system".to_owned(),
+        options,
+        settings,
+    )
+}
+
+fn contents(messages: &Value) -> Vec<String> {
+    messages
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|m| m["content"].as_str().expect("content").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn test_execute_compacts_before_request() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let mut state = small_state(tempdir.path(), ToolPolicy::ReadWrite);
+    // 400 + 400 + 100 estimated tokens: above 1000 - 200.
+    state.push_message(ChatMessage::user_message("a".repeat(1600)));
+    state.push_message(ChatMessage::assistant_response("b".repeat(1600), None, []));
+    state.push_message(ChatMessage::user_message("c".repeat(400)));
+    let state = Arc::new(Mutex::new(state));
+
+    let reply = sse(&[
+        delta(json!({"content": "done"}), None),
+        delta(json!({}), Some("stop")),
+        usage_chunk(1200, 40, Some(15), 1000),
+    ]);
+    let (url, server) = fake_server(vec![
+        summary_body("## Goal\nfirst", usage(900, 60, Some(20), 0)),
+        reply,
+    ])
+    .await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    let (tx, mut rx) = mpsc::channel(100);
+    execute(state.clone(), &client, tx).await?;
+
+    let requests = server.await??;
+    assert_eq!(requests[0]["tools"], json!([]));
+    assert_eq!(requests[0]["stream"], false);
+    assert_eq!(requests[0]["seed"], 7);
+    assert_eq!(requests[0]["reasoning_effort"], "low");
+    assert!(requests[0].get("temperature").is_none());
+    assert!(requests[0].get("max_tokens").is_none());
+    assert_eq!(requests[1]["seed"], 7);
+    assert_eq!(requests[1]["temperature"], 0.5);
+    assert_eq!(requests[1]["max_tokens"], 100);
+    assert_eq!(requests[1]["reasoning_effort"], "low");
+    assert!(requests[1].get("top_k").is_none());
+    let prompt = &contents(&requests[0]["messages"])[1];
+    assert!(prompt.contains(&format!("[User]: {}", "a".repeat(1600))));
+    assert!(prompt.contains(&format!("[Assistant]: {}", "b".repeat(1600))));
+    assert!(!prompt.contains("ccc"));
+    assert!(!prompt.contains("<previous-summary>"));
+
+    let sent = contents(&requests[1]["messages"]);
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0], "system");
+    assert!(sent[1].contains("<summary>\n## Goal\nfirst\n</summary>"));
+    assert_eq!(sent[2], "c".repeat(400));
+
+    let history = serde_json::to_value(state.lock().await.history().collect::<Vec<_>>())?;
+    assert_eq!(contents(&history).len(), 4);
+
+    let mut reports = Vec::new();
+    while let Ok(output) = rx.try_recv() {
+        if let Output::Compaction(report) = output {
+            reports.push(report);
+        }
+    }
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].summarized_messages, 2);
+    assert_eq!(reports[0].tokens_before, 902);
+    assert!(reports[0].tokens_after < 300, "{}", reports[0].tokens_after);
+
+    let tokens = state.lock().await.tokens();
+    let agent = tokens.row(TokenReason::Agent);
+    assert_eq!(
+        (
+            agent.calls,
+            agent.prompt_tokens,
+            agent.completion_tokens,
+            agent.cached_tokens,
+            agent.reasoning_tokens
+        ),
+        (1, 1200, 40, 1000, Some(15))
+    );
+    let compaction = tokens.row(TokenReason::Compaction);
+    assert_eq!(
+        (
+            compaction.calls,
+            compaction.prompt_tokens,
+            compaction.completion_tokens,
+            compaction.reasoning_tokens
+        ),
+        (1, 900, 60, Some(20))
+    );
+    let totals = tokens.totals();
+    assert_eq!(
+        (
+            totals.calls,
+            totals.prompt_tokens,
+            totals.completion_tokens,
+            totals.total_tokens,
+            totals.reasoning_tokens
+        ),
+        (2, 2100, 100, 2200, Some(35))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_compact_updates_previous_summary() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let mut state = small_state(tempdir.path(), ToolPolicy::ReadWrite);
+    state.push_message(ChatMessage::user_message("first task"));
+    state.push_message(ChatMessage::assistant_response(
+        "",
+        None,
+        [("r1", "read_file", r#"{"path":"a.rs"}"#)],
+    ));
+    state.push_message(ChatMessage::tool_answer("r1", "fn a() {}"));
+    state.push_message(ChatMessage::user_message("x".repeat(400)));
+    let state = Mutex::new(state);
+
+    let (url, server) = fake_server(vec![
+        summary_body("## Goal\nfirst", usage(100, 10, Some(4), 0)),
+        summary_body("## Goal\nsecond", usage(120, 12, Some(6), 0)),
+    ])
+    .await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    let report = compact(&state, &client, None).await?.expect("compacted");
+    assert_eq!(report.summarized_messages, 3);
+
+    state
+        .lock()
+        .await
+        .push_message(ChatMessage::assistant_response("y".repeat(400), None, []));
+    state
+        .lock()
+        .await
+        .push_message(ChatMessage::user_message("z".repeat(400)));
+    let report = compact(&state, &client, Some("tests"))
+        .await?
+        .expect("compacted");
+    assert_eq!(report.summarized_messages, 2);
+
+    let requests = server.await??;
+    let prompt = &contents(&requests[1]["messages"])[1];
+    assert!(prompt.contains("<previous-summary>\n## Goal\nfirst\n</previous-summary>"));
+    assert!(!prompt.contains("<summary>"));
+    assert!(prompt.contains(&format!("[User]: {}", "x".repeat(400))));
+    assert!(!prompt.contains("first task"));
+    assert!(prompt.ends_with("Additional focus: tests"));
+
+    let history = serde_json::to_value(state.lock().await.history().collect::<Vec<_>>())?;
+    let history = contents(&history);
+    assert_eq!(history.len(), 3);
+    assert!(history[1].contains("## Goal\nsecond"));
+    assert!(history[1].contains("<read-files>\na.rs\n</read-files>"));
+    assert_eq!(history[2], "z".repeat(400));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_compact_returns_none_when_history_is_small() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let state = Arc::new(Mutex::new(small_state(
+        tempdir.path(),
+        ToolPolicy::ReadWrite,
+    )));
+    // The fake server has no body queued, a request would hang the test.
+    let (url, server) = fake_server(vec![]).await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    assert!(compact(&state, &client, None).await?.is_none());
+    assert_eq!(server.await??.len(), 0);
+    // The system prompt is the only message, nothing to cut.
+    assert_eq!(state.lock().await.history().count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_compact_runs_when_auto_is_off() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let mut state = small_state(tempdir.path(), ToolPolicy::ReadWrite);
+    state.compaction.auto = false;
+    state.push_message(ChatMessage::user_message("a".repeat(1600)));
+    state.push_message(ChatMessage::assistant_response("b".repeat(1600), None, []));
+    let state = Arc::new(Mutex::new(state));
+
+    let (url, server) = fake_server(vec![summary_body(
+        "## Goal\nmanual",
+        usage(900, 60, None, 0),
+    )])
+    .await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    // auto: false only stops the automatic path, /compact is explicit.
+    let report = compact(&state, &client, None)
+        .await?
+        .expect("manual compaction");
+    // The newest assistant reply stays inside keep_recent_tokens.
+    assert_eq!(report.summarized_messages, 1);
+    assert_eq!(server.await??.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_execute_skips_compaction_when_auto_is_off() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let mut state = small_state(tempdir.path(), ToolPolicy::ReadWrite);
+    state.compaction.auto = false;
+    // Same size as test_execute_compacts_before_request: over the threshold.
+    state.push_message(ChatMessage::user_message("a".repeat(1600)));
+    state.push_message(ChatMessage::assistant_response("b".repeat(1600), None, []));
+    let state = Arc::new(Mutex::new(state));
+
+    let reply = sse(&[
+        delta(json!({"content": "done"}), None),
+        delta(json!({}), Some("stop")),
+        usage_chunk(1200, 40, Some(15), 1000),
+    ]);
+    let (url, server) = fake_server(vec![reply]).await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    let (tx, mut rx) = mpsc::channel(100);
+    execute(state.clone(), &client, tx).await?;
+
+    // One request: the summarizer is never called.
+    let requests = server.await??;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["stream"], true);
+    // The full history goes to the model, nothing is folded into a summary.
+    let sent = contents(&requests[0]["messages"]);
+    assert_eq!(sent, ["system", &"a".repeat(1600), &"b".repeat(1600)]);
+    let mut compactions = 0;
+    while let Ok(output) = rx.try_recv() {
+        if matches!(output, Output::Compaction(_)) {
+            compactions += 1;
+        }
+    }
+    assert_eq!(compactions, 0);
+    Ok(())
+}
+
+#[test]
+fn test_context_tokens_uses_server_usage() {
+    let tempdir = Path::new("/");
+    let mut state = small_state(tempdir, ToolPolicy::ReadWrite);
+    state.push_message(ChatMessage::user_message("hello"));
+    assert_eq!(state.context_tokens(), 2 + 2);
+    state.record_usage(&Usage {
+        completion_tokens: 10,
+        prompt_tokens: 90,
+        total_tokens: 100,
+        prompt_tokens_details: Default::default(),
+        completion_tokens_details: Default::default(),
+        extra: Default::default(),
+    });
+    state.push_message(ChatMessage::tool_answer("id", "x".repeat(40)));
+    assert_eq!(state.context_tokens(), 100 + 10);
+}
+
+/// The same server numbers as a parsed `Usage`, so the ledger tests read
+/// the deserialization path.
+fn server_usage(prompt: u64, completion: u64, reasoning: Option<u64>, cached: u64) -> Usage {
+    serde_json::from_value(usage(prompt, completion, reasoning, cached)).expect("usage")
+}
+
+#[test]
+fn test_token_ledger_record_and_totals() {
+    let mut ledger = TokenLedger::default();
+    ledger.record(TokenReason::Agent, &server_usage(100, 20, Some(15), 80));
+    ledger.record(TokenReason::Agent, &server_usage(200, 30, Some(25), 150));
+    ledger.record(TokenReason::Compaction, &server_usage(50, 5, Some(2), 0));
+
+    let agent = ledger.row(TokenReason::Agent);
+    assert_eq!(
+        (
+            agent.calls,
+            agent.prompt_tokens,
+            agent.completion_tokens,
+            agent.cached_tokens,
+            agent.reasoning_tokens
+        ),
+        (2, 300, 50, 230, Some(40))
+    );
+    assert_eq!(agent.total_tokens, 350);
+    assert_eq!(ledger.row(TokenReason::Compaction).calls, 1);
+
+    let totals = ledger.totals();
+    assert_eq!(
+        (
+            totals.calls,
+            totals.prompt_tokens,
+            totals.completion_tokens,
+            totals.total_tokens,
+            totals.cached_tokens,
+            totals.reasoning_tokens
+        ),
+        (3, 350, 55, 405, 230, Some(42))
+    );
+    assert_eq!(TokenLedger::default().totals(), TokenRow::default());
+}
+
+#[test]
+fn test_token_ledger_reasoning_stays_none_without_the_split() {
+    // A row that has seen a call without the split never reports one.
+    let mut ledger = TokenLedger::default();
+    ledger.record(TokenReason::Agent, &server_usage(100, 20, Some(15), 0));
+    ledger.record(TokenReason::Agent, &server_usage(100, 20, None, 0));
+    assert_eq!(ledger.row(TokenReason::Agent).reasoning_tokens, None);
+
+    let mut ledger = TokenLedger::default();
+    ledger.record(TokenReason::Agent, &server_usage(100, 20, None, 0));
+    ledger.record(TokenReason::Agent, &server_usage(100, 20, Some(15), 0));
+    assert_eq!(ledger.row(TokenReason::Agent).reasoning_tokens, None);
+    assert_eq!(ledger.totals().reasoning_tokens, None);
+    // The sums of the numbers the server did report are unaffected.
+    assert_eq!(ledger.row(TokenReason::Agent).completion_tokens, 40);
+}
+
+#[test]
+fn test_token_ledger_total_tokens_fallback() {
+    let mut ledger = TokenLedger::default();
+    ledger.record(
+        TokenReason::Agent,
+        &Usage {
+            completion_tokens: 7,
+            prompt_tokens: 11,
+            total_tokens: 0,
+            prompt_tokens_details: Default::default(),
+            completion_tokens_details: Default::default(),
+            extra: Default::default(),
+        },
+    );
+    let row = ledger.row(TokenReason::Agent);
+    assert_eq!(
+        (row.total_tokens, row.cached_tokens, row.reasoning_tokens),
+        (18, 0, None)
+    );
+}
+
+#[test]
+fn test_state_serializes_token_ledger() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let mut state = small_state(tempdir.path(), ToolPolicy::ReadWrite);
+    state.record_tokens(TokenReason::Agent, &server_usage(100, 20, Some(15), 80));
+    state.record_tokens(TokenReason::Compaction, &server_usage(50, 5, Some(2), 0));
+    let dump = serde_json::to_value(&state)?;
+    let rows = dump
+        .get("tokens")
+        .and_then(|tokens| tokens.get("rows"))
+        .expect("tokens.rows");
+    assert_eq!(rows["agent"]["calls"], json!(1));
+    assert_eq!(rows["agent"]["reasoning_tokens"], json!(15));
+    assert_eq!(rows["compaction"]["prompt_tokens"], json!(50));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_read_only_request_advertises_read_tools() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let reply = sse(&[
+        delta(json!({"content": "done"}), None),
+        delta(json!({}), Some("stop")),
+    ]);
+    let (url, server) = fake_server(vec![reply]).await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadOnly);
+    let (tx, _rx) = mpsc::channel(100);
+    execute(state, &client, tx).await?;
+
+    let requests = server.await??;
+    let names: Vec<_> = requests[0]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().expect("name").to_owned())
+        .collect();
+    assert_eq!(names, ["read_file", "list_dir", "grep"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_read_only_refuses_write_tool_calls() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let target = tempdir.path().join("x.txt");
+    let args = json!({"path": target, "content": "x"}).to_string();
+    let first = sse(&[
+        delta(
+            json!({"tool_calls": [{"index": 0, "id": "call_w", "type": "function",
+                    "function": {"name": "write_file", "arguments": args}}]}),
+            None,
+        ),
+        delta(json!({}), Some("tool_calls")),
+    ]);
+    let second = sse(&[
+        delta(json!({"content": "done"}), None),
+        delta(json!({}), Some("stop")),
+    ]);
+    let (url, server) = fake_server(vec![first, second]).await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadOnly);
+    let (tx, mut rx) = mpsc::channel(100);
+    execute(state.clone(), &client, tx).await?;
+
+    let mut refused = None;
+    while let Ok(output) = rx.try_recv() {
+        if let Output::ToolResult {
+            name,
+            success,
+            output,
+        } = output
+        {
+            assert_eq!(name, "write_file");
+            refused = Some((success, output));
+        }
+    }
+    let (success, content) = refused.expect("tool result");
+    assert!(!success);
+    assert!(content.contains("not permitted"), "{content}");
+    assert!(!tokio::fs::try_exists(&target).await?);
+
+    let history = serde_json::to_value(state.lock().await.history().collect::<Vec<_>>())?;
+    let roles: Vec<_> = history
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|m| m["role"].as_str().expect("role").to_owned())
+        .collect();
+    assert_eq!(roles, ["system", "user", "assistant", "tool", "assistant"]);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_build_system_prompt_per_policy() -> anyhow::Result<()> {
+    let read_only = build_system_prompt(Path::new("/repo"), &[], ToolPolicy::ReadOnly).await?;
+    assert!(read_only.contains("You do not modify files or run commands"));
+    assert!(read_only.contains("Read-only mode:"));
+    assert!(!read_only.contains("shell"));
+    assert!(!read_only.contains("edit_file"));
+    assert!(!read_only.contains("write_file"));
+    assert!(!read_only.contains("executing commands"));
+
+    let read_write = build_system_prompt(Path::new("/repo"), &[], ToolPolicy::ReadWrite).await?;
+    assert!(read_write.contains("executing commands, editing code"));
+    assert!(read_write.contains("- Use shell for file operations"));
+    assert!(read_write.contains("- Use write_file only for new files"));
+    assert!(!read_write.contains("Read-only mode"));
+    Ok(())
+}

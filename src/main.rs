@@ -374,9 +374,8 @@ async fn new_state(
 
 #[cfg(test)]
 mod test {
-    use clanker::llamacpp_client::Object;
-
     use super::*;
+    use clanker::llamacpp_client::Object;
 
     fn model(id: &str) -> Model {
         Model {
