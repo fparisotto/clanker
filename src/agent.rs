@@ -625,62 +625,11 @@ async fn inner_execute(
 #[cfg(test)]
 mod test {
     use serde_json::{Value, json};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::mpsc;
-    use tokio::task::JoinHandle;
 
     use super::*;
     use crate::llamacpp_client::{Object, ReasoningEffort};
-
-    async fn fake_server(
-        bodies: Vec<String>,
-    ) -> anyhow::Result<(String, JoinHandle<anyhow::Result<Vec<Value>>>)> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("http://{}", listener.local_addr()?);
-        let handle = tokio::spawn(async move {
-            let mut requests = Vec::new();
-            for body in bodies {
-                let (mut socket, _) = listener.accept().await?;
-                requests.push(serde_json::from_slice(
-                    &read_request_body(&mut socket).await?,
-                )?);
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\
-                    connection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                socket.write_all(response.as_bytes()).await?;
-                socket.shutdown().await?;
-            }
-            Ok(requests)
-        });
-        Ok((url, handle))
-    }
-
-    async fn read_request_body(socket: &mut TcpStream) -> anyhow::Result<Vec<u8>> {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            let n = socket.read(&mut chunk).await?;
-            anyhow::ensure!(n > 0, "connection closed before the request ended");
-            buf.extend_from_slice(&chunk[..n]);
-            let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-                continue;
-            };
-            let headers = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
-            let length: usize = headers
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .map(|value| value.trim().parse())
-                .transpose()?
-                .unwrap_or(0);
-            let body_start = header_end + 4;
-            if buf.len() >= body_start + length {
-                return Ok(buf[body_start..body_start + length].to_vec());
-            }
-        }
-    }
+    use crate::test_util::{fake_server, summary_body, usage};
 
     fn sse(chunks: &[Value]) -> String {
         let mut body: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
@@ -694,19 +643,6 @@ mod test {
 
     /// Server usage object. `None` reasoning means the engine does not report
     /// the split, so the key is absent, not zero.
-    fn usage(prompt: u64, completion: u64, reasoning: Option<u64>, cached: u64) -> Value {
-        let mut value = json!({
-            "prompt_tokens": prompt,
-            "completion_tokens": completion,
-            "total_tokens": prompt + completion,
-            "prompt_tokens_details": {"cached_tokens": cached},
-        });
-        if let Some(tokens) = reasoning {
-            value["completion_tokens_details"] = json!({"reasoning_tokens": tokens});
-        }
-        value
-    }
-
     fn usage_chunk(prompt: u64, completion: u64, reasoning: Option<u64>, cached: u64) -> Value {
         json!({
             "choices": [],
@@ -883,12 +819,6 @@ mod test {
         assert!(!tokio::fs::try_exists(&target).await?);
         server.await??;
         Ok(())
-    }
-
-    fn summary_body(text: &str, usage: Value) -> String {
-        json!({"choices": [{"index": 0, "finish_reason": "stop",
-            "message": {"role": "assistant", "content": text}}], "usage": usage})
-        .to_string()
     }
 
     fn small_state(root_dir: &Path, policy: ToolPolicy) -> AgentState {
