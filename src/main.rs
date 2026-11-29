@@ -8,7 +8,9 @@ use anyhow::Context;
 use chrono::Local;
 use clanker::agent::{self, AgentState, build_system_prompt};
 use clanker::compaction::CompactionSettings;
-use clanker::llamacpp_client::{ChatMessage, LlamaCppClient, Model, RequestOptions};
+use clanker::llamacpp_client::{
+    ChatMessage, LlamaCppClient, Model, ModelsResponse, RequestOptions,
+};
 use clanker::tools::ToolPolicy;
 use clanker::ui::{Ui, render};
 use clap::{Parser, Subcommand};
@@ -125,7 +127,12 @@ async fn main() -> anyhow::Result<()> {
 
 async fn load_model(client: &LlamaCppClient, model: Option<String>) -> anyhow::Result<Model> {
     let models = client.models().await?;
-    let result = match model {
+    pick_model(&models, model.as_deref())
+}
+
+/// The model to run: the requested id, or the provider's first model.
+fn pick_model(models: &ModelsResponse, target: Option<&str>) -> anyhow::Result<Model> {
+    let result = match target {
         Some(target) => models.data.iter().find(|e| e.id == target),
         None => models.data.first(),
     };
@@ -159,6 +166,13 @@ async fn compaction_settings(
             usize::try_from(props.default_generation_settings.n_ctx)?
         }
     };
+    let settings = resolve_settings(context_window, options);
+    debug!("Compaction settings: {settings:?}");
+    Ok(settings)
+}
+
+/// The compaction defaults for a context window, with the CLI overrides applied.
+fn resolve_settings(context_window: usize, options: &Options) -> CompactionSettings {
     let mut settings = CompactionSettings::for_context_window(context_window);
     settings.auto = !options.no_auto_compact;
     if let Some(tokens) = options.reserve_tokens {
@@ -167,8 +181,7 @@ async fn compaction_settings(
     if let Some(tokens) = options.keep_recent_tokens {
         settings.keep_recent_tokens = tokens;
     }
-    debug!("Compaction settings: {settings:?}");
-    Ok(settings)
+    settings
 }
 
 async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow::Result<()> {
@@ -212,30 +225,26 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
             continue;
         }
 
-        let compact_focus = match input.strip_prefix("/compact") {
-            Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
-                Some(rest.trim())
+        match parse_slash_command(input) {
+            Some(Slash::Compact(focus)) => {
+                match agent::compact(&state, &client, focus.as_deref()).await {
+                    Ok(Some(report)) => println!("{}", ui.compaction(&report)),
+                    Ok(None) => println!("{}", ui.notice("Nothing to compact")),
+                    Err(err) => eprintln!("{}", ui.error(&err)),
+                }
+                continue;
             }
-            _ => None,
-        };
-        if let Some(focus) = compact_focus {
-            match agent::compact(&state, &client, (!focus.is_empty()).then_some(focus)).await {
-                Ok(Some(report)) => println!("{}", ui.compaction(&report)),
-                Ok(None) => println!("{}", ui.notice("Nothing to compact")),
-                Err(err) => eprintln!("{}", ui.error(&err)),
+            Some(Slash::Dump) => {
+                match dump_state(&state).await {
+                    Ok(path) => println!(
+                        "{}",
+                        ui.notice(&format!("State dumped to {}", path.display()))
+                    ),
+                    Err(err) => eprintln!("{}", ui.error(&err)),
+                }
+                continue;
             }
-            continue;
-        }
-
-        if input == "/dump" {
-            match dump_state(&state).await {
-                Ok(path) => println!(
-                    "{}",
-                    ui.notice(&format!("State dumped to {}", path.display()))
-                ),
-                Err(err) => eprintln!("{}", ui.error(&err)),
-            }
-            continue;
+            None => {}
         }
 
         state
@@ -247,6 +256,28 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
             eprintln!("{}", ui.error(&err));
         }
         println!();
+    }
+}
+
+/// A chat input the loop intercepts instead of sending to the model.
+#[derive(Debug, PartialEq, Eq)]
+enum Slash {
+    /// Optional focus text: `/compact` or `/compact focus`.
+    Compact(Option<String>),
+    Dump,
+}
+
+/// `/compactor` is not a command: the remainder `or` is neither empty nor
+/// whitespace-prefixed, so it goes to the model as text.
+fn parse_slash_command(input: &str) -> Option<Slash> {
+    if input == "/dump" {
+        return Some(Slash::Dump);
+    }
+    match input.strip_prefix("/compact") {
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => Some(
+            Slash::Compact((!rest.trim().is_empty()).then(|| rest.trim().to_owned())),
+        ),
+        _ => None,
     }
 }
 
@@ -339,4 +370,93 @@ async fn new_state(
     debug!("SYSTEM_PROMPT:\n{system_prompt}");
     let state = AgentState::new(model, root_dir, policy, system_prompt, request, compaction);
     Ok(Arc::new(Mutex::new(state)))
+}
+
+#[cfg(test)]
+mod test {
+    use clanker::llamacpp_client::Object;
+
+    use super::*;
+
+    fn model(id: &str) -> Model {
+        Model {
+            id: id.to_owned(),
+            object: Some(Object::Model),
+            created: 0,
+            owned_by: None,
+            meta: Default::default(),
+            extra: Default::default(),
+        }
+    }
+
+    fn models(data: Vec<Model>) -> ModelsResponse {
+        ModelsResponse {
+            object: Some(Object::List),
+            data,
+            extra: Default::default(),
+        }
+    }
+
+    fn options() -> Options {
+        Options {
+            model: None,
+            show_reasoning: false,
+            show_summary: false,
+            context_window: None,
+            reserve_tokens: None,
+            keep_recent_tokens: None,
+            no_auto_compact: false,
+            read_only: false,
+            request: RequestOptions::default(),
+        }
+    }
+
+    #[test]
+    fn test_parse_slash_command() {
+        assert_eq!(parse_slash_command("/compact"), Some(Slash::Compact(None)));
+        assert_eq!(
+            parse_slash_command("/compact focus text"),
+            Some(Slash::Compact(Some("focus text".to_owned())))
+        );
+        assert_eq!(
+            parse_slash_command("/compact   spaced"),
+            Some(Slash::Compact(Some("spaced".to_owned())))
+        );
+        assert_eq!(parse_slash_command("/dump"), Some(Slash::Dump));
+        // The quirk pinned: `/compactor` is not a command, the model reads it.
+        assert_eq!(parse_slash_command("/compactor"), None);
+        assert_eq!(parse_slash_command("/compactx"), None);
+        assert_eq!(parse_slash_command("/dump extra"), None);
+        assert_eq!(parse_slash_command("hello /dump"), None);
+    }
+
+    #[test]
+    fn test_pick_model() {
+        let list = models(vec![model("a"), model("b")]);
+        assert_eq!(pick_model(&list, None).expect("first").id, "a");
+        assert_eq!(pick_model(&list, Some("b")).expect("target").id, "b");
+        let err = pick_model(&list, Some("missing")).expect_err("unknown id");
+        assert_eq!(err.to_string(), "Model not found");
+        let empty = models(vec![]);
+        let err = pick_model(&empty, None).expect_err("empty list");
+        assert_eq!(err.to_string(), "Model not found");
+    }
+
+    #[test]
+    fn test_resolve_settings() {
+        let settings = resolve_settings(65_536, &options());
+        assert_eq!(settings, CompactionSettings::for_context_window(65_536));
+
+        let opts = Options {
+            no_auto_compact: true,
+            reserve_tokens: Some(100),
+            keep_recent_tokens: Some(200),
+            ..options()
+        };
+        let settings = resolve_settings(65_536, &opts);
+        assert!(!settings.auto);
+        assert_eq!(settings.context_window, 65_536);
+        assert_eq!(settings.reserve_tokens, 100);
+        assert_eq!(settings.keep_recent_tokens, 200);
+    }
 }
