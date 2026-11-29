@@ -558,6 +558,7 @@ impl LlamaCppClient {
 mod test {
     use super::*;
     use crate::test_util::{fake_server, fake_status_server};
+    use clap::ValueEnum;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -732,6 +733,33 @@ mod test {
             requests[0]["messages"][0]["content"],
             serde_json::json!("hi")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_reasoning_effort_names() -> anyhow::Result<()> {
+        let cases = [
+            (ReasoningEffort::None, "none"),
+            (ReasoningEffort::Minimal, "minimal"),
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::Medium, "medium"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::XHigh, "xhigh"),
+            (ReasoningEffort::Max, "max"),
+        ];
+        for (effort, name) in cases {
+            // The wire name is what the provider has to accept.
+            assert_eq!(serde_json::to_value(effort)?, serde_json::json!(name));
+            assert_eq!(
+                serde_json::from_str::<ReasoningEffort>(&format!("\"{name}\""))?,
+                effort
+            );
+            // The --reasoning-effort flag accepts the same spelling.
+            assert_eq!(
+                ReasoningEffort::from_str(name, true).expect("variant"),
+                effort
+            );
+        }
         Ok(())
     }
 
