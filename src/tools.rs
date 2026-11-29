@@ -1298,6 +1298,40 @@ for i in range(1, 101):
     }
 
     #[tokio::test]
+    async fn test_tool_call_read_file_empty_and_out_of_range() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let empty = tempdir.path().join("empty.txt");
+        tokio::fs::write(&empty, "").await?;
+        assert_eq!(
+            execute_tool_call_read_file(&empty, None, None).await?,
+            "(File is empty)"
+        );
+
+        let file = tempdir.path().join("file.txt");
+        tokio::fs::write(&file, "one\ntwo\nthree\n").await?;
+        assert_eq!(
+            execute_tool_call_read_file(&file, None, Some(4)).await?,
+            "(Offset 4 is beyond end of file. Total lines: 3)"
+        );
+        // The last line is a valid offset.
+        assert_eq!(
+            execute_tool_call_read_file(&file, None, Some(3)).await?,
+            "[Showing lines 3 - 3 of 3 (End of file)]\n   3 | three\n"
+        );
+        // offset 0 is clamped to the first line.
+        assert_eq!(
+            execute_tool_call_read_file(&file, Some(1), Some(0)).await?,
+            "[Showing lines 1 - 1 of 3 (limit 1). Use offset=2 to continue.]\n   1 | one\n"
+        );
+        // limit 0 answers with the header and no lines.
+        assert_eq!(
+            execute_tool_call_read_file(&file, Some(0), None).await?,
+            "[Showing lines 1 - 0 of 3 (limit 0). Use offset=1 to continue.]\n"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_tool_call_shell_failure_output() -> anyhow::Result<()> {
         let mut args = HashMap::new();
         args.insert(
