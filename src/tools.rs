@@ -1194,7 +1194,85 @@ for i in range(1, 101):
             "path".to_owned(),
             Value::String(escape.display().to_string()),
         );
+        // The ancestor `missing` does not exist, so the write itself fails here. The resolved
+        // check is covered by test_tool_call_write_file_refuses_parent_escape.
         assert!(tool_call_write_file(tempdir.path(), &args).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_write_file_refuses_parent_escape() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let inner = root.path().join("a");
+        tokio::fs::create_dir(&inner).await?;
+
+        let mut args = HashMap::new();
+        args.insert("content".to_owned(), Value::String("x".to_owned()));
+
+        // An existing intermediate directory: the '..' tail resolves outside the root.
+        let escape = root.path().join("a/../../escape.txt");
+        args.insert(
+            "path".to_owned(),
+            Value::String(escape.display().to_string()),
+        );
+        let err = tool_call_write_file(root.path(), &args)
+            .await
+            .expect_err("parent escape");
+        assert!(err.contains("is not a child of root dir"), "{err}");
+        let resolved = tokio::fs::canonicalize(root.path())
+            .await?
+            .parent()
+            .expect("root parent")
+            .join("escape.txt");
+        assert!(!tokio::fs::try_exists(&resolved).await?);
+
+        // The same shape, staying inside the root, is the normal case.
+        args.insert(
+            "path".to_owned(),
+            Value::String(inner.join("../b/ok.txt").display().to_string()),
+        );
+        tool_call_write_file(root.path(), &args)
+            .await
+            .expect("inside root");
+        assert_eq!(
+            tokio::fs::read_to_string(root.path().join("b/ok.txt")).await?,
+            "x"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_write_file_refuses_symlink_escape() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let inner = root.path().join("inner");
+        tokio::fs::create_dir(&inner).await?;
+        std::os::unix::fs::symlink(outside.path(), root.path().join("link"))?;
+        std::os::unix::fs::symlink(&inner, root.path().join("inner_link"))?;
+
+        let mut args = HashMap::new();
+        args.insert("content".to_owned(), Value::String("x".to_owned()));
+
+        // `root/link` points outside: canonicalize follows it, so the write is refused.
+        args.insert(
+            "path".to_owned(),
+            Value::String(root.path().join("link/x.txt").display().to_string()),
+        );
+        let err = tool_call_write_file(root.path(), &args)
+            .await
+            .expect_err("symlink escape");
+        assert!(err.contains("is not a child of root dir"), "{err}");
+        assert!(!tokio::fs::try_exists(outside.path().join("x.txt")).await?);
+
+        // A link that stays inside the root is a normal write.
+        args.insert(
+            "path".to_owned(),
+            Value::String(root.path().join("inner_link/ok.txt").display().to_string()),
+        );
+        tool_call_write_file(root.path(), &args)
+            .await
+            .expect("inside link");
+        assert_eq!(tokio::fs::read_to_string(inner.join("ok.txt")).await?, "x");
         Ok(())
     }
 
