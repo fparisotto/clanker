@@ -1343,6 +1343,55 @@ for i in range(1, 101):
         Ok(())
     }
 
+    #[tokio::test]
+    async fn test_tool_call_shell_timeout_kills_command() -> anyhow::Result<()> {
+        let mut args = HashMap::new();
+        args.insert("command".to_owned(), Value::String("sleep 5".to_owned()));
+        args.insert("timeout".to_owned(), serde_json::json!(1));
+        let start = std::time::Instant::now();
+        let err = tool_call_shell(&args).await.expect_err("timeout");
+        assert!(err.contains("and was killed"), "{err}");
+        // The child is killed on the timeout, it is not waited out.
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            start.elapsed()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_shell_timeout_must_be_a_number() -> anyhow::Result<()> {
+        let mut args = HashMap::new();
+        args.insert("command".to_owned(), Value::String("sleep 1".to_owned()));
+        // A timeout the model sent as a string is ignored, the default applies.
+        args.insert("timeout".to_owned(), Value::String("1".to_owned()));
+        tool_call_shell(&args)
+            .await
+            .expect("default timeout applies");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_shell_requires_command() -> anyhow::Result<()> {
+        for command in [Value::Null, Value::Number(7.into())] {
+            let mut args = HashMap::new();
+            args.insert("command".to_owned(), command.clone());
+            let err = tool_call_shell(&args).await.expect_err("no command");
+            assert_eq!(
+                err,
+                "Missing or invalid 'command' argument (must be a string)"
+            );
+        }
+        let args = HashMap::new();
+        let err = tool_call_shell(&args).await.expect_err("missing command");
+        assert_eq!(
+            err,
+            "Missing or invalid 'command' argument (must be a string)"
+        );
+        Ok(())
+    }
+
     fn grep_args(root: &Path) -> HashMap<String, Value> {
         let mut args = HashMap::new();
         args.insert("root".to_owned(), Value::String(root.display().to_string()));
