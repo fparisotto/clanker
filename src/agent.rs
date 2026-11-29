@@ -1156,6 +1156,85 @@ mod test {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn test_compact_returns_none_when_history_is_small() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let state = Arc::new(Mutex::new(small_state(
+            tempdir.path(),
+            ToolPolicy::ReadWrite,
+        )));
+        // The fake server has no body queued, a request would hang the test.
+        let (url, server) = fake_server(vec![]).await?;
+        let client = LlamaCppClient::new(url.as_str())?;
+        assert!(compact(&state, &client, None).await?.is_none());
+        assert_eq!(server.await??.len(), 0);
+        // The system prompt is the only message, nothing to cut.
+        assert_eq!(state.lock().await.history().count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_compact_runs_when_auto_is_off() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let mut state = small_state(tempdir.path(), ToolPolicy::ReadWrite);
+        state.compaction.auto = false;
+        state.push_message(ChatMessage::user_message("a".repeat(1600)));
+        state.push_message(ChatMessage::assistant_response("b".repeat(1600), None, []));
+        let state = Arc::new(Mutex::new(state));
+
+        let (url, server) = fake_server(vec![summary_body(
+            "## Goal\nmanual",
+            usage(900, 60, None, 0),
+        )])
+        .await?;
+        let client = LlamaCppClient::new(url.as_str())?;
+        // auto: false only stops the automatic path, /compact is explicit.
+        let report = compact(&state, &client, None)
+            .await?
+            .expect("manual compaction");
+        // The newest assistant reply stays inside keep_recent_tokens.
+        assert_eq!(report.summarized_messages, 1);
+        assert_eq!(server.await??.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_execute_skips_compaction_when_auto_is_off() -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let mut state = small_state(tempdir.path(), ToolPolicy::ReadWrite);
+        state.compaction.auto = false;
+        // Same size as test_execute_compacts_before_request: over the threshold.
+        state.push_message(ChatMessage::user_message("a".repeat(1600)));
+        state.push_message(ChatMessage::assistant_response("b".repeat(1600), None, []));
+        let state = Arc::new(Mutex::new(state));
+
+        let reply = sse(&[
+            delta(json!({"content": "done"}), None),
+            delta(json!({}), Some("stop")),
+            usage_chunk(1200, 40, Some(15), 1000),
+        ]);
+        let (url, server) = fake_server(vec![reply]).await?;
+        let client = LlamaCppClient::new(url.as_str())?;
+        let (tx, mut rx) = mpsc::channel(100);
+        execute(state.clone(), &client, tx).await?;
+
+        // One request: the summarizer is never called.
+        let requests = server.await??;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["stream"], true);
+        // The full history goes to the model, nothing is folded into a summary.
+        let sent = contents(&requests[0]["messages"]);
+        assert_eq!(sent, ["system", &"a".repeat(1600), &"b".repeat(1600)]);
+        let mut compactions = 0;
+        while let Ok(output) = rx.try_recv() {
+            if matches!(output, Output::Compaction(_)) {
+                compactions += 1;
+            }
+        }
+        assert_eq!(compactions, 0);
+        Ok(())
+    }
+
     #[test]
     fn test_context_tokens_uses_server_usage() {
         let tempdir = Path::new("/");
