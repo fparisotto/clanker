@@ -1356,6 +1356,33 @@ for i in range(1, 101):
     }
 
     #[tokio::test]
+    async fn test_handle_tool_call_rejects_invalid_args() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        // The model reads the parse error as the tool result, so it must name the tool.
+        for args in ["", "not json", "\"echo hi\"", "[1,2]", r#"{"command":}"#] {
+            let err = handle_tool_call(ToolPolicy::ReadWrite, root.path(), TOOL_SHELL, args)
+                .await
+                .expect_err("invalid args");
+            assert!(
+                err.starts_with("Invalid args for 'shell' tool, error: "),
+                "{args}: {err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_handle_tool_call_rejects_unknown_tool() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        // A name outside the tool list passes the policy check and reaches the dispatch fallback.
+        let err = handle_tool_call(ToolPolicy::ReadWrite, root.path(), "drop_table", "{}")
+            .await
+            .expect_err("unknown tool");
+        assert_eq!(err, "Tool unsupported: drop_table");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_read_only_reads_outside_root() -> anyhow::Result<()> {
         let outside = tempfile::tempdir()?;
         let outside_file = outside.path().join("needle.txt");
