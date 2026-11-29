@@ -706,12 +706,17 @@ async fn tool_call_edit_file(root_dir: &Path, args: &HashMap<String, Value>) -> 
     }
 
     let edits: Vec<Edit> = {
-        let value = args
-            .get("edits")
-            .ok_or("Missing or invalid 'edits' argument (must be a string)".to_owned())?;
-        serde_json::from_value(value.to_owned()).map_err(|e| {
-            format!("Missing or invalid 'edits' argument (must be a string), error:{e}")
-        })?
+        const EDITS_MSG: &str =
+            "Missing or invalid 'edits' argument (must be an array of {oldText, newText})";
+        let value = args.get("edits").ok_or(EDITS_MSG.to_owned())?;
+        let edits: Vec<Edit> = serde_json::from_value(value.to_owned())
+            .map_err(|e| format!("{EDITS_MSG}, error:{e}"))?;
+        if edits.is_empty() {
+            return Err(
+                "Missing or invalid 'edits' argument (must be a non-empty array)".to_owned(),
+            );
+        }
+        edits
     };
 
     let old_content = tokio::fs::read_to_string(&path).await.map_err(|e| {
@@ -1108,7 +1113,10 @@ for i in range(1, 101):
                 serde_json::json!([{"oldText": "alpha"}]),
                 "Missing or invalid 'edits'",
             ),
-            (serde_json::json!([]), "No changes after edits"),
+            (
+                serde_json::json!([]),
+                "Missing or invalid 'edits' argument (must be a non-empty array)",
+            ),
             (
                 serde_json::json!([{"oldText": "zzz", "newText": "x"}]),
                 "No match found in file content for target zzz",
