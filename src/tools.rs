@@ -348,7 +348,17 @@ async fn tool_call_shell(args: &HashMap<String, Value>) -> ToolCallResult {
         .and_then(|v| v.as_str())
         .context("Missing or invalid 'command' argument (must be a string)")
         .map_err(|err| format!("{err}"))?;
-    let limit = args.get("timeout").and_then(|v| v.as_u64());
+    // Models serialize numbers as strings; accept "120", refuse "soon" instead of
+    // silently falling back to the default.
+    let limit = match args.get("timeout") {
+        Some(Value::String(text)) => Some(text.parse::<u64>().map_err(|_| {
+            format!(
+                "Missing or invalid 'timeout' argument (must be a number of seconds), got {text:?}"
+            )
+        })?),
+        Some(value) => value.as_u64(),
+        None => None,
+    };
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string());
     let child = Command::new(shell)
         .arg("-c")
@@ -1456,14 +1466,24 @@ for i in range(1, 101):
     }
 
     #[tokio::test]
-    async fn test_tool_call_shell_timeout_must_be_a_number() -> anyhow::Result<()> {
+    async fn test_tool_call_shell_timeout_string() -> anyhow::Result<()> {
+        // A timeout the model sent as a numeric string is accepted.
         let mut args = HashMap::new();
-        args.insert("command".to_owned(), Value::String("sleep 1".to_owned()));
-        // A timeout the model sent as a string is ignored, the default applies.
-        args.insert("timeout".to_owned(), Value::String("1".to_owned()));
+        args.insert("command".to_owned(), Value::String("sleep 0.2".to_owned()));
+        args.insert("timeout".to_owned(), Value::String("5".to_owned()));
         tool_call_shell(&args)
             .await
-            .expect("default timeout applies");
+            .expect("numeric string timeout");
+
+        // A non-numeric string is an argument error, not a silent default.
+        let mut args = HashMap::new();
+        args.insert("command".to_owned(), Value::String("sleep 1".to_owned()));
+        args.insert("timeout".to_owned(), Value::String("soon".to_owned()));
+        let err = tool_call_shell(&args).await.expect_err("bad timeout");
+        assert_eq!(
+            err,
+            "Missing or invalid 'timeout' argument (must be a number of seconds), got \"soon\""
+        );
         Ok(())
     }
 
