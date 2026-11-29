@@ -1,7 +1,8 @@
 # Engine benchmarks
 
-Measured on 2026-11-24 and 2026-11-25: RX 9070 XT 16 GB (gfx1201), Ryzen 9 9950X, 64 GB RAM, with
-the display on the RX 9070 XT. The raw results are in `~/.local/state/clanker-bench/*.jsonl`. No
+Measured on 2026-11-24, 2026-11-25 and 2026-11-29: RX 9070 XT 16 GB (gfx1201), Ryzen 9 9950X,
+64 GB RAM, with the display on the RX 9070 XT. The Strata rows are image 0.2.21, except the Swift
+row of the summary, which is 0.2.22. The raw results are in `~/.local/state/clanker-bench/*.jsonl`. No
 amdgpu reset or fault in the kernel log during any run.
 
 ## Summary of the engines (display on the dGPU)
@@ -11,7 +12,7 @@ RX 9070 XT 16 GB, Ryzen 9 9950X, 64 GB RAM. Prefill on the long prompt; decode a
 
 | Engine | Model | Quant (size) | Prefill, long prompt | Decode, long prompt | Decode, short prompts | Context | Notes |
 |---|---|---|---|---|---|---|---|
-| Strata, ROCm | Swift 1.5 (Qwen3.8-Flash-Next fine-tune, MoE) | IQ3_XXS (76 GB) | 3,078 tok/s | 89 tok/s | 92 to 101 tok/s | 131K | `serve-strata-swift`; experts in RAM, 15 CPU workers |
+| Strata, ROCm | Swift 1.5 (Qwen3.8-Flash-Next fine-tune, MoE) | IQ3_XXS (76 GB) | 3,677 tok/s | 85 tok/s | 89 to 102 tok/s | 131K | `serve-strata-swift`, Strata 0.2.22; experts in RAM, 15 CPU workers |
 | Strata, ROCm | Qwen3.8-Flash-Next | IQ3_XXS (76 GB) | 3,121 tok/s | 87 tok/s | 90 to 104 tok/s | 131K | no recipe |
 | radiance, ROCm | Qwen3.8-27B, dense | IQ3R-S-V4 (13.2 GB) | 2,884 tok/s (1) | 77 tok/s (1) | 79 to 109 tok/s (1) | 38K | `serve-radiance-qwen`; DFlash2 drafter |
 | radiance, ROCm | Qwen3.8-27B, dense | IQ3R-S-V4 | 2,885 tok/s (1) | 45 to 49 tok/s (1) | 49 tok/s (1) | 96K | drafter off |
@@ -78,7 +79,8 @@ Medians of 3 runs, 1,024 generated tokens:
 | radiance, drafter on, chunk 512 | 2,567 tok/s | 77 to 133 tok/s |
 | radiance, drafter off, chunk 2048 | 2,885 tok/s | 45 to 49 tok/s |
 | strata, Flash-Next IQ3_XXS, MTP on, 15 CPU workers | 3,121 tok/s (TTFT 11.6 s) | 87 to 104 tok/s |
-| strata, Swift 1.5 IQ3_XXS, MTP on, 15 CPU workers | 3,078 tok/s (TTFT 11.8 s) | 89 to 101 tok/s |
+| strata 0.2.21, Swift 1.5 IQ3_XXS, MTP on, 15 CPU workers | 3,078 tok/s (TTFT 11.8 s) | 89 to 101 tok/s |
+| strata 0.2.22, Swift 1.5 IQ3_XXS, MTP on, 15 CPU workers | 3,677 tok/s (TTFT 9.8 s) | 85 to 102 tok/s |
 
 The engines serve different models: llama.cpp serves the DaisyRose fine-tune, radiance serves
 stock Qwen3.8-27B, strata serves Qwen3.8-Flash-Next and its Swift 1.5 fine-tune (MoE, experts in RAM).
@@ -88,6 +90,26 @@ the long prompt has 36.2K tokens; the other rows use a 32.5K-token prompt.
 On the short prompts, the strata time to first token is 0.4 to 0.6 s (radiance: 0.11 s). Results:
 `~/.local/state/clanker-bench/*-strata*.jsonl`. No amdgpu reset or fault in the kernel log during
 the runs.
+
+### Strata 0.2.21 against 0.2.22
+
+Swift 1.5 IQ3_XXS, `serve-strata-swift`, the same settings and prompts. Medians of 3 runs, decode in
+tok/s, MTP acceptance as accepted / drafted tokens over the 3 runs:
+
+| Prompt | Decode 0.2.21 | Decode 0.2.22 | MTP acceptance 0.2.21 | MTP acceptance 0.2.22 |
+|---|---|---|---|---|
+| `big` (prefill 3,078 against 3,677 tok/s) | 89.3 | 84.9 | 76.7% | 71.6% |
+| `write-fn` | 101.0 | 95.5 | 78.6% | 73.3% |
+| `explain` | 91.8 | 88.8 | 73.4% | 67.6% |
+| `refactor` | 100.1 | 102.0 | 78.6% | 74.9% |
+
+- Prefill on the long prompt is 19% faster (TTFT 11.75 s against 9.84 s).
+- Decode is 3 to 5% slower on three prompts. `bench.py` sends no sampling parameters: 0.2.21 picks
+  greedy for such a request when MTP is on, 0.2.22 uses the sampling of the model card (Strata
+  #7070). Sampled text gives the drafter about 5 points less acceptance, which explains the decode
+  difference. The 0.2.22 decode numbers are the speed with the model's own sampling.
+- Results: `20261124-184904-strata-swift.jsonl` and `20261129-165207-strata-swift-0.2.22.jsonl`.
+  Start to `/health`: 99 s. No amdgpu reset or fault in the kernel log.
 
 ### llama.cpp: system build against the container
 

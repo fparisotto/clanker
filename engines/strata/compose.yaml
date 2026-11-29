@@ -8,7 +8,7 @@
 name: clanker-strata
 
 x-strata: &strata
-  image: ${STRATA_IMAGE:-ghcr.io/niko1221/strata:0.2.21-rocm-gfx120x}
+  image: ${STRATA_IMAGE:-ghcr.io/niko1221/strata:0.2.22-rocm-gfx120x}
   # The server listens on every address inside the container, so the port is bound to loopback here.
   ports:
     - "127.0.0.1:${STRATA_PORT:-8100}:8080"
