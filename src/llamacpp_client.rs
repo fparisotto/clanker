@@ -9,7 +9,7 @@ use anyhow::anyhow;
 use chrono::{DateTime, Utc};
 use futures_util::{Stream, StreamExt};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
-use reqwest::{Client, ClientBuilder, IntoUrl, Response, Url};
+use reqwest::{Client, IntoUrl, Response, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -20,8 +20,21 @@ use tracing::warn;
 pub type ChatResponseStream = Pin<Box<dyn Stream<Item = anyhow::Result<ChatResponse>> + Send>>;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const READ_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Default read timeout of `--read-timeout`.
+pub const DEFAULT_READ_TIMEOUT_SECS: u64 = 300;
+
+/// Floor read timeout of the non-streamed chat call. The summarizer prefills
+/// the whole history and gets one body at the end: no chunk arrives early to
+/// restart the timer, so a long prompt needs more headroom than a stream.
+const COMPACTION_READ_TIMEOUT: Duration = Duration::from_secs(1200);
+
 const MAX_STREAM_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Read timeout of `chat_sync`: the configured one, never below the floor.
+fn compaction_read_timeout(read_timeout: Duration) -> Duration {
+    read_timeout.max(COMPACTION_READ_TIMEOUT)
+}
 
 /// A `/v1/chat/completions` request body.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -417,7 +430,11 @@ pub struct FunctionCall {
 #[derive(Debug, Clone)]
 pub struct LlamaCppClient {
     url: Url,
+    read_timeout: Duration,
+    default_headers: Option<HeaderMap>,
     http_client: Client,
+    /// Same client with the `chat_sync` read timeout.
+    sync_client: Client,
 }
 
 fn parse_sse_line(line: &str) -> Option<anyhow::Result<ChatResponse>> {
@@ -466,8 +483,7 @@ impl LlamaCppClient {
         if !url.path().ends_with('/') {
             url.set_path(&format!("{}/", url.path()));
         }
-        let http_client = Self::http_client_builder().build()?;
-        Ok(Self { url, http_client })
+        Self::build(url, Duration::from_secs(DEFAULT_READ_TIMEOUT_SECS), None)
     }
 
     /// Send `Authorization: Bearer <api_key>` on every request.
@@ -475,19 +491,32 @@ impl LlamaCppClient {
         let mut value = HeaderValue::from_str(&format!("Bearer {api_key}"))?;
         value.set_sensitive(true);
         let headers = HeaderMap::from_iter([(AUTHORIZATION, value)]);
-        let http_client = Self::http_client_builder()
-            .default_headers(headers)
-            .build()?;
-        Ok(Self {
-            url: self.url,
-            http_client,
-        })
+        Self::build(self.url, self.read_timeout, Some(headers))
     }
 
-    fn http_client_builder() -> ClientBuilder {
-        Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
+    /// Read timeout of the streaming, `/props` and `/v1/models` requests. The
+    /// `chat_sync` timeout follows, never below [`COMPACTION_READ_TIMEOUT`].
+    pub fn with_read_timeout(self, read_timeout: Duration) -> anyhow::Result<Self> {
+        Self::build(self.url, read_timeout, self.default_headers)
+    }
+
+    fn build(url: Url, read_timeout: Duration, headers: Option<HeaderMap>) -> anyhow::Result<Self> {
+        let client = |timeout: Duration| {
+            let mut builder = Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(timeout);
+            if let Some(headers) = &headers {
+                builder = builder.default_headers(headers.clone());
+            }
+            builder.build()
+        };
+        Ok(Self {
+            http_client: client(read_timeout)?,
+            sync_client: client(compaction_read_timeout(read_timeout))?,
+            url,
+            read_timeout,
+            default_headers: headers,
+        })
     }
 
     /// GET `/props`: model path, chat template, `n_ctx` and generation defaults.
@@ -539,10 +568,12 @@ impl LlamaCppClient {
         Ok(Box::pin(stream))
     }
 
-    /// POST `/v1/chat/completions` with `stream: false`.
+    /// POST `/v1/chat/completions` with `stream: false`. Used by compaction,
+    /// so it runs on the longer read timeout: the server sends nothing until
+    /// the summary is complete.
     pub async fn chat_sync(&self, request: ChatRequest) -> anyhow::Result<ChatResponse> {
         let response = self
-            .http_client
+            .sync_client
             .post(self.url.join("v1/chat/completions")?)
             .json(&request)
             .send()
@@ -569,6 +600,34 @@ mod test {
             let client = LlamaCppClient::new(base)?;
             assert_eq!(client.url.join("v1/models")?.as_str(), expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_timeout_defaults() -> anyhow::Result<()> {
+        let client = LlamaCppClient::new("http://localhost:8100")?;
+        assert_eq!(client.read_timeout, Duration::from_secs(300));
+        assert_eq!(
+            compaction_read_timeout(client.read_timeout),
+            Duration::from_secs(1200)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_with_read_timeout_keeps_compaction_floor() -> anyhow::Result<()> {
+        let client = LlamaCppClient::new("http://localhost:8100")?;
+        let client = client.with_read_timeout(Duration::from_secs(60))?;
+        assert_eq!(client.read_timeout, Duration::from_secs(60));
+        assert_eq!(
+            compaction_read_timeout(client.read_timeout),
+            Duration::from_secs(1200)
+        );
+        let client = client.with_read_timeout(Duration::from_secs(1800))?;
+        assert_eq!(
+            compaction_read_timeout(client.read_timeout),
+            Duration::from_secs(1800)
+        );
         Ok(())
     }
 

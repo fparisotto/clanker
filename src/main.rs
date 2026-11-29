@@ -9,7 +9,7 @@ use chrono::Local;
 use clanker::agent::{self, AgentState, build_system_prompt};
 use clanker::compaction::CompactionSettings;
 use clanker::llamacpp_client::{
-    ChatMessage, LlamaCppClient, Model, ModelsResponse, RequestOptions,
+    ChatMessage, DEFAULT_READ_TIMEOUT_SECS, LlamaCppClient, Model, ModelsResponse, RequestOptions,
 };
 use clanker::tools::ToolPolicy;
 use clanker::ui::{Ui, render};
@@ -18,6 +18,7 @@ use reqwest::Url;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Mutex;
 use tracing::debug;
@@ -36,6 +37,11 @@ struct Args {
     /// Bearer token for providers that require one.
     #[arg(long, env = "CLANKER_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
+
+    /// Read timeout of a provider request, in seconds. Applies between
+    /// response chunks; the compaction call gets at least 1200 s.
+    #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_READ_TIMEOUT_SECS)]
+    read_timeout: u64,
 
     #[command(flatten)]
     options: Options,
@@ -106,7 +112,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    let mut client = LlamaCppClient::new(args.provider_url.clone())?;
+    let mut client = LlamaCppClient::new(args.provider_url.clone())?
+        .with_read_timeout(Duration::from_secs(args.read_timeout))?;
     if let Some(api_key) = &args.api_key {
         client = client.with_api_key(api_key)?;
     }

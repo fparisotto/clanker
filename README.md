@@ -33,6 +33,7 @@ clanker [OPTIONS] <COMMAND>
 | --- | --- | --- |
 | `--provider-url` | `http://localhost:8100` | Base URL of the OpenAI-compatible server. |
 | `--api-key` | env `CLANKER_API_KEY` | Sent as `Authorization: Bearer`. |
+| `--read-timeout` | 300 | Read timeout of a provider request in seconds, counted between response chunks. The compaction call is never below 1200. |
 | `--model` | first model of the provider | Model id. |
 | `--show-reasoning` | off | Stream the reasoning block of reasoning models. |
 | `--show-summary` | off | Per-call token lines and a session token report. |
