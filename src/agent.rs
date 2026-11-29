@@ -728,9 +728,9 @@ mod test {
     fn new_state(root_dir: &Path, policy: ToolPolicy) -> Arc<Mutex<AgentState>> {
         let model = Model {
             id: "test-model".to_owned(),
-            object: Object::Model,
+            object: Some(Object::Model),
             created: 0,
-            owned_by: "test".to_owned(),
+            owned_by: Some("test".to_owned()),
             meta: Default::default(),
             extra: Default::default(),
         };
@@ -894,9 +894,9 @@ mod test {
     fn small_state(root_dir: &Path, policy: ToolPolicy) -> AgentState {
         let model = Model {
             id: "test-model".to_owned(),
-            object: Object::Model,
+            object: Some(Object::Model),
             created: 0,
-            owned_by: "test".to_owned(),
+            owned_by: Some("test".to_owned()),
             meta: Default::default(),
             extra: Default::default(),
         };

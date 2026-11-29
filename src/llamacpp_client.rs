@@ -242,7 +242,7 @@ pub enum ChatRole {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelsResponse {
-    pub object: Object,
+    pub object: Option<Object>,
     pub data: Vec<Model>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -251,9 +251,9 @@ pub struct ModelsResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Model {
     pub id: String,
-    pub object: Object,
+    pub object: Option<Object>,
     pub created: u64,
-    pub owned_by: String,
+    pub owned_by: Option<String>,
     #[serde(default)]
     pub meta: BTreeMap<String, Value>,
     #[serde(flatten)]
