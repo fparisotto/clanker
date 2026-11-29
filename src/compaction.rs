@@ -291,6 +291,7 @@ fn summary_prompt(
 }
 
 /// A generated summary and the usage of the call that produced it.
+#[derive(Debug)]
 pub struct Summary {
     pub text: String,
     pub usage: Option<Usage>,
@@ -355,6 +356,7 @@ mod test {
     use pretty_assertions::assert_eq;
 
     use super::*;
+    use crate::test_util::{fake_server, summary_body, usage};
 
     fn user(text: &str) -> ChatMessage {
         ChatMessage::user_message(text)
@@ -447,5 +449,86 @@ mod test {
             "é".repeat(SUMMARY_TOOL_TEXT_MAX_CHARS)
         );
         assert_eq!(text, expected);
+    }
+
+    #[tokio::test]
+    async fn test_summarize_returns_text_and_usage() -> anyhow::Result<()> {
+        let (url, server) = fake_server(vec![summary_body(
+            "## Goal\nfix it",
+            usage(10, 4, Some(2), 1),
+        )])
+        .await?;
+        let client = LlamaCppClient::new(url.as_str())?;
+        let summary = summarize(
+            &client,
+            "test-model",
+            &RequestOptions::default(),
+            &[user("fix it")],
+            Some("previous summary"),
+            Some("focus on tests"),
+        )
+        .await?;
+        assert_eq!(summary.text, "## Goal\nfix it");
+        let usage = summary.usage.expect("usage");
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (10, 4));
+
+        let requests = server.await??;
+        // The summarizer is a plain completion: no tools, no stream.
+        assert_eq!(requests[0]["stream"], serde_json::json!(false));
+        assert_eq!(requests[0]["tools"].as_array().expect("tools").len(), 0);
+        let prompt = requests[0]["messages"][1]["content"]
+            .as_str()
+            .expect("prompt");
+        assert!(prompt.contains("previous summary"), "{prompt}");
+        assert!(prompt.contains("focus on tests"), "{prompt}");
+        assert!(prompt.contains("[User]: fix it"), "{prompt}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_summarize_rejects_bad_responses() -> anyhow::Result<()> {
+        // Every one of these ends a compaction with no summary, so the message
+        // the user sees has to name the failure.
+        let cases = [
+            (serde_json::json!({"choices": []}), "no choices"),
+            (
+                serde_json::json!({"choices": [{"index": 0, "finish_reason": "length",
+                    "message": {"role": "assistant", "content": "## Goal"}}]}),
+                "cut off by the token limit",
+            ),
+            (
+                serde_json::json!({"choices": [{"index": 0, "finish_reason": "stop"}]}),
+                "no message",
+            ),
+            (
+                serde_json::json!({"choices": [{"index": 0, "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "x", "tool_calls":
+                        [{"id": "c1", "type": "function",
+                          "function": {"name": "read_file", "arguments": "{}"}}]}}]}),
+                "attempted to call a tool",
+            ),
+            (
+                serde_json::json!({"choices": [{"index": 0, "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "   "}}]}),
+                "Summary is empty",
+            ),
+        ];
+        for (body, expected) in cases {
+            let (url, server) = fake_server(vec![body.to_string()]).await?;
+            let client = LlamaCppClient::new(url.as_str())?;
+            let err = summarize(
+                &client,
+                "test-model",
+                &RequestOptions::default(),
+                &[user("fix it")],
+                None,
+                None,
+            )
+            .await
+            .expect_err("bad summary");
+            assert!(err.to_string().contains(expected), "{expected}: {err}");
+            server.await??;
+        }
+        Ok(())
     }
 }
