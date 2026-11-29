@@ -483,6 +483,47 @@ mod test {
     }
 
     #[test]
+    fn test_compaction_line() {
+        let ui = plain();
+        let report = CompactionReport {
+            tokens_before: 60_000,
+            tokens_after: 12_000,
+            summarized_messages: 14,
+            usage: None,
+        };
+        assert_eq!(
+            ui.compaction(&report),
+            "◆ compacted 14 messages · ~60.0k → ~12.0k tokens"
+        );
+        let report = CompactionReport {
+            usage: Some(usage(50_000, 210, None, None)),
+            ..report
+        };
+        assert_eq!(
+            ui.compaction(&report),
+            "◆ compacted 14 messages · ~60.0k → ~12.0k tokens · summarizer in 50.0k out 210"
+        );
+    }
+
+    #[test]
+    fn test_notice_and_error() {
+        let ui = plain();
+        assert_eq!(ui.notice("Nothing to compact"), "Nothing to compact");
+        // The error line carries the full chain: contexts joined with ': '.
+        let err = anyhow::anyhow!("connection refused").context("Fail to call chat api");
+        assert_eq!(
+            ui.error(&err),
+            "✗ Fail to call chat api: connection refused"
+        );
+
+        let ui = Ui { ansi: true, ..ui };
+        assert_eq!(
+            ui.notice("Nothing to compact"),
+            "\x1b[2mNothing to compact\x1b[0m"
+        );
+    }
+
+    #[test]
     fn test_clip() {
         assert_eq!(clip(&"é".repeat(5), 3), "ééé…");
         assert_eq!(clip("abc", 3), "abc");
