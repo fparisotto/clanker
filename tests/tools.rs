@@ -492,12 +492,13 @@ async fn test_tool_call_read_file_over_byte_limit() -> anyhow::Result<()> {
 
     let result = read_file(&path, None, None).await;
     let mut lines = result.lines();
-    // 99 bytes per line: the 50 KiB limit is crossed on line 518.
+    // 99-byte lines become 107-byte entries (4 digits, " | ", the newline): the
+    // 50 KiB limit is crossed on line 479.
     assert_eq!(
         lines.next().unwrap(),
-        "[Showing lines 1 - 518 of 1000 (limit 518). Use offset=519 to continue.]"
+        "[Showing lines 1 - 479 of 1000 (limit 479). Use offset=480 to continue.]"
     );
-    for i in 1..=518 {
+    for i in 1..=479 {
         assert_eq!(lines.next().unwrap(), format!("{i:4} | {line}"));
     }
     assert_eq!(lines.next(), None);
@@ -532,6 +533,98 @@ async fn test_tool_call_read_file_empty_and_out_of_range() -> anyhow::Result<()>
         read_file(&file, Some(0), None).await,
         "[Showing lines 1 - 1 of 3 (limit 1). Use offset=2 to continue.]\n   1 | one\n"
     );
+    Ok(())
+}
+
+/// A line ending is dropped, `\r` included. A last line without one is a line.
+#[tokio::test]
+async fn test_tool_call_read_file_line_endings() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let path = tempdir.path().join("crlf.txt");
+    tokio::fs::write(&path, "alpha\r\n\nbravo").await?;
+
+    assert_eq!(
+        read_file(&path, None, None).await,
+        "[Showing lines 1 - 3 of 3 (End of file)]\n   1 | alpha\n   2 | \n   3 | bravo\n"
+    );
+    Ok(())
+}
+
+/// A line longer than 4096 bytes is cut and marked. A line of exactly 4096
+/// bytes is not, with either line ending. The lines after a cut keep their numbers.
+#[tokio::test]
+async fn test_tool_call_read_file_cuts_long_line() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let path = tempdir.path().join("long.txt");
+    let full = "x".repeat(4096);
+    tokio::fs::write(
+        &path,
+        format!("{}\n{full}\n{full}\r\n{full}y\r\nlast", "x".repeat(10_000)),
+    )
+    .await?;
+
+    let result = read_file(&path, None, None).await;
+    let mut lines = result.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        "[Showing lines 1 - 5 of 5 (End of file)]"
+    );
+    assert_eq!(lines.next().unwrap(), format!("   1 | {full} [line cut]"));
+    assert_eq!(lines.next().unwrap(), format!("   2 | {full}"));
+    assert_eq!(lines.next().unwrap(), format!("   3 | {full}"));
+    assert_eq!(lines.next().unwrap(), format!("   4 | {full} [line cut]"));
+    assert_eq!(lines.next().unwrap(), "   5 | last");
+    assert_eq!(lines.next(), None);
+    Ok(())
+}
+
+/// The cut of a long line is taken at a character boundary: the character whose
+/// bytes cross the cap is dropped, never shown as U+FFFD.
+#[tokio::test]
+async fn test_tool_call_read_file_cut_is_a_char_boundary() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let path = tempdir.path().join("utf8.txt");
+    // 4095 + 2 bytes over the cap, then 4094 + 3 bytes over it.
+    tokio::fs::write(
+        &path,
+        format!("{}\u{e9}\n{}\u{4e16}\n", "a".repeat(4095), "a".repeat(4094)),
+    )
+    .await?;
+
+    let result = read_file(&path, None, None).await;
+    let mut lines = result.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        "[Showing lines 1 - 2 of 2 (End of file)]"
+    );
+    assert_eq!(
+        lines.next().unwrap(),
+        format!("   1 | {} [line cut]", "a".repeat(4095))
+    );
+    assert_eq!(
+        lines.next().unwrap(),
+        format!("   2 | {} [line cut]", "a".repeat(4094))
+    );
+    assert_eq!(lines.next(), None);
+    Ok(())
+}
+
+/// A file too large to count: the header total is the lower bound the count
+/// reached, marked `+`.
+#[tokio::test]
+async fn test_tool_call_read_file_total_is_a_lower_bound() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let path = tempdir.path().join("log.txt");
+    tokio::fs::write(&path, format!("{}\n", "x".repeat(99)).repeat(50_000)).await?;
+
+    let result = read_file(&path, Some(2), None).await;
+    let header = result.lines().next().unwrap();
+    let total: u64 = header
+        .strip_prefix("[Showing lines 1 - 2 of ")
+        .and_then(|rest| rest.strip_suffix("+ (limit 2). Use offset=3 to continue.]"))
+        .unwrap_or_else(|| panic!("{header}"))
+        .parse()?;
+    assert!((41_000..50_000).contains(&total), "{total}");
     Ok(())
 }
 
@@ -905,22 +998,38 @@ async fn test_tool_call_list_dir_filters() -> anyhow::Result<()> {
 #[tokio::test]
 async fn test_tool_call_read_file_binary() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
-    for (name, bytes) in [
-        ("nul.bin", b"abc\0def".as_slice()),
-        ("latin1.txt", b"caf\xe9".as_slice()),
-    ] {
-        let path = tempdir.path().join(name);
-        tokio::fs::write(&path, bytes).await?;
-        let err = call(
-            ToolPolicy::ReadWrite,
-            Path::new("/"),
-            TOOL_READ_FILE,
-            json!({"path": path}),
+    let path = tempdir.path().join("nul.bin");
+    tokio::fs::write(&path, b"abc\0def").await?;
+    let err = call(
+        ToolPolicy::ReadWrite,
+        Path::new("/"),
+        TOOL_READ_FILE,
+        json!({"path": path}),
+    )
+    .await
+    .expect_err("binary");
+    assert!(err.starts_with("File is binary"), "{err}");
+
+    // Bytes that are not UTF-8 without a NUL are text, shown with U+FFFD.
+    let path = tempdir.path().join("latin1.txt");
+    tokio::fs::write(&path, b"caf\xe9").await?;
+    assert_eq!(
+        read_file(&path, None, None).await,
+        "[Showing lines 1 - 1 of 1 (End of file)]\n   1 | caf\u{fffd}\n"
+    );
+
+    // Detection is a NUL in the first 8 KiB: a NUL past it is read as text.
+    let path = tempdir.path().join("late-nul.bin");
+    let mut bytes = vec![b'a'; 9000];
+    bytes[8500] = 0;
+    tokio::fs::write(&path, &bytes).await?;
+    assert_eq!(
+        read_file(&path, None, None).await,
+        format!(
+            "[Showing lines 1 - 1 of 1 (End of file)]\n   1 | {} [line cut]\n",
+            "a".repeat(4096)
         )
-        .await
-        .expect_err("binary");
-        assert!(err.starts_with("File is not UTF-8 text"), "{err}");
-    }
+    );
     Ok(())
 }
 

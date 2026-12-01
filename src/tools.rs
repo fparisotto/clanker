@@ -19,6 +19,10 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::Duration;
+use tokio::fs::File;
+use tokio::io::AsyncBufReadExt;
+use tokio::io::AsyncReadExt;
+use tokio::io::BufReader;
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -32,11 +36,13 @@ pub const TOOL_GREP: &str = "grep";
 pub const TOOL_SHELL: &str = "shell";
 
 const READ_FILE_MAX_BYTES: usize = 50 * 1024;
-pub const SHELL_DEFAULT_TIMEOUT_SECS: u64 = 120;
-const SHELL_MAX_OUTPUT_LINES: usize = 500;
-const SHELL_MAX_OUTPUT_BYTES: usize = 30 * 1024;
+const READ_FILE_MAX_LINE_BYTES: usize = 4096;
+const READ_FILE_COUNT_MAX_BYTES: usize = 4 * 1024 * 1024;
 const GREP_MAX_MATCHES: usize = 200;
 const GREP_MAX_LINE_CHARS: usize = 500;
+const SHELL_MAX_OUTPUT_LINES: usize = 500;
+const SHELL_MAX_OUTPUT_BYTES: usize = 30 * 1024;
+pub const SHELL_DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 /// Tool outcome: content on success, error text on failure. Errors are
 /// strings because the model reads them as the tool result.
@@ -919,7 +925,10 @@ fn read_file_tool(mode: SchemaMode) -> FunctionTool {
             "Read the contents of a text file. Returns a header line, then numbered lines in the format \
             `N | text`. The line numbers are not part of the file content. Output is truncated to \
             {READ_FILE_MAX_BYTES} bytes. Use offset/limit for large files. When you need the full file, continue \
-            with offset until complete."
+            with offset until complete. A line longer than {READ_FILE_MAX_LINE_BYTES} bytes is cut at a \
+            character boundary and marked `[line cut]`. The header total is a lower bound, such as \
+            `of 5000+`, when the file is too large to count. A NUL byte in the first 8 KiB is refused as a \
+            binary file, bytes that are not UTF-8 are shown as U+FFFD."
         ),
         parameters: Some(tool_schema::<ReadFileArgs>(mode)),
         strict: mode.strict_flag(),
@@ -1122,89 +1131,161 @@ async fn tool_call_write_file(root_dir: &Path, args: &WriteFileArgs) -> ToolCall
     ))
 }
 
+/// Read one line into `buf`, its line ending removed. `None` at end of file, else
+/// whether the line is longer than `READ_FILE_MAX_LINE_BYTES`, in which case its
+/// bytes are cut there and the rest of the line is read and dropped: memory stays
+/// bounded. `tool_call_read_file` takes the cut text at a character boundary.
+async fn read_line_capped(
+    reader: &mut BufReader<File>,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    // Two bytes over the cap leave room for a `\r\n` after a line of exactly the cap.
+    let cap = READ_FILE_MAX_LINE_BYTES + 2;
+    let read = (&mut *reader)
+        .take(cap as u64)
+        .read_until(b'\n', buf)
+        .await?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if buf.ends_with(b"\n") {
+        buf.pop();
+        if buf.ends_with(b"\r") {
+            buf.pop();
+        }
+    } else if read == cap {
+        skip_line(reader).await?;
+    }
+    let cut = buf.len() > READ_FILE_MAX_LINE_BYTES;
+    buf.truncate(READ_FILE_MAX_LINE_BYTES);
+    Ok(Some(cut))
+}
+
+/// Read and drop the rest of the current line.
+async fn skip_line(reader: &mut BufReader<File>) -> std::io::Result<()> {
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if let Some(index) = chunk.iter().position(|byte| *byte == b'\n') {
+            reader.consume(index + 1);
+            return Ok(());
+        }
+        let len = chunk.len();
+        reader.consume(len);
+    }
+}
+
+/// Count the lines left in the reader. The flag is `false` when the count stops
+/// at `READ_FILE_COUNT_MAX_BYTES` before end of file: the count is then a lower
+/// bound.
+async fn count_lines(reader: &mut BufReader<File>) -> std::io::Result<(u64, bool)> {
+    let mut count = 0u64;
+    let mut scanned = 0usize;
+    let mut last = b'\n';
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            // A last line without a line ending is still a line.
+            return Ok((count + u64::from(last != b'\n'), true));
+        }
+        if scanned >= READ_FILE_COUNT_MAX_BYTES {
+            return Ok((count, false));
+        }
+        count += chunk.iter().filter(|byte| **byte == b'\n').count() as u64;
+        last = chunk[chunk.len() - 1];
+        scanned += chunk.len();
+        let len = chunk.len();
+        reader.consume(len);
+    }
+}
+
 async fn tool_call_read_file(args: &ReadFileArgs) -> ToolCallResult {
     // `limit: 0` asks for no lines, which no caller means: clamp to one, like `offset`.
     let limit = args.limit.map(|limit| limit.max(1));
     let offset = args.offset.unwrap_or(1).max(1);
 
     let path = Path::new(&args.path);
-
-    let bytes = tokio::fs::read(&path).await.map_err(|err| {
+    let read_error = |err: std::io::Error| {
         format!(
             "Fail to read file content, path: {}, error: {err}",
             path.display()
         )
-    })?;
-    let content = match String::from_utf8(bytes) {
-        Ok(content) if !content.contains('\0') => content,
-        _ => {
-            return Err(format!(
-                "File is not UTF-8 text, it can be a binary file: {}",
-                path.display()
-            ));
+    };
+    let mut reader = BufReader::new(File::open(path).await.map_err(read_error)?);
+    // Binary detection is a NUL byte in the first `BufReader` buffer, 8 KiB. A NUL
+    // past it, and every byte that is not UTF-8, is read as text: the tool never
+    // refuses a file over its encoding.
+    if reader.fill_buf().await.map_err(read_error)?.contains(&0) {
+        return Err(format!(
+            "File is binary, it contains a NUL byte: {}",
+            path.display()
+        ));
+    }
+
+    let mut buf = Vec::new();
+    let mut window = String::new();
+    let mut lines = 0u64;
+    let mut shown = 0u64;
+    let at_eof = loop {
+        let Some(cut) = read_line_capped(&mut reader, &mut buf)
+            .await
+            .map_err(read_error)?
+        else {
+            break true;
+        };
+        lines += 1;
+        if lines < offset {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        // The cut of a long line is taken at a character boundary, so the character
+        // that crosses the cap is dropped, not shown as U+FFFD.
+        let end = if cut {
+            (0..=READ_FILE_MAX_LINE_BYTES)
+                .rev()
+                .find(|index| text.is_char_boundary(*index))
+                .unwrap_or(0)
+        } else {
+            text.len()
+        };
+        let mark = if cut { " [line cut]" } else { "" };
+        window.push_str(&format!("{lines:4} | {}{mark}\n", &text[..end]));
+        shown += 1;
+        if window.len() > READ_FILE_MAX_BYTES || limit.is_some_and(|limit| shown >= limit) {
+            break false;
         }
     };
-    let total_lines = content.lines().count() as u64;
 
-    if total_lines == 0 {
-        return Ok("(File is empty)".to_string());
-    }
-
-    if offset > total_lines {
-        return Ok(format!(
-            "(Offset {} is beyond end of file. Total lines: {})",
-            offset, total_lines
-        ));
-    }
-
-    let skip_count = (offset - 1) as usize;
-    let take_count = limit.map(|l| l as usize).unwrap_or(usize::MAX);
-
-    let mut formatted_content = String::new();
-    let mut actual_read_count = 0;
-    let mut output_counter = 0;
-
-    for (i, line) in content
-        .lines()
-        .skip(skip_count)
-        .take(take_count)
-        .enumerate()
-    {
-        let current_line_num = offset + i as u64;
-        formatted_content.push_str(&format!("{:4} | {}\n", current_line_num, line));
-        actual_read_count += 1;
-        output_counter += line.len();
-        if output_counter > READ_FILE_MAX_BYTES {
-            let start_line = offset;
-            let end_line = offset + actual_read_count - 1;
-            let next_offset = end_line + 1;
-            let mut output = format!(
-                "[Showing lines {start_line} - {end_line} of {total_lines} (limit {}). Use offset={next_offset} to continue.]\n",
-                limit.unwrap_or(actual_read_count),
-            );
-            output.push_str(&formatted_content);
-            return Ok(output);
-        }
-    }
-
-    let start_line = offset;
-    let end_line = offset + actual_read_count - 1;
-    let next_offset = end_line + 1;
-
-    let mut output = String::new();
-    if end_line < total_lines {
-        output.push_str(&format!(
-            "[Showing lines {start_line} - {end_line} of {total_lines} (limit {}). Use offset={next_offset} to continue.]\n",
-            limit.unwrap_or(actual_read_count),
-        ));
+    let (rest, exact) = if at_eof {
+        (0, true)
     } else {
-        output.push_str(&format!(
-            "[Showing lines {start_line} - {end_line} of {total_lines} (End of file)]\n"
+        count_lines(&mut reader).await.map_err(read_error)?
+    };
+    let total = lines + rest;
+    if total == 0 {
+        return Ok("(File is empty)".to_owned());
+    }
+    if shown == 0 {
+        return Ok(format!(
+            "(Offset {offset} is beyond end of file. Total lines: {total})"
         ));
     }
 
-    output.push_str(&formatted_content);
-    Ok(output)
+    let end_line = offset + shown - 1;
+    let header = if exact && end_line >= total {
+        format!("[Showing lines {offset} - {end_line} of {total} (End of file)]")
+    } else {
+        let plus = if exact { "" } else { "+" };
+        format!(
+            "[Showing lines {offset} - {end_line} of {total}{plus} (limit {}). Use offset={} to continue.]",
+            limit.unwrap_or(shown),
+            end_line + 1
+        )
+    };
+    Ok(format!("{header}\n{window}"))
 }
 
 async fn tool_call_list_dir(args: &ListDirArgs) -> ToolCallResult {

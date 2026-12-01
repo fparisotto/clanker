@@ -66,7 +66,7 @@ clanker [OPTIONS] <COMMAND>
 
 | Tool | Policy | Description |
 | --- | --- | --- |
-| `read_file` | read | Numbered lines, 50 KiB per call, `offset`/`limit` paging. |
+| `read_file` | read | Numbered lines, 50 KiB per call, `offset`/`limit` paging. Lines over 4 KiB are cut at a character boundary. |
 | `list_dir` | read | One directory level, `.git` and gitignored entries skipped. |
 | `grep` | read | Regex over a glob, at most 200 matching lines. |
 | `write_file` | write | Create or overwrite, parent directories created. |
