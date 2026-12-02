@@ -1,7 +1,7 @@
 //! A self-bootstrapping coding harness with local AI only, inspired by Pi.
 //!
 //! Drives a local OpenAI-compatible inference server, advertises file and
-//! shell tools to the model, and renders the session in the terminal. See
+//! bash tools to the model, and renders the session in the terminal. See
 //! README.md for the full documentation.
 
 use anyhow::Context;
@@ -12,16 +12,17 @@ use clanker::compaction::CompactionSettings;
 use clanker::llamacpp_client::{
     ChatMessage, DEFAULT_READ_TIMEOUT_SECS, LlamaCppClient, Model, RequestOptions,
 };
-use clanker::tools::{SchemaMode, ToolPolicy};
-use clanker::ui::{Ui, render};
+use clanker::tools::{ApprovalGate, ApprovalMode, NO_BASH, SchemaMode, ToolPolicy, bash_program};
+use clanker::ui::{Terminal, Ui, render};
 use clap::{Parser, Subcommand};
 use reqwest::Url;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Mutex;
+use tokio::sync::mpsc;
 use tracing::debug;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
@@ -84,6 +85,17 @@ async fn main() -> anyhow::Result<()> {
         Commands::Models => models(client).await?,
         Commands::Props => props(client).await?,
         Commands::Prompt { text } => {
+            // One turn, and the renderer is the only reader of the terminal while
+            // the turn runs: a session with no terminal cannot answer an approval
+            // question. A read-only session offers no bash command, so it has
+            // nothing to answer. Say it before the provider is contacted.
+            if !args.options.yolo && !args.options.read_only && !io::stdin().is_terminal() {
+                anyhow::bail!(
+                    "'prompt' has no terminal to ask in, and ask-mode approval needs one. Run \
+                     'clanker chat', pass --read-only, or pass --yolo to run commands without \
+                     asking."
+                );
+            }
             let model = load_model(&client, args.options.model.clone()).await?;
             prompt(client, args.options.clone(), model, text).await?
         }
@@ -132,12 +144,14 @@ async fn compaction_settings(
 }
 
 async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow::Result<()> {
+    let approval = approval_mode(&options);
     let state = new_state(
         model,
         options.request.clone(),
         compaction_settings(&client, &options).await?,
         options.read_only,
         options.tool_strict,
+        approval,
     )
     .await?;
 
@@ -145,13 +159,22 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
         options.show_reasoning,
         options.show_summary,
         options.read_only,
-    );
+    )
+    .with_approval(approval);
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
         anyhow::bail!("Chat only supports terminal");
     }
-    let stdin = tokio::io::stdin();
-    let mut reader = BufReader::new(stdin);
+    // The bash program of the whole session, named once, before the first
+    // approval question. The tool resolves it the same way, once per process.
+    println!("{}", ui.notice(&bash_line()?));
+
+    // The terminal input, shared with the renderer: the chat loop reads it while
+    // no turn runs, the renderer reads it while the agent waits for an answer.
+    let mut term = Terminal::new();
+    // "allow all this session" is decided once and holds for every later turn, so
+    // the flag lives here, above the loop, in the `Arc` every gate clone shares.
+    let session = Arc::new(AtomicBool::new(false));
 
     loop {
         let prompt = {
@@ -161,12 +184,10 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
         print!("{prompt}");
         io::stdout().flush()?;
 
-        let mut input = String::new();
-        let n = reader.read_line(&mut input).await?;
-        if n < 1 {
+        let Some(input) = term.read_line().await? else {
             println!("exit");
             return Ok(());
-        }
+        };
         let input = input.trim();
 
         if input.is_empty() {
@@ -209,7 +230,7 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
             .await
             .push_message(ChatMessage::user_message(input));
 
-        if let Err(err) = run_turn(&client, &state, ui).await {
+        if let Err(err) = run_turn(&client, &state, ui, approval, &session, &mut term).await {
             eprintln!("{}", ui.error(&err));
         }
         println!();
@@ -235,42 +256,74 @@ async fn prompt(
     model: Model,
     text: String,
 ) -> anyhow::Result<()> {
+    let approval = approval_mode(&options);
     let state = new_state(
         model,
         options.request.clone(),
         compaction_settings(&client, &options).await?,
         options.read_only,
         options.tool_strict,
+        approval,
     )
     .await?;
+    let ui = Ui::new(
+        options.show_reasoning,
+        options.show_summary,
+        options.read_only,
+    )
+    .with_approval(approval);
+    println!("{}", ui.notice(&bash_line()?));
     state
         .lock()
         .await
         .push_message(ChatMessage::user_message(text));
-    run_turn(
-        &client,
-        &state,
-        Ui::new(
-            options.show_reasoning,
-            options.show_summary,
-            options.read_only,
-        ),
-    )
-    .await
+    let session = Arc::new(AtomicBool::new(false));
+    // The same terminal the renderer asks through: in ask mode a `prompt` run on a
+    // terminal answers its own questions, the renderer being the only reader while
+    // the turn runs. A `prompt` with no terminal is refused in `main`.
+    let mut term = Terminal::new();
+    run_turn(&client, &state, ui, approval, &session, &mut term).await
+}
+
+/// Who decides that a `bash` command runs: `--yolo` / `CLANKER_YOLO`, otherwise
+/// the user, one command at a time.
+fn approval_mode(options: &Options) -> ApprovalMode {
+    if options.yolo {
+        ApprovalMode::Yolo
+    } else {
+        ApprovalMode::Ask
+    }
+}
+
+/// The startup line naming the program that will run the commands, and the
+/// failure when the host has none: the tool is `bash`, so a session with no
+/// bash cannot run a command. `NO_BASH` is the same reason the tool gives.
+fn bash_line() -> anyhow::Result<String> {
+    let bash = bash_program().context(NO_BASH)?;
+    Ok(format!("bash · {}", bash.display()))
 }
 
 async fn run_turn(
     client: &LlamaCppClient,
     state: &Arc<Mutex<AgentState>>,
     ui: Ui,
+    approval: ApprovalMode,
+    session: &Arc<AtomicBool>,
+    term: &mut Terminal,
 ) -> anyhow::Result<()> {
-    let (tx, rx) = tokio::sync::mpsc::channel(100);
+    let (tx, rx) = mpsc::channel(100);
+    // The gate of one turn: in ask mode it sends its questions to the renderer on
+    // the event channel, and shares the session flag with every other turn.
+    let gate = match approval {
+        ApprovalMode::Yolo => ApprovalGate::yolo(),
+        ApprovalMode::Ask => ApprovalGate::ask(tx.clone(), session.clone()),
+    };
     let response = tokio::spawn({
         let client = client.clone();
         let state = state.clone();
-        async move { agent::execute(state, &client, tx).await }
+        async move { agent::execute(state, &client, tx, gate).await }
     });
-    let last = render(rx, ui).await?;
+    let last = render(rx, ui, term).await?;
     match response.await {
         Ok(result) => result.context("Fail to execute agent call")?,
         Err(err) => anyhow::bail!("Join error: {err:?}"),
@@ -291,6 +344,7 @@ async fn new_state(
     compaction: CompactionSettings,
     read_only: bool,
     tool_strict: bool,
+    approval: ApprovalMode,
 ) -> anyhow::Result<Arc<Mutex<AgentState>>> {
     let policy = if read_only {
         ToolPolicy::ReadOnly
@@ -308,7 +362,7 @@ async fn new_state(
     } else {
         vec![]
     };
-    let system_prompt = build_system_prompt(&root_dir, &context_files, policy).await?;
+    let system_prompt = build_system_prompt(&root_dir, &context_files, policy, approval).await?;
     debug!("SYSTEM_PROMPT:\n{system_prompt}");
     let state = AgentState::new(
         model,

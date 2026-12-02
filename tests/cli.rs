@@ -33,6 +33,7 @@ fn options() -> Options {
         no_auto_compact: false,
         read_only: false,
         tool_strict: false,
+        yolo: false,
         request: RequestOptions::default(),
     }
 }
@@ -84,4 +85,14 @@ fn test_resolve_settings() {
     assert_eq!(settings.context_window, 65_536);
     assert_eq!(settings.reserve_tokens, 100);
     assert_eq!(settings.keep_recent_tokens, 200);
+
+    // `--yolo` is a policy flag, not a compaction setting: the same settings.
+    let opts = Options {
+        yolo: true,
+        ..options()
+    };
+    assert_eq!(
+        resolve_settings(65_536, &opts),
+        resolve_settings(65_536, &options())
+    );
 }

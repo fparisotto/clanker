@@ -1,12 +1,17 @@
 use std::collections::BTreeMap;
 
 use anyhow::anyhow;
-use clanker::agent::{CompactionReport, LastCall, TokenLedger, TokenReason};
+use clanker::agent::{CompactionReport, LastCall, Output, TokenLedger, TokenReason};
 use clanker::llamacpp_client::{Timings, Usage};
-use clanker::ui::Ui;
+use clanker::tools::{ApprovalMode, Decision};
+use clanker::ui::render;
 use clanker::ui::test_support::clip;
+use clanker::ui::{Terminal, Ui};
 use pretty_assertions::assert_eq;
 use serde_json::json;
+use std::io::Cursor;
+use tokio::io::BufReader;
+use tokio::sync::{mpsc, oneshot};
 
 /// Colors pinned off: `Ui::new` reads the terminal state of stdout, which is
 /// true when `cargo test` runs on a tty, so the fixture overrides it.
@@ -194,7 +199,7 @@ fn test_prompt_read_only_badge() {
 fn test_tool_lines() {
     let ui = plain();
     let args = json!({"command": "cargo test\necho done"}).to_string();
-    assert_eq!(ui.tool_call("shell", &args), "● shell cargo test");
+    assert_eq!(ui.tool_call("bash", &args), "● bash cargo test");
     assert_eq!(ui.tool_call("other", "not json"), "● other ");
     assert_eq!(ui.tool_result(true, "a\nb\n"), "  └ ok · 2 lines");
     assert_eq!(
@@ -225,4 +230,88 @@ fn test_notice_and_error() {
 fn test_clip() {
     assert_eq!(clip(&"é".repeat(5), 3), "ééé…");
     assert_eq!(clip("abc", 3), "abc");
+}
+
+#[test]
+fn test_approval_lines() {
+    let ui = plain();
+    assert_eq!(
+        ui.approval_request("cargo test --all"),
+        "◆ bash · cargo test --all"
+    );
+    // A multi-line command is shown by its first line, the same rule as the tool
+    // call line.
+    assert_eq!(
+        ui.approval_request("for i in 1 2\ndo echo $i\ndone"),
+        "◆ bash · for i in 1 2"
+    );
+    assert_eq!(
+        ui.approval_choices(),
+        "  allow once [a] · block [b] · allow all this session [s]"
+    );
+    assert_eq!(ui.approval_decision(Decision::Allow), "  └ allowed");
+    assert_eq!(
+        ui.approval_decision(Decision::AllowSession),
+        "  └ allowed, every command this session"
+    );
+    assert_eq!(ui.approval_decision(Decision::Block), "  └ blocked");
+
+    let ui = ui.with_ansi(true);
+    assert_eq!(
+        ui.approval_decision(Decision::Block),
+        "\x1b[31m  └ blocked\x1b[0m"
+    );
+}
+
+#[test]
+fn test_prompt_yolo_badge() {
+    let ui = plain().with_approval(ApprovalMode::Yolo);
+    assert_eq!(ui.prompt(10, 0), "[0.0k/0.0k 0%] yolo ❯ ");
+    // Ask mode, the default, adds no badge: the prompt reads like a normal prompt
+    // and the question comes with the first command.
+    assert_eq!(plain().prompt(10, 0), "[0.0k/0.0k 0%] ❯ ");
+}
+
+/// One approval question through the renderer, answered by `input`: the shape of
+/// a real turn, events and question on the one event channel, the answer back on
+/// a oneshot.
+async fn render_one_approval(input: &str) -> Decision {
+    let (tx, rx) = mpsc::channel(10);
+    let (reply, answer) = oneshot::channel();
+
+    tx.send(Output::ToolCall {
+        name: "bash".to_owned(),
+        args: json!({"command": "cargo test"}).to_string(),
+    })
+    .await
+    .expect("event");
+    tx.send(Output::Approval {
+        command: "cargo test".to_owned(),
+        reply,
+    })
+    .await
+    .expect("question");
+    tx.send(Output::ToolResult {
+        name: "bash".to_owned(),
+        success: true,
+        output: "ok".to_owned(),
+    })
+    .await
+    .expect("event");
+    drop(tx);
+
+    let mut term = Terminal::from_reader(BufReader::new(Cursor::new(input.as_bytes().to_vec())));
+    let last = render(rx, plain(), &mut term).await.expect("render");
+    assert!(last.is_none(), "the stream carried no model call");
+    answer.await.expect("answer")
+}
+
+#[tokio::test]
+async fn test_render_answers_the_approval_question() -> anyhow::Result<()> {
+    assert_eq!(render_one_approval("a\n").await, Decision::Allow);
+    assert_eq!(render_one_approval("s\n").await, Decision::AllowSession);
+    assert_eq!(render_one_approval("b\n").await, Decision::Block);
+    // End of input answers the safe decision: the command does not run.
+    assert_eq!(render_one_approval("").await, Decision::Block);
+    Ok(())
 }

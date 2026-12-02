@@ -71,7 +71,7 @@ fn test_file_ops() {
         call("2", TOOL_READ_FILE, r#"{"path":"b.rs"}"#),
         call("3", TOOL_EDIT_FILE, r#"{"path":"b.rs","edits":[]}"#),
         call("4", TOOL_WRITE_FILE, r#"{"path":"c.rs","content":""}"#),
-        call("5", "shell", r#"{"command":"ls"}"#),
+        call("5", "bash", r#"{"command":"ls"}"#),
         call("6", TOOL_READ_FILE, "not json"),
     ];
     let mut ops = FileOps::default();

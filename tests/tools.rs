@@ -1,22 +1,39 @@
+use clanker::agent::Output;
 use clanker::llamacpp_client::{ChatCompletionTool, FunctionTool};
 use clanker::tools::test_support::{
-    ReadFileArgs, ShellArgs, WriteFileArgs, check_advertised_schema, keep_tail,
+    BashArgs, ReadFileArgs, WriteFileArgs, check_advertised_schema, gate_answering, is_executable,
+    keep_tail, resolve_bash,
 };
 use clanker::tools::{
-    SHELL_DEFAULT_TIMEOUT_SECS, SchemaMode, TOOL_EDIT_FILE, TOOL_GREP, TOOL_LIST_DIR,
-    TOOL_READ_FILE, TOOL_SHELL, TOOL_WRITE_FILE, ToolCallResult, ToolPolicy, as_u64_lenient,
-    expected_shape, handle_tool_call, parse_args, parse_tool_args, validate_tool_args,
+    ApprovalGate, BASH_DEFAULT_TIMEOUT_SECS, BLOCKED, Decision, SchemaMode, TOOL_BASH,
+    TOOL_EDIT_FILE, TOOL_GREP, TOOL_LIST_DIR, TOOL_READ_FILE, TOOL_WRITE_FILE, ToolCallResult,
+    ToolPolicy, as_u64_lenient, expected_shape, handle_tool_call, parse_args, parse_tool_args,
+    validate_tool_args,
 };
 use pretty_assertions::assert_eq;
 use serde_json::{Map, Value, json};
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 
 /// Every tool call goes through the public dispatch, the same entry point the
 /// agent uses. The session mode only chooses the advertised schema, the dispatch
 /// behaviour is the same in both, so the tool tests run in the standard mode.
+/// The gate is the yolo one: these tests are about the tools, not about the
+/// approval question, which the gate tests at the end of this file pin.
 async fn call(policy: ToolPolicy, root: &Path, name: &str, args: Value) -> ToolCallResult {
-    handle_tool_call(policy, SchemaMode::Standard, root, name, &args.to_string()).await
+    handle_tool_call(
+        policy,
+        SchemaMode::Standard,
+        root,
+        name,
+        &args.to_string(),
+        &ApprovalGate::yolo(),
+    )
+    .await
 }
 
 async fn call_in(
@@ -26,7 +43,21 @@ async fn call_in(
     name: &str,
     args: Value,
 ) -> ToolCallResult {
-    handle_tool_call(policy, mode, root, name, &args.to_string()).await
+    handle_tool_call(
+        policy,
+        mode,
+        root,
+        name,
+        &args.to_string(),
+        &ApprovalGate::yolo(),
+    )
+    .await
+}
+
+/// A gate that answers every command with `decision`, the renderer-shaped
+/// responder of `test_support::gate_answering`.
+fn ask_gate(decision: Decision) -> ApprovalGate {
+    gate_answering(vec![decision]).0
 }
 
 async fn read_file(path: &Path, limit: Option<u32>, offset: Option<u32>) -> String {
@@ -373,16 +404,16 @@ async fn test_tool_call_edit_file_requires_path() -> anyhow::Result<()> {
 }
 
 #[test]
-fn test_shell_tool_default_timeout() {
-    let shell = ToolPolicy::ReadWrite
+fn test_bash_tool_default_timeout() {
+    let bash_tool = ToolPolicy::ReadWrite
         .schemas(SchemaMode::Standard)
         .into_iter()
         .find(|tool| {
-            matches!(tool, ChatCompletionTool::Function { function } if function.name == TOOL_SHELL)
+            matches!(tool, ChatCompletionTool::Function { function } if function.name == TOOL_BASH)
         })
-        .expect("shell tool");
-    let ChatCompletionTool::Function { function } = shell else {
-        unreachable!("the shell tool is a function tool")
+        .expect("bash tool");
+    let ChatCompletionTool::Function { function } = bash_tool else {
+        unreachable!("the bash tool is a function tool")
     };
     assert!(function.description.contains("killed after 120 seconds"));
     assert!(!function.description.contains("${"));
@@ -712,9 +743,9 @@ async fn test_tool_call_read_file_requires_path() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn test_tool_call_shell_failure_output() -> anyhow::Result<()> {
+async fn test_tool_call_bash_failure_output() -> anyhow::Result<()> {
     let args = json!({"command": "echo out; echo err >&2; exit 3"});
-    let err = call(ToolPolicy::ReadWrite, Path::new("/"), TOOL_SHELL, args)
+    let err = call(ToolPolicy::ReadWrite, Path::new("/"), TOOL_BASH, args)
         .await
         .expect_err("command fails");
     assert!(err.contains("exit status: 3"), "{err}");
@@ -724,9 +755,9 @@ async fn test_tool_call_shell_failure_output() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn test_tool_call_shell_truncates_output() -> anyhow::Result<()> {
+async fn test_tool_call_bash_truncates_output() -> anyhow::Result<()> {
     let args = json!({"command": "seq 1 1000"});
-    let output = call(ToolPolicy::ReadWrite, Path::new("/"), TOOL_SHELL, args)
+    let output = call(ToolPolicy::ReadWrite, Path::new("/"), TOOL_BASH, args)
         .await
         .expect("command succeeds");
     assert!(
@@ -739,10 +770,10 @@ async fn test_tool_call_shell_truncates_output() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn test_tool_call_shell_timeout_kills_command() -> anyhow::Result<()> {
+async fn test_tool_call_bash_timeout_kills_command() -> anyhow::Result<()> {
     let args = json!({"command": "sleep 5", "timeout": 1});
     let start = Instant::now();
-    let err = call(ToolPolicy::ReadWrite, Path::new("/"), TOOL_SHELL, args)
+    let err = call(ToolPolicy::ReadWrite, Path::new("/"), TOOL_BASH, args)
         .await
         .expect_err("timeout");
     assert!(err.contains("and was killed"), "{err}");
@@ -756,28 +787,28 @@ async fn test_tool_call_shell_timeout_kills_command() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn test_tool_call_shell_timeout_string() -> anyhow::Result<()> {
+async fn test_tool_call_bash_timeout_string() -> anyhow::Result<()> {
     // A timeout the model sent as a numeric string is accepted.
     let args = json!({"command": "sleep 0.2", "timeout": "5"});
-    call(ToolPolicy::ReadWrite, Path::new("/"), TOOL_SHELL, args)
+    call(ToolPolicy::ReadWrite, Path::new("/"), TOOL_BASH, args)
         .await
         .expect("numeric string timeout");
 
     // A non-numeric string is rejected by the schema, before the command runs.
     let args = json!({"command": "sleep 1", "timeout": "soon"});
-    let err = call(ToolPolicy::ReadWrite, Path::new("/"), TOOL_SHELL, args)
+    let err = call(ToolPolicy::ReadWrite, Path::new("/"), TOOL_BASH, args)
         .await
         .expect_err("bad timeout");
     assert_eq!(
         err,
-        "Invalid arguments for tool 'shell': timeout: expected an integer or null, got a string. \
+        "Invalid arguments for tool 'bash': timeout: expected an integer or null, got a string. \
         Expected: {\"command\": string, \"timeout\"?: integer|null}"
     );
     Ok(())
 }
 
 #[tokio::test]
-async fn test_tool_call_shell_requires_command() -> anyhow::Result<()> {
+async fn test_tool_call_bash_requires_command() -> anyhow::Result<()> {
     let cases = [
         (
             json!({"command": null}),
@@ -793,13 +824,13 @@ async fn test_tool_call_shell_requires_command() -> anyhow::Result<()> {
         let err = call(
             ToolPolicy::ReadWrite,
             Path::new("/"),
-            TOOL_SHELL,
+            TOOL_BASH,
             args.clone(),
         )
         .await
         .expect_err("no command");
         assert!(
-            err.starts_with(&format!("Invalid arguments for tool 'shell': {expected}")),
+            err.starts_with(&format!("Invalid arguments for tool 'bash': {expected}")),
             "{args}: {err}"
         );
     }
@@ -1058,7 +1089,7 @@ fn test_tool_policy_schemas() {
             TOOL_GREP,
             TOOL_WRITE_FILE,
             TOOL_EDIT_FILE,
-            TOOL_SHELL
+            TOOL_BASH
         ]
     );
     assert_eq!(
@@ -1073,16 +1104,16 @@ fn test_tool_policy_schemas() {
             TOOL_GREP,
             TOOL_WRITE_FILE,
             TOOL_EDIT_FILE,
-            TOOL_SHELL
+            TOOL_BASH
         ]
     );
     assert!(ToolPolicy::ReadOnly.allows(TOOL_READ_FILE));
     assert!(ToolPolicy::ReadOnly.allows(TOOL_LIST_DIR));
     assert!(ToolPolicy::ReadOnly.allows(TOOL_GREP));
-    assert!(!ToolPolicy::ReadOnly.allows(TOOL_SHELL));
+    assert!(!ToolPolicy::ReadOnly.allows(TOOL_BASH));
     assert!(!ToolPolicy::ReadOnly.allows(TOOL_WRITE_FILE));
     assert!(!ToolPolicy::ReadOnly.allows(TOOL_EDIT_FILE));
-    assert!(ToolPolicy::ReadWrite.allows(TOOL_SHELL));
+    assert!(ToolPolicy::ReadWrite.allows(TOOL_BASH));
 }
 
 #[tokio::test]
@@ -1090,7 +1121,7 @@ async fn test_read_only_dispatch_refuses_write_tools() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let target = root.path().join("target.txt");
     let cases = [
-        (TOOL_SHELL, r#"{"command":"echo hi"}"#.to_owned()),
+        (TOOL_BASH, r#"{"command":"echo hi"}"#.to_owned()),
         (
             TOOL_WRITE_FILE,
             json!({"path": target, "content": "x"}).to_string(),
@@ -1111,6 +1142,7 @@ async fn test_read_only_dispatch_refuses_write_tools() -> anyhow::Result<()> {
             root.path(),
             name,
             &args,
+            &ApprovalGate::yolo(),
         )
         .await
         .expect_err("refused");
@@ -1129,25 +1161,25 @@ async fn test_handle_tool_call_rejects_invalid_args() -> anyhow::Result<()> {
         // llama.cpp sends "" for a call with no arguments.
         (
             "",
-            "Invalid arguments for tool 'shell': missing required property \"command\"",
+            "Invalid arguments for tool 'bash': missing required property \"command\"",
         ),
-        ("not json", "Invalid JSON arguments for tool 'shell': "),
+        ("not json", "Invalid JSON arguments for tool 'bash': "),
         (
             r#"{"command":}"#,
-            "Invalid JSON arguments for tool 'shell': ",
+            "Invalid JSON arguments for tool 'bash': ",
         ),
         (
             "\"echo hi\"",
-            "Invalid arguments for tool 'shell': expected an object, got a string",
+            "Invalid arguments for tool 'bash': expected an object, got a string",
         ),
         (
             "[1,2]",
-            "Invalid arguments for tool 'shell': expected an object, got an array",
+            "Invalid arguments for tool 'bash': expected an object, got an array",
         ),
         // A stream that ends in the middle of the arguments.
         (
             r#"{"command": "ec"#,
-            "Invalid JSON arguments for tool 'shell': ",
+            "Invalid JSON arguments for tool 'bash': ",
         ),
     ];
     for (args, expected) in cases {
@@ -1155,8 +1187,9 @@ async fn test_handle_tool_call_rejects_invalid_args() -> anyhow::Result<()> {
             ToolPolicy::ReadWrite,
             SchemaMode::Standard,
             root.path(),
-            TOOL_SHELL,
+            TOOL_BASH,
             args,
+            &ApprovalGate::yolo(),
         )
         .await
         .expect_err("invalid args");
@@ -1175,12 +1208,13 @@ async fn test_handle_tool_call_rejects_unknown_tool() -> anyhow::Result<()> {
         root.path(),
         "drop_table",
         "{}",
+        &ApprovalGate::yolo(),
     )
     .await
     .expect_err("unknown tool");
     assert_eq!(
         err,
-        "Unknown tool 'drop_table'. Available tools: edit_file, grep, list_dir, read_file, shell, \
+        "Unknown tool 'drop_table'. Available tools: bash, edit_file, grep, list_dir, read_file, \
         write_file"
     );
 
@@ -1191,6 +1225,7 @@ async fn test_handle_tool_call_rejects_unknown_tool() -> anyhow::Result<()> {
         root.path(),
         "drop_table",
         "{}",
+        &ApprovalGate::yolo(),
     )
     .await
     .expect_err("unknown tool");
@@ -1209,11 +1244,11 @@ async fn test_handle_tool_call_rejects_a_bad_call_without_running_the_tool() -> 
 
     // The command asks for a side effect. A rejected call must not spawn it.
     let args = json!({"command": format!("touch {}", marker.display()), "timeout": "soon"});
-    let err = call(ToolPolicy::ReadWrite, root.path(), TOOL_SHELL, args)
+    let err = call(ToolPolicy::ReadWrite, root.path(), TOOL_BASH, args)
         .await
         .expect_err("bad timeout");
     assert!(
-        err.starts_with("Invalid arguments for tool 'shell': "),
+        err.starts_with("Invalid arguments for tool 'bash': "),
         "{err}"
     );
     assert!(!tokio::fs::try_exists(&marker).await?);
@@ -1465,7 +1500,7 @@ fn test_validate_edits_shape() {
 
 #[test]
 fn test_validate_error_cap() {
-    let schema = schema_of(TOOL_SHELL);
+    let schema = schema_of(TOOL_BASH);
     let args = json!({
         "command": "echo",
         "a": 1,
@@ -1476,10 +1511,10 @@ fn test_validate_error_cap() {
         "f": 6,
         "g": 7
     });
-    let err = validate_tool_args(TOOL_SHELL, &schema, &args).unwrap_err();
+    let err = validate_tool_args(TOOL_BASH, &schema, &args).unwrap_err();
     assert_eq!(
         err,
-        "Invalid arguments for tool 'shell': unknown property \"a\"; unknown property \"b\"; \
+        "Invalid arguments for tool 'bash': unknown property \"a\"; unknown property \"b\"; \
         unknown property \"c\"; unknown property \"d\"; unknown property \"e\"; (+2 more). \
         Expected: {\"command\": string, \"timeout\"?: integer|null}"
     );
@@ -1544,7 +1579,7 @@ fn test_expected_shape_of_every_tool() {
             "{\"glob\": string, \"regex\": string, \"root\": string}",
         ),
         (
-            TOOL_SHELL,
+            TOOL_BASH,
             "{\"command\": string, \"timeout\"?: integer|null}",
         ),
     ];
@@ -1557,16 +1592,16 @@ fn test_expected_shape_of_every_tool() {
 fn test_parse_tool_args() {
     // llama.cpp sends "" for a call with no arguments.
     assert_eq!(
-        parse_tool_args(TOOL_SHELL, "").unwrap(),
+        parse_tool_args(TOOL_BASH, "").unwrap(),
         Value::Object(Map::new())
     );
     assert_eq!(
-        parse_tool_args(TOOL_SHELL, "  ").unwrap(),
+        parse_tool_args(TOOL_BASH, "  ").unwrap(),
         Value::Object(Map::new())
     );
-    let err = parse_tool_args(TOOL_SHELL, "{\"command\": \"echo").unwrap_err();
+    let err = parse_tool_args(TOOL_BASH, "{\"command\": \"echo").unwrap_err();
     assert!(
-        err.starts_with("Invalid JSON arguments for tool 'shell': "),
+        err.starts_with("Invalid JSON arguments for tool 'bash': "),
         "{err}"
     );
     assert!(err.ends_with("Arguments: {\"command\": \"echo"), "{err}");
@@ -1607,7 +1642,7 @@ fn test_parse_args_reads_the_validated_payload() {
     assert_eq!(args.offset, Some(40));
     assert_eq!(args.limit, None);
 
-    let args: ShellArgs = parse_args(TOOL_SHELL, json!({"command": "echo hi"})).unwrap();
+    let args: BashArgs = parse_args(TOOL_BASH, json!({"command": "echo hi"})).unwrap();
     assert_eq!(args.timeout, None);
 }
 
@@ -1621,13 +1656,13 @@ fn test_parse_args_reports_a_schema_that_does_not_match_the_struct() {
 }
 
 #[test]
-fn test_shell_timeout_description_carries_the_default() {
-    let schema = schema_of(TOOL_SHELL);
+fn test_bash_timeout_description_carries_the_default() {
+    let schema = schema_of(TOOL_BASH);
     let description = schema["properties"]["timeout"]["description"]
         .as_str()
         .expect("the timeout property has a description");
     assert!(
-        description.contains(&format!("default {SHELL_DEFAULT_TIMEOUT_SECS}")),
+        description.contains(&format!("default {BASH_DEFAULT_TIMEOUT_SECS}")),
         "{description}"
     );
 }
@@ -1662,7 +1697,7 @@ fn test_strict_schema_requires_every_property() {
         (TOOL_GREP, &["glob", "regex", "root"]),
         (TOOL_WRITE_FILE, &["content", "path"]),
         (TOOL_EDIT_FILE, &["edits", "path"]),
-        (TOOL_SHELL, &["command", "timeout"]),
+        (TOOL_BASH, &["command", "timeout"]),
     ];
     for (name, expected) in cases {
         let schema = schema_of_in(ToolPolicy::ReadWrite, SchemaMode::Strict, name);
@@ -1772,7 +1807,7 @@ fn test_expected_shape_of_the_strict_schema() {
             "{\"glob\": string, \"regex\": string, \"root\": string}",
         ),
         (
-            TOOL_SHELL,
+            TOOL_BASH,
             "{\"command\": string, \"timeout\": integer|null}",
         ),
     ];
@@ -1825,11 +1860,11 @@ async fn test_dispatch_runs_a_strict_call() -> anyhow::Result<()> {
         SchemaMode::Strict,
         ToolPolicy::ReadWrite,
         tempdir.path(),
-        TOOL_SHELL,
+        TOOL_BASH,
         args,
     )
     .await
-    .expect("shell");
+    .expect("bash");
     assert!(result.contains("bravo"), "{result}");
 
     // The bounds of the schema are checked in strict mode as well.
@@ -1869,4 +1904,300 @@ async fn test_dispatch_refuses_strict_mode_write_tools() -> anyhow::Result<()> {
         "{err}"
     );
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The bash program and the approval gate
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_resolve_bash_is_a_runnable_absolute_path() {
+    let bash = resolve_bash().expect("bash is a dependency of the tool");
+    assert!(bash.is_absolute(), "{}", bash.display());
+    assert_eq!(
+        bash.file_name().and_then(|name| name.to_str()),
+        Some("bash"),
+        "{}",
+        bash.display()
+    );
+    assert!(is_executable(&bash), "{}", bash.display());
+    // The order, checked on the machine that runs the test: `/bin/bash` when it
+    // is a runnable file, the `PATH` bash otherwise. One assertion per host: the
+    // FHS layout and the NixOS layout are both checked, neither is pinned.
+    if is_executable(Path::new("/bin/bash")) {
+        assert_eq!(bash, PathBuf::from("/bin/bash"));
+    } else {
+        assert_ne!(bash, PathBuf::from("/bin/bash"));
+    }
+}
+
+#[tokio::test]
+async fn test_is_executable() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("file");
+    tokio::fs::write(&file, "x").await?;
+    assert!(!is_executable(&file), "a 0644 file is not runnable");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))?;
+    assert!(is_executable(&file), "a 0755 file is runnable");
+    assert!(
+        !is_executable(&root.path().join("missing")),
+        "a missing path is not runnable"
+    );
+    assert!(!is_executable(root.path()), "a directory is not runnable");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_bash_tool_runs_commands_under_bash() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    // `$0` is the program that read the command. Under the old tool this was the
+    // environment `$SHELL` of whoever ran the session; now it is the bash the tool
+    // resolved, passed as an absolute path, so the last component is the claim.
+    let out = call(
+        ToolPolicy::ReadWrite,
+        root.path(),
+        TOOL_BASH,
+        json!({"command": "echo 0=$0"}),
+    )
+    .await
+    .expect("bash");
+    let line = out
+        .lines()
+        .find(|line| line.starts_with("0="))
+        .expect("0= line");
+    let program = Path::new(line.trim_start_matches("0="));
+    assert_eq!(
+        program.file_name().and_then(|name| name.to_str()),
+        Some("bash"),
+        "{out}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_bash_tool_description_names_bash() {
+    let tool = ToolPolicy::ReadWrite
+        .schemas(SchemaMode::Standard)
+        .into_iter()
+        .find(|tool| {
+            matches!(tool, ChatCompletionTool::Function { function } if function.name == TOOL_BASH)
+        })
+        .expect("bash tool");
+    let ChatCompletionTool::Function { function } = tool else {
+        unreachable!("the bash tool is a function tool")
+    };
+    assert!(function.description.contains("bash -c"), "{function:?}");
+    assert!(
+        !function.description.contains("SHELL"),
+        "the tool no longer depends on the environment shell: {}",
+        function.description
+    );
+}
+
+#[tokio::test]
+async fn test_ask_gate_allow_runs_the_command() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let marker = root.path().join("marker");
+    let args = json!({"command": format!("touch {}", marker.display())});
+    handle_tool_call(
+        ToolPolicy::ReadWrite,
+        SchemaMode::Standard,
+        root.path(),
+        TOOL_BASH,
+        &args.to_string(),
+        &ask_gate(Decision::Allow),
+    )
+    .await
+    .expect("allowed");
+    assert!(tokio::fs::try_exists(&marker).await?, "{marker:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_ask_gate_block_does_not_run_the_command() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let marker = root.path().join("marker");
+    let args = json!({"command": format!("touch {}", marker.display())});
+    let err = handle_tool_call(
+        ToolPolicy::ReadWrite,
+        SchemaMode::Standard,
+        root.path(),
+        TOOL_BASH,
+        &args.to_string(),
+        &ask_gate(Decision::Block),
+    )
+    .await
+    .expect_err("blocked");
+    assert_eq!(err, BLOCKED, "{err}");
+    assert!(
+        !tokio::fs::try_exists(&marker).await?,
+        "a blocked command never runs"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_a_rejected_bash_call_never_asks_the_user() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (gate, asked) = gate_answering(vec![Decision::Allow]);
+    let marker = root.path().join("marker");
+    let args = json!({"command": format!("touch {}", marker.display()), "timeout": "soon"});
+    let err = handle_tool_call(
+        ToolPolicy::ReadWrite,
+        SchemaMode::Standard,
+        root.path(),
+        TOOL_BASH,
+        &args.to_string(),
+        &gate,
+    )
+    .await
+    .expect_err("bad timeout");
+    assert!(
+        err.starts_with("Invalid arguments for tool 'bash': timeout"),
+        "{err}"
+    );
+    drop(gate);
+    assert!(asked.await?.is_empty(), "no question asked");
+    assert!(!tokio::fs::try_exists(&marker).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_read_only_refuses_bash_without_asking_the_user() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (gate, asked) = gate_answering(vec![Decision::Allow]);
+    let err = handle_tool_call(
+        ToolPolicy::ReadOnly,
+        SchemaMode::Standard,
+        root.path(),
+        TOOL_BASH,
+        &json!({"command": "echo hi"}).to_string(),
+        &gate,
+    )
+    .await
+    .expect_err("read-only refuses the tool");
+    assert!(
+        err.starts_with("Tool 'bash' is not permitted in this session (read-only mode)"),
+        "{err}"
+    );
+    drop(gate);
+    assert!(asked.await?.is_empty(), "no question asked");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The approval gate itself: the round trip of one question, the stickiness of
+// "allow all this session", and the answers a broken round trip yields.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_gate_yolo_allows_without_asking() {
+    // No channel, no terminal: the mode the `--yolo` flag selects.
+    let gate = ApprovalGate::yolo();
+    assert_eq!(gate.check("ls").await, Decision::Allow);
+}
+
+#[tokio::test]
+async fn test_gate_round_trips_the_answer() -> anyhow::Result<()> {
+    for (answer, expected) in [
+        (Decision::Allow, Decision::Allow),
+        (Decision::AllowSession, Decision::Allow),
+        (Decision::Block, Decision::Block),
+    ] {
+        let (gate, asked) = gate_answering(vec![answer]);
+        let decision = gate.check("git status --short").await;
+        assert_eq!(
+            decision, expected,
+            "{answer:?}: 'allow all this session' answers 'allow' for this command"
+        );
+        drop(gate);
+        assert_eq!(
+            asked.await?,
+            ["git status --short".to_owned()],
+            "the question carries the command text"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_gate_allow_session_stops_the_next_questions() -> anyhow::Result<()> {
+    let (gate, asked) = gate_answering(vec![Decision::AllowSession]);
+    assert_eq!(gate.check("cargo fmt --all").await, Decision::Allow);
+    assert_eq!(gate.check("cargo test").await, Decision::Allow);
+    drop(gate);
+    assert_eq!(
+        asked.await?.len(),
+        1,
+        "the second command runs on the session answer, no second question"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_gate_clones_share_the_session_answer() {
+    // One gate per turn, each over the channel of its own turn and the session
+    // flag every turn shares: the answer given in the first turn holds in the
+    // next, and the second turn sends no question.
+    let (tx, mut rx) = mpsc::channel::<Output>(8);
+    let session = Arc::new(AtomicBool::new(false));
+    let first = ApprovalGate::ask(tx.clone(), session.clone());
+    let second = ApprovalGate::ask(tx, session.clone());
+    let responder = tokio::spawn(async move {
+        while let Some(Output::Approval { reply, .. }) = rx.recv().await {
+            let _ = reply.send(Decision::AllowSession);
+        }
+    });
+
+    assert_eq!(first.check("ls").await, Decision::Allow);
+    assert_eq!(second.check("ls").await, Decision::Allow);
+    assert!(
+        session.load(Ordering::Relaxed),
+        "the grant is in the flag both gates share"
+    );
+    responder.abort();
+}
+
+#[tokio::test]
+async fn test_gate_a_dropped_answer_blocks_the_command() {
+    // The receiver takes the question and closes the reply channel: nobody
+    // answered, so the command does not run.
+    let (tx, mut rx) = mpsc::channel::<Output>(8);
+    let responder = tokio::spawn(async move {
+        while let Some(Output::Approval { reply, .. }) = rx.recv().await {
+            drop(reply);
+        }
+    });
+    let gate = ApprovalGate::ask(tx, Arc::new(AtomicBool::new(false)));
+    assert_eq!(gate.check("ls").await, Decision::Block);
+    drop(gate);
+    let _ = responder.await;
+}
+
+#[tokio::test]
+async fn test_gate_a_missing_renderer_blocks_the_command() {
+    // The receiver is gone: the send fails, the command does not run. This is the
+    // shape of a session with no terminal to answer in.
+    let (tx, rx) = mpsc::channel::<Output>(1);
+    drop(rx);
+    let gate = ApprovalGate::ask(tx, Arc::new(AtomicBool::new(false)));
+    assert_eq!(gate.check("ls").await, Decision::Block);
+}
+
+#[test]
+fn test_decision_from_input() {
+    for input in ["a", "A", " a ", "allow", "y", "YES"] {
+        assert_eq!(Decision::from_input(input), Decision::Allow, "{input}");
+    }
+    for input in ["s", "S", "session"] {
+        assert_eq!(
+            Decision::from_input(input),
+            Decision::AllowSession,
+            "{input}"
+        );
+    }
+    // Empty input and an unknown word are the safe answer: no command.
+    for input in ["", "  \r\n", "b", "block", "n", "no", "allow all"] {
+        assert_eq!(Decision::from_input(input), Decision::Block, "{input}");
+    }
 }

@@ -10,7 +10,8 @@ use clanker::compaction::CompactionSettings;
 use clanker::llamacpp_client::{
     ChatMessage, LlamaCppClient, Model, Object, ReasoningEffort, RequestOptions, Usage,
 };
-use clanker::tools::{SchemaMode, ToolPolicy};
+use clanker::tools::test_support::gate_answering;
+use clanker::tools::{ApprovalGate, ApprovalMode, BLOCKED, Decision, SchemaMode, ToolPolicy};
 use common::{fake_server, fake_status_server, summary_body, usage};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -109,7 +110,7 @@ async fn test_execute_parallel_tool_calls() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx).await?;
+    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
 
     let history = serde_json::to_value(state.lock().await.history().collect::<Vec<_>>())?;
     let roles: Vec<_> = history
@@ -195,7 +196,7 @@ async fn test_execute_stops_on_length() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, _rx) = mpsc::channel(100);
-    let err = execute(state.clone(), &client, tx)
+    let err = execute(state.clone(), &client, tx, ApprovalGate::yolo())
         .await
         .expect_err("cut off");
     assert!(err.to_string().contains("finish_reason: length"), "{err}");
@@ -238,7 +239,7 @@ async fn test_execute_stops_at_max_loop() -> anyhow::Result<()> {
         }
         events
     });
-    let err = execute(state.clone(), &client, tx)
+    let err = execute(state.clone(), &client, tx, ApprovalGate::yolo())
         .await
         .expect_err("max loop");
     assert_eq!(err.to_string(), "Max execute iterations reach, aborting...");
@@ -284,7 +285,7 @@ async fn test_execute_synthesizes_missing_tool_call_id() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx).await?;
+    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
 
     let mut results = Vec::new();
     while let Ok(output) = rx.try_recv() {
@@ -333,7 +334,7 @@ async fn test_execute_ignores_tool_call_delta_without_index() -> anyhow::Result<
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx).await?;
+    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
 
     let mut tool_results = 0;
     while let Ok(output) = rx.try_recv() {
@@ -360,7 +361,7 @@ async fn test_execute_reports_chat_request_failure() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, _rx) = mpsc::channel(100);
-    let err = execute(state.clone(), &client, tx)
+    let err = execute(state.clone(), &client, tx, ApprovalGate::yolo())
         .await
         .expect_err("request failed");
     // The server body has to reach the user, it is the whole explanation.
@@ -385,7 +386,7 @@ async fn test_execute_reports_stream_failure() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, _rx) = mpsc::channel(100);
-    let err = execute(state.clone(), &client, tx)
+    let err = execute(state.clone(), &client, tx, ApprovalGate::yolo())
         .await
         .expect_err("stream failed");
     let msg = format!("{err:#}");
@@ -409,7 +410,7 @@ async fn test_execute_sends_summary_event() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx).await?;
+    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
 
     let mut summaries = Vec::new();
     while let Ok(output) = rx.try_recv() {
@@ -441,7 +442,7 @@ async fn test_execute_without_usage_sends_no_summary() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx).await?;
+    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
 
     let mut summaries = 0;
     while let Ok(output) = rx.try_recv() {
@@ -519,7 +520,7 @@ async fn test_execute_compacts_before_request() -> anyhow::Result<()> {
     .await?;
     let client = LlamaCppClient::new(url.as_str())?;
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx).await?;
+    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
 
     let requests = server.await??;
     assert_eq!(requests[0]["tools"], json!([]));
@@ -734,7 +735,7 @@ async fn test_execute_skips_compaction_when_auto_is_off() -> anyhow::Result<()> 
     let (url, server) = fake_server(vec![reply]).await?;
     let client = LlamaCppClient::new(url.as_str())?;
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx).await?;
+    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
 
     // One request: the summarizer is never called.
     let requests = server.await??;
@@ -879,7 +880,7 @@ async fn test_read_only_request_advertises_read_tools() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadOnly);
     let (tx, _rx) = mpsc::channel(100);
-    execute(state, &client, tx).await?;
+    execute(state, &client, tx, ApprovalGate::yolo()).await?;
 
     let requests = server.await??;
     let names: Vec<_> = requests[0]["tools"]
@@ -913,7 +914,7 @@ async fn test_read_only_refuses_write_tool_calls() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadOnly);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx).await?;
+    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
 
     let mut refused = None;
     while let Ok(output) = rx.try_recv() {
@@ -946,17 +947,29 @@ async fn test_read_only_refuses_write_tool_calls() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_build_system_prompt_per_policy() -> anyhow::Result<()> {
-    let read_only = build_system_prompt(Path::new("/repo"), &[], ToolPolicy::ReadOnly).await?;
+    let read_only = build_system_prompt(
+        Path::new("/repo"),
+        &[],
+        ToolPolicy::ReadOnly,
+        ApprovalMode::Ask,
+    )
+    .await?;
     assert!(read_only.contains("You do not modify files or run commands"));
     assert!(read_only.contains("Read-only mode:"));
-    assert!(!read_only.contains("shell"));
+    assert!(!read_only.contains("bash"));
     assert!(!read_only.contains("edit_file"));
     assert!(!read_only.contains("write_file"));
     assert!(!read_only.contains("executing commands"));
 
-    let read_write = build_system_prompt(Path::new("/repo"), &[], ToolPolicy::ReadWrite).await?;
+    let read_write = build_system_prompt(
+        Path::new("/repo"),
+        &[],
+        ToolPolicy::ReadWrite,
+        ApprovalMode::Ask,
+    )
+    .await?;
     assert!(read_write.contains("executing commands, editing code"));
-    assert!(read_write.contains("- Use shell for file operations"));
+    assert!(read_write.contains("- Use bash for file operations"));
     assert!(read_write.contains("- Use write_file only for new files"));
     assert!(!read_write.contains("Read-only mode"));
     Ok(())
@@ -995,7 +1008,7 @@ async fn test_execute_rejects_invalid_tool_call_args() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx).await?;
+    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
 
     let mut results = Vec::new();
     while let Ok(output) = rx.try_recv() {
@@ -1066,7 +1079,7 @@ async fn test_execute_rejects_unknown_tool_name() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx).await?;
+    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
 
     let mut refused = None;
     while let Ok(output) = rx.try_recv() {
@@ -1084,7 +1097,7 @@ async fn test_execute_rejects_unknown_tool_name() -> anyhow::Result<()> {
     assert!(!success);
     assert_eq!(
         content,
-        "Unknown tool 'drop_table'. Available tools: edit_file, grep, list_dir, read_file, shell, \
+        "Unknown tool 'drop_table'. Available tools: bash, edit_file, grep, list_dir, read_file, \
         write_file"
     );
     server.await??;
@@ -1120,7 +1133,7 @@ async fn test_execute_runs_the_valid_call_next_to_an_invalid_one() -> anyhow::Re
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx).await?;
+    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
 
     let mut results = Vec::new();
     while let Ok(output) = rx.try_recv() {
@@ -1175,7 +1188,7 @@ async fn test_execute_advertises_the_strict_schemas() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state_in(tempdir.path(), ToolPolicy::ReadWrite, SchemaMode::Strict);
     let (tx, _rx) = mpsc::channel(100);
-    execute(state, &client, tx).await?;
+    execute(state, &client, tx, ApprovalGate::yolo()).await?;
 
     let requests = server.await??;
     let tools = advertised_tools(&requests[0]);
@@ -1208,7 +1221,7 @@ async fn test_execute_advertises_the_standard_schemas() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadOnly);
     let (tx, _rx) = mpsc::channel(100);
-    execute(state, &client, tx).await?;
+    execute(state, &client, tx, ApprovalGate::yolo()).await?;
 
     let requests = server.await??;
     let tools = advertised_tools(&requests[0]);
@@ -1228,6 +1241,121 @@ async fn test_execute_advertises_the_standard_schemas() -> anyhow::Result<()> {
         read_file["function"]["parameters"]["required"],
         json!(["path"]),
         "the standard schema keeps the optional fields optional"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_execute_blocked_command_is_a_tool_failure() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let marker = tempdir.path().join("marker");
+    let command = format!("touch {}", marker.display());
+    let args = json!({"command": command}).to_string();
+    let first = sse(&[tool_call("call_bash", "bash", &args), tool_calls_done()]);
+    let second = sse(&[delta(json!({"content": "done"}), None), stop()]);
+    let (url, server) = fake_server(vec![first, second]).await?;
+
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let (gate, asked) = gate_answering(vec![Decision::Block]);
+    let (tx, mut rx) = mpsc::channel(100);
+    execute(state.clone(), &client, tx, gate).await?;
+
+    let mut refused = None;
+    while let Ok(output) = rx.try_recv() {
+        if let Output::ToolResult {
+            name,
+            success,
+            output,
+        } = output
+        {
+            assert_eq!(name, "bash");
+            refused = Some((success, output));
+        }
+    }
+    let (success, content) = refused.expect("tool result");
+    assert!(!success, "the block is a tool failure");
+    assert_eq!(content, BLOCKED, "{content}");
+    assert!(
+        !tokio::fs::try_exists(&marker).await?,
+        "a blocked command never runs"
+    );
+
+    // The tool result is what the next request carries back to the model.
+    let history = serde_json::to_value(state.lock().await.history().collect::<Vec<_>>())?;
+    assert_eq!(
+        history
+            .as_array()
+            .expect("array")
+            .iter()
+            .map(|m| m["role"].as_str().expect("role").to_owned())
+            .collect::<Vec<_>>(),
+        ["system", "user", "assistant", "tool", "assistant"],
+        "one tool result, no second call"
+    );
+    assert_eq!(history[3]["content"], BLOCKED);
+    assert_eq!(asked.await?, [command], "the question the user answered");
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_execute_yolo_gate_runs_the_bash_command() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let marker = tempdir.path().join("marker");
+    let args = json!({"command": format!("touch {}", marker.display())}).to_string();
+    let first = sse(&[tool_call("call_bash", "bash", &args), tool_calls_done()]);
+    let second = sse(&[delta(json!({"content": "done"}), None), stop()]);
+    let (url, server) = fake_server(vec![first, second]).await?;
+
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let (tx, mut rx) = mpsc::channel(100);
+    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
+
+    let mut ran = None;
+    while let Ok(output) = rx.try_recv() {
+        if let Output::ToolResult {
+            name,
+            success,
+            output,
+        } = output
+        {
+            assert_eq!(name, "bash");
+            ran = Some((success, output));
+        }
+    }
+    let (success, _) = ran.expect("tool result");
+    assert!(success);
+    assert!(tokio::fs::try_exists(&marker).await?, "the command ran");
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_build_system_prompt_ask_mode_carries_the_approval_note() -> anyhow::Result<()> {
+    let ask = build_system_prompt(
+        Path::new("/repo"),
+        &[],
+        ToolPolicy::ReadWrite,
+        ApprovalMode::Ask,
+    )
+    .await?;
+    assert!(
+        ask.contains("need the user's approval"),
+        "ask mode tells the model commands are approved: {ask}"
+    );
+
+    let yolo = build_system_prompt(
+        Path::new("/repo"),
+        &[],
+        ToolPolicy::ReadWrite,
+        ApprovalMode::Yolo,
+    )
+    .await?;
+    assert!(
+        !yolo.contains("approval"),
+        "yolo mode has no such line: {yolo}"
     );
     Ok(())
 }

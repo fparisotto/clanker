@@ -5,10 +5,13 @@
 use std::io::{self, IsTerminal, Write};
 
 use serde_json::Value;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc::Receiver;
+use tokio::sync::oneshot;
 use tracing::debug;
 
 use crate::agent::{CompactionReport, LastCall, Output, TokenLedger, TokenReason, TokenRow};
+use crate::tools::{ApprovalMode, Decision, TOOL_BASH};
 
 const RESET: &str = "\x1b[0m";
 const CLEAR_LINE: &str = "\r\x1b[2K";
@@ -30,6 +33,7 @@ pub struct Ui {
     show_reasoning: bool,
     show_summary: bool,
     read_only: bool,
+    approval: ApprovalMode,
 }
 
 impl Ui {
@@ -42,6 +46,7 @@ impl Ui {
             show_reasoning,
             show_summary,
             read_only,
+            approval: ApprovalMode::Ask,
         }
     }
 
@@ -53,11 +58,19 @@ impl Ui {
         self
     }
 
+    /// Override the approval mode, which decides the badge in the chat prompt.
+    #[must_use]
+    pub fn with_approval(mut self, approval: ApprovalMode) -> Self {
+        self.approval = approval;
+        self
+    }
+
     fn paint(&self, style: &str, text: &str) -> String {
         paint(self.ansi, style, text)
     }
 
-    /// The chat prompt line: context usage badge, read-only badge, cursor.
+    /// The chat prompt line: context usage badge, read-only badge, yolo badge,
+    /// cursor.
     pub fn prompt(&self, tokens: usize, window: usize) -> String {
         let percent = (tokens * 100).checked_div(window).unwrap_or(0);
         let usage = format!(
@@ -70,11 +83,16 @@ impl Ui {
             50..80 => YELLOW,
             _ => RED,
         };
-        let badge = if self.read_only {
-            format!("{} ", self.paint(DIM, "read-only"))
-        } else {
-            String::new()
-        };
+        // The badges of the session: what it may write, and whether it asks
+        // before it runs a command. `yolo` is the visible check on `--yolo` and
+        // on `CLANKER_YOLO`.
+        let mut badge = String::new();
+        if self.read_only {
+            badge.push_str(&format!("{} ", self.paint(DIM, "read-only")));
+        }
+        if self.approval == ApprovalMode::Yolo {
+            badge.push_str(&format!("{} ", self.paint(DIM, "yolo")));
+        }
         format!(
             "{} {}{} ",
             self.paint(color, &usage),
@@ -210,6 +228,32 @@ impl Ui {
         self.paint(RED, &format!("✗ {err:#}"))
     }
 
+    /// The approval question of one command. The bash tool is the only tool with
+    /// a question. A multi-line command shows its first line, clipped the way the
+    /// tool lines clip: the full arguments stay in the transcript line above it.
+    pub fn approval_request(&self, command: &str) -> String {
+        let title = clip(command.lines().next().unwrap_or_default(), MAX_TITLE_CHARS);
+        self.paint(YELLOW, &format!("◆ {TOOL_BASH} · {title}"))
+    }
+
+    /// The keys that answer an approval question.
+    pub fn approval_choices(&self) -> String {
+        self.paint(
+            DIM,
+            "  allow once [a] · block [b] · allow all this session [s]",
+        )
+    }
+
+    /// The answer, in the shape of a tool result line.
+    pub fn approval_decision(&self, decision: Decision) -> String {
+        let (style, text) = match decision {
+            Decision::Allow => (GREEN, "  └ allowed"),
+            Decision::AllowSession => (GREEN, "  └ allowed, every command this session"),
+            Decision::Block => (RED, "  └ blocked"),
+        };
+        self.paint(style, text)
+    }
+
     /// One tool call line: marker, tool name, one-line title of the arguments.
     pub fn tool_call(&self, name: &str, args: &str) -> String {
         format!(
@@ -317,16 +361,17 @@ enum Block {
     Tool,
 }
 
-struct Renderer {
+struct Renderer<'a> {
     ui: Ui,
     out: io::Stdout,
+    term: &'a mut Terminal,
     block: Block,
     at_line_start: bool,
     wait: Option<&'static str>,
     last: Option<LastCall>,
 }
 
-impl Renderer {
+impl Renderer<'_> {
     fn write(&mut self, text: &str) -> io::Result<()> {
         if let Some(last) = text.chars().last() {
             self.at_line_start = last == '\n';
@@ -365,7 +410,7 @@ impl Renderer {
         Ok(())
     }
 
-    fn handle(&mut self, output: Output) -> anyhow::Result<()> {
+    async fn handle(&mut self, output: Output) -> anyhow::Result<()> {
         match output {
             Output::MessageToken(text) => {
                 self.begin(Block::Message)?;
@@ -383,6 +428,7 @@ impl Renderer {
                 self.write(&format!("{line}\n"))?;
                 self.set_wait("running")?;
             }
+            Output::Approval { command, reply } => self.answer(&command, reply).await?,
             Output::ToolResult {
                 success, output, ..
             } => {
@@ -423,14 +469,97 @@ impl Renderer {
         self.out.flush()?;
         Ok(())
     }
+
+    /// Ask the user about one command and send the answer back. This renderer is
+    /// the only writer of stdout and the only reader of the terminal while a turn
+    /// runs, so the question cannot interleave with the transcript.
+    async fn answer(
+        &mut self,
+        command: &str,
+        reply: oneshot::Sender<Decision>,
+    ) -> anyhow::Result<()> {
+        self.clear_wait()?;
+        if self.block == Block::None && !self.at_line_start {
+            self.write("\n")?;
+        }
+        self.block = Block::Tool;
+        let question = format!(
+            "{}\n{}\n",
+            self.ui.approval_request(command),
+            self.ui.approval_choices()
+        );
+        self.write(&question)?;
+        self.out.flush()?;
+
+        let decision = match self.term.read_line().await? {
+            Some(line) => Decision::from_input(&line),
+            // End of input: nobody answered, the command does not run.
+            None => Decision::Block,
+        };
+        self.write(&format!("{}\n", self.ui.approval_decision(decision)))?;
+        self.out.flush()?;
+        self.set_wait("waiting for model")?;
+        // A closed reply channel is not an error here: the turn is over, nobody
+        // is waiting for the answer any more.
+        let _ = reply.send(decision);
+        Ok(())
+    }
 }
 
-/// Print agent events until the sender closes. Returns the last model call
-/// seen, `None` when the stream carried none.
-pub async fn render(mut rx: Receiver<Output>, ui: Ui) -> anyhow::Result<Option<LastCall>> {
+/// The terminal input, shared by the chat loop and the renderer so exactly one
+/// reader owns `stdin`: `chat` reads it while no turn runs, the renderer reads it
+/// while the agent waits for an answer.
+pub struct Terminal {
+    lines: Box<dyn AsyncBufRead + Unpin>,
+}
+
+impl Terminal {
+    pub fn new() -> Self {
+        Self {
+            lines: Box::new(BufReader::new(tokio::io::stdin())),
+        }
+    }
+
+    /// A terminal that reads `reader` instead of the keyboard: a test answers the
+    /// approval questions.
+    #[doc(hidden)]
+    pub fn from_reader(reader: impl AsyncBufRead + Unpin + 'static) -> Self {
+        Self {
+            lines: Box::new(reader),
+        }
+    }
+
+    /// One input line, `None` at end of input.
+    pub async fn read_line(&mut self) -> io::Result<Option<String>> {
+        let mut line = String::new();
+        if self.lines.read_line(&mut line).await? == 0 {
+            return Ok(None);
+        }
+        Ok(Some(line))
+    }
+}
+
+impl Default for Terminal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Print agent events until the sender closes. Returns the last model call seen,
+/// `None` when the stream carried none.
+///
+/// An `Output::Approval` event is a question for the user: it is printed, the
+/// answer is read from `term`, the decision goes back to the agent. No timeout: a
+/// question waits as long as the user thinks, and end of input answers `Block`.
+pub async fn render(
+    mut rx: Receiver<Output>,
+    ui: Ui,
+    term: &mut Terminal,
+) -> anyhow::Result<Option<LastCall>> {
     let mut renderer = Renderer {
         ui,
         out: io::stdout(),
+        term,
         block: Block::None,
         at_line_start: true,
         wait: None,
@@ -448,7 +577,7 @@ pub async fn render(mut rx: Receiver<Output>, ui: Ui) -> anyhow::Result<Option<L
                 None => format!("⎯ {} tokens", timings.predicted_n),
             });
         }
-        renderer.handle(output)?;
+        renderer.handle(output).await?;
     }
     renderer.clear_wait()?;
     if !renderer.at_line_start {

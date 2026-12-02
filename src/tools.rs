@@ -1,5 +1,5 @@
-//! The tools the model can call: the schemas advertised to the provider, and
-//! the dispatch that executes the calls.
+//! The tools the model can call: the schemas advertised to the provider, the
+//! approval gate of the bash tool, and the dispatch that executes the calls.
 
 use grep_regex::RegexMatcher;
 use grep_searcher::Searcher;
@@ -15,17 +15,23 @@ use serde::de::DeserializeOwned;
 use serde_json::Map;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::fs::File;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncReadExt;
 use tokio::io::BufReader;
 use tokio::process::Command;
+use tokio::sync::mpsc::Sender;
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 
+use crate::agent::Output;
 use crate::llamacpp_client::{ChatCompletionTool, FunctionTool};
 
 pub const TOOL_READ_FILE: &str = "read_file";
@@ -33,16 +39,21 @@ pub const TOOL_WRITE_FILE: &str = "write_file";
 pub const TOOL_EDIT_FILE: &str = "edit_file";
 pub const TOOL_LIST_DIR: &str = "list_dir";
 pub const TOOL_GREP: &str = "grep";
-pub const TOOL_SHELL: &str = "shell";
+pub const TOOL_BASH: &str = "bash";
 
 const READ_FILE_MAX_BYTES: usize = 50 * 1024;
 const READ_FILE_MAX_LINE_BYTES: usize = 4096;
 const READ_FILE_COUNT_MAX_BYTES: usize = 4 * 1024 * 1024;
 const GREP_MAX_MATCHES: usize = 200;
 const GREP_MAX_LINE_CHARS: usize = 500;
-const SHELL_MAX_OUTPUT_LINES: usize = 500;
-const SHELL_MAX_OUTPUT_BYTES: usize = 30 * 1024;
-pub const SHELL_DEFAULT_TIMEOUT_SECS: u64 = 120;
+const BASH_MAX_OUTPUT_LINES: usize = 500;
+const BASH_MAX_OUTPUT_BYTES: usize = 30 * 1024;
+pub const BASH_DEFAULT_TIMEOUT_SECS: u64 = 120;
+/// The reason there is no bash program: no runnable `/bin/bash` and no runnable
+/// `bash` in `PATH`. `bash_program` reports it, so the startup check of the
+/// binary and a tool call in the middle of a turn name the same cause.
+pub const NO_BASH: &str =
+    "No bash program: install bash, or make it reachable as /bin/bash or in PATH";
 
 /// Tool outcome: content on success, error text on failure. Errors are
 /// strings because the model reads them as the tool result.
@@ -52,7 +63,7 @@ pub type ToolCallResult = Result<String, String>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ToolPolicy {
-    /// All tools, including write_file, edit_file and shell.
+    /// All tools, including write_file, edit_file and bash.
     ReadWrite,
     /// Only read_file, list_dir and grep. Write tools are refused at dispatch.
     ReadOnly,
@@ -93,25 +104,141 @@ impl ToolPolicy {
                 function: edit_file_tool(mode),
             });
             tools.push(ChatCompletionTool::Function {
-                function: shell_tool(mode),
+                function: bash_tool(mode),
             });
         }
         tools
     }
 }
 
+// ---------------------------------------------------------------------------
+// Approval of a bash command
+//
+// A bash command runs with the user's rights, so the tool asks before it runs,
+// unless the session runs in yolo mode. The question goes to the renderer on the
+// agent's own event channel (`Output::Approval`) and the answer comes back on the
+// oneshot the request carries. One channel: the `● bash <command>` line is
+// printed before the question by construction. There is no timeout: the command
+// runs when the user has answered.
+// ---------------------------------------------------------------------------
+
+/// Who decides that a `bash` command runs. `--yolo` and `CLANKER_YOLO` select
+/// `Yolo`, every other session starts in `Ask`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalMode {
+    /// Every `bash` call is shown to the user and waits for an answer.
+    Ask,
+    /// `bash` calls run without a question.
+    Yolo,
+}
+
+/// The user's answer to one command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// Run this command.
+    Allow,
+    /// Run this command, and stop asking for the rest of the session.
+    AllowSession,
+    /// Do not run it.
+    Block,
+}
+
+impl Decision {
+    /// The answer of one terminal line. `a`/`y` allow once, `s` allows the whole
+    /// session, `b`/`n` block. Empty input and an unknown word block: the safe
+    /// default is the one that does not run the command. Case-insensitive, and
+    /// surrounding whitespace ignored, so a trailing `\r` from a terminal in an
+    /// odd line-ending mode does not turn an allow into a block.
+    pub fn from_input(input: &str) -> Self {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "a" | "allow" | "y" | "yes" => Self::Allow,
+            "s" | "session" => Self::AllowSession,
+            _ => Self::Block,
+        }
+    }
+}
+
+/// The gate a `bash` command passes through. `Clone`, and the `session` flag of
+/// every clone is the same `Arc`: a chat session creates it once, above its turn
+/// loop, so "allow all this session" outlives the turn that granted it.
+///
+/// Not part of `AgentState`: a sender is not session data a dumped session can
+/// restore.
+#[derive(Debug, Clone, Default)]
+pub struct ApprovalGate {
+    /// The event channel the questions go to. `None`: yolo, nobody is asked.
+    events: Option<Sender<Output>>,
+    /// The `AllowSession` grant of the session.
+    session: Arc<AtomicBool>,
+}
+
+impl ApprovalGate {
+    /// The gate of an ask session. `events` is the event channel of one turn,
+    /// `session` is the flag every turn of the session shares.
+    pub fn ask(events: Sender<Output>, session: Arc<AtomicBool>) -> Self {
+        Self {
+            events: Some(events),
+            session,
+        }
+    }
+
+    /// The gate of a yolo session: every command runs, no question.
+    pub fn yolo() -> Self {
+        Self::default()
+    }
+
+    /// Ask the user about `command` and wait for the answer. Yolo and a command
+    /// covered by an earlier `AllowSession` answer `Allow` without a request, a
+    /// request nobody answers answers `Block`.
+    pub async fn check(&self, command: &str) -> Decision {
+        let Some(events) = &self.events else {
+            return Decision::Allow;
+        };
+        if self.session.load(Ordering::Relaxed) {
+            return Decision::Allow;
+        }
+        let (reply, answer) = oneshot::channel();
+        // No renderer: nobody can answer, so the command does not run.
+        if events
+            .send(Output::Approval {
+                command: command.to_owned(),
+                reply,
+            })
+            .await
+            .is_err()
+        {
+            return Decision::Block;
+        }
+        match answer.await {
+            Ok(Decision::AllowSession) => {
+                self.session.store(true, Ordering::Relaxed);
+                Decision::Allow
+            }
+            Ok(decision) => decision,
+            Err(_) => Decision::Block,
+        }
+    }
+}
+
+/// The tool result the model reads when the user blocks a command.
+pub const BLOCKED: &str = "Command blocked by the user. The command did not run. \
+    Do not retry it, report it to the user and ask what to do.";
+
 /// Execute one tool call: refuse tools outside the policy, check the JSON
-/// arguments against the schema advertised for the tool, dispatch.
+/// arguments against the schema advertised for the tool, ask the approval
+/// question a `bash` call carries, dispatch.
 ///
 /// A schema failure is an error the model reads as the tool result, so it can
 /// resend a well shaped call in the same turn. The tool never runs on a
-/// rejected call.
+/// rejected call, and a `bash` call never asks the user before its arguments
+/// pass validation.
 pub async fn handle_tool_call(
     policy: ToolPolicy,
     mode: SchemaMode,
     root_dir: &Path,
     name: &str,
     raw_args: &str,
+    gate: &ApprovalGate,
 ) -> ToolCallResult {
     let schemas = mode.schemas_for(policy);
     let Some(schema) = schemas.get(name) else {
@@ -131,7 +258,16 @@ pub async fn handle_tool_call(
         TOOL_LIST_DIR => tool_call_list_dir(&parse_args(name, args)?).await,
         TOOL_READ_FILE => tool_call_read_file(&parse_args(name, args)?).await,
         TOOL_EDIT_FILE => tool_call_edit_file(root_dir, &parse_args(name, args)?).await,
-        TOOL_SHELL => tool_call_shell(&parse_args(name, args)?).await,
+        TOOL_BASH => {
+            let args: BashArgs = parse_args(name, args)?;
+            // The question sits between validation and execution: a read-only
+            // session refuses the call above without asking, and a malformed
+            // call never reaches the user.
+            if gate.check(&args.command).await == Decision::Block {
+                return Err(BLOCKED.to_owned());
+            }
+            tool_call_bash(&args).await
+        }
         _ => Err(unknown_tool(name, schemas)),
     }
 }
@@ -149,7 +285,7 @@ where
 
 /// The tools only the read-write policy advertises. A read-only session refuses
 /// these by name; every other name is one the model invented.
-const WRITE_ONLY_TOOLS: &[&str] = &[TOOL_WRITE_FILE, TOOL_EDIT_FILE, TOOL_SHELL];
+const WRITE_ONLY_TOOLS: &[&str] = &[TOOL_WRITE_FILE, TOOL_EDIT_FILE, TOOL_BASH];
 
 /// The refusal for a tool name this policy does not advertise. A write tool the
 /// policy gates gets the read-only refusal. A name no policy advertises is not a
@@ -885,13 +1021,13 @@ struct GrepArgs {
     regex: String,
 }
 
-/// The `shell` arguments. Public, with public fields, so the integration tests
+/// The `bash` arguments. Public, with public fields, so the integration tests
 /// can read what the dispatch deserialized, see `test_support`.
 #[doc(hidden)]
 #[derive(Debug, JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ShellArgs {
-    /// Shell command to execute
+pub struct BashArgs {
+    /// Command to run with bash
     pub command: String,
     /// Timeout in seconds (optional, default 120)
     #[serde(default, deserialize_with = "optional_u64_lenient")]
@@ -982,17 +1118,14 @@ fn grep_tool(mode: SchemaMode) -> FunctionTool {
     }
 }
 
-fn shell_tool(mode: SchemaMode) -> FunctionTool {
+fn bash_tool(mode: SchemaMode) -> FunctionTool {
     FunctionTool {
-        name: TOOL_SHELL.to_owned(),
+        name: TOOL_BASH.to_owned(),
         description: format!(
-            "Execute a shell command in the current working directory with the user's shell ($SHELL), or 'sh' \
-            when SHELL is not set. Returns the exit status, stdout and stderr. Each of stdout and stderr is \
-            truncated to its last {SHELL_MAX_OUTPUT_LINES} lines or {} KiB, whichever is smaller. The command is \
-            killed after {SHELL_DEFAULT_TIMEOUT_SECS} seconds unless 'timeout' sets another limit.",
-            SHELL_MAX_OUTPUT_BYTES / 1024
+            "Execute a command in the current working directory with `bash -c`. Returns the exit status, stdout and stderr. Each of stdout and stderr is truncated to its last {BASH_MAX_OUTPUT_LINES} lines or {} KiB, whichever is smaller. The command is killed after {BASH_DEFAULT_TIMEOUT_SECS} seconds unless 'timeout' sets another limit.",
+            BASH_MAX_OUTPUT_BYTES / 1024
         ),
-        parameters: Some(tool_schema::<ShellArgs>(mode)),
+        parameters: Some(tool_schema::<BashArgs>(mode)),
         strict: mode.strict_flag(),
     }
 }
@@ -1051,11 +1184,53 @@ pub fn keep_tail(text: &str, max_lines: usize, max_bytes: usize) -> String {
     )
 }
 
-async fn tool_call_shell(args: &ShellArgs) -> ToolCallResult {
+/// The program the tool runs, looked up in a stated order: `/bin/bash` when it
+/// is a runnable file, otherwise the first runnable `bash` in `PATH`, which is
+/// the lookup `/usr/bin/env bash` performs. `None` when neither exists.
+///
+/// Both lookups are needed: `Command::new("bash")` misses a plain `/bin/bash`,
+/// and `Command::new("/bin/bash")` breaks on the hosts that keep bash in a store
+/// path. The result is always an absolute path. Public for the test that pins the
+/// order, reachable through `test_support`.
+pub fn resolve_bash() -> Option<PathBuf> {
+    if is_executable(Path::new("/bin/bash")) {
+        return Some(PathBuf::from("/bin/bash"));
+    }
+    std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("bash"))
+            .find(|candidate| is_executable(candidate))
+    })
+}
+
+/// A file with an executable bit set. `metadata` follows a symlink, so a
+/// `/bin/bash` pointing into a store counts. Public for the test that pins the
+/// rule, reachable through `test_support`.
+pub fn is_executable(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// The bash program of the process, resolved once, the way this file resolves
+/// the schemas (see `SCHEMAS`). A command the model runs cannot change which
+/// program later commands use: the choice is already made, and a child process
+/// cannot edit the environment of its parent.
+static BASH: LazyLock<Option<PathBuf>> = LazyLock::new(resolve_bash);
+
+/// The bash program of this process, `None` when the host has none. The binary
+/// calls it at startup, so a normal session never reaches the `NO_BASH` arm of
+/// `tool_call_bash`.
+pub fn bash_program() -> Option<PathBuf> {
+    BASH.clone()
+}
+
+async fn tool_call_bash(args: &BashArgs) -> ToolCallResult {
     let command = args.command.as_str();
     let limit = args.timeout;
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string());
-    let child = Command::new(shell)
+    let Some(bash) = BASH.as_ref() else {
+        return Err(NO_BASH.to_owned());
+    };
+    let child = Command::new(bash)
         .arg("-c")
         .arg(command)
         .stdout(Stdio::piped())
@@ -1065,19 +1240,19 @@ async fn tool_call_shell(args: &ShellArgs) -> ToolCallResult {
         .spawn()
         .map_err(|err| format!("Failed to spawn command, error: {err}"))?;
 
-    let duration = Duration::from_secs(limit.unwrap_or(SHELL_DEFAULT_TIMEOUT_SECS));
+    let duration = Duration::from_secs(limit.unwrap_or(BASH_DEFAULT_TIMEOUT_SECS));
 
     match timeout(duration, child.wait_with_output()).await {
         Ok(Ok(output)) => {
             let stdout = keep_tail(
                 &String::from_utf8_lossy(&output.stdout),
-                SHELL_MAX_OUTPUT_LINES,
-                SHELL_MAX_OUTPUT_BYTES,
+                BASH_MAX_OUTPUT_LINES,
+                BASH_MAX_OUTPUT_BYTES,
             );
             let stderr = keep_tail(
                 &String::from_utf8_lossy(&output.stderr),
-                SHELL_MAX_OUTPUT_LINES,
-                SHELL_MAX_OUTPUT_BYTES,
+                BASH_MAX_OUTPUT_LINES,
+                BASH_MAX_OUTPUT_BYTES,
             );
             if output.status.success() {
                 Ok(format!(
@@ -1515,5 +1690,37 @@ async fn tool_call_edit_file(root_dir: &Path, args: &EditFileArgs) -> ToolCallRe
 
 #[doc(hidden)]
 pub mod test_support {
-    pub use super::{ReadFileArgs, ShellArgs, WriteFileArgs, check_advertised_schema, keep_tail};
+    use tokio::sync::mpsc;
+    use tokio::task::JoinHandle;
+
+    use super::{ApprovalGate, Decision};
+    use crate::agent::Output;
+
+    pub use super::{
+        BashArgs, NO_BASH, ReadFileArgs, WriteFileArgs, bash_program, check_advertised_schema,
+        is_executable, keep_tail, resolve_bash,
+    };
+
+    /// A gate whose answers come from `answers`, in order, with no terminal
+    /// involved. An exhausted list answers `Block`.
+    ///
+    /// The handle resolves to the commands the gate asked, in order, once every
+    /// clone of the gate is dropped: a test that drops the gate it was given can
+    /// `await` it to learn what was asked.
+    pub fn gate_answering(answers: Vec<Decision>) -> (ApprovalGate, JoinHandle<Vec<String>>) {
+        let (tx, mut rx) = mpsc::channel(8);
+        let handle = tokio::spawn(async move {
+            let mut answers = std::collections::VecDeque::from(answers);
+            let mut asked = Vec::new();
+            while let Some(output) = rx.recv().await {
+                if let Output::Approval { command, reply } = output {
+                    let answer = answers.pop_front().unwrap_or(Decision::Block);
+                    let _ = reply.send(answer);
+                    asked.push(command);
+                }
+            }
+            asked
+        });
+        (ApprovalGate::ask(tx, Default::default()), handle)
+    }
 }

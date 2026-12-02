@@ -47,6 +47,11 @@ pub struct Options {
     #[arg(long, default_value = "false", env = "CLANKER_TOOL_STRICT")]
     pub tool_strict: bool,
 
+    /// Run bash commands without asking the user first. Off by default: a
+    /// session that does not ask for it asks the user about every command.
+    #[arg(long, default_value = "false", env = "CLANKER_YOLO")]
+    pub yolo: bool,
+
     #[command(flatten)]
     pub request: RequestOptions,
 }

@@ -16,10 +16,13 @@ use crate::llamacpp_client::{
     ChatCompletionTool, ChatMessage, ChatRequest, LlamaCppClient, Model, RequestOptions,
     StreamOptions, Timings, Usage,
 };
-use crate::tools::{SchemaMode, ToolPolicy, handle_tool_call};
+use crate::tools::{
+    ApprovalGate, ApprovalMode, Decision, SchemaMode, ToolPolicy, handle_tool_call,
+};
 
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::Sender;
+use tokio::sync::oneshot;
 use tokio_stream::StreamExt;
 use tracing::debug;
 
@@ -56,15 +59,20 @@ const BASE_GUIDELINES: &str = "\
 - Show file paths clearly when working with files";
 
 const WRITE_GUIDELINES: &str = "\
-- Use shell for file operations like ls, rg, find
+- Use bash for file operations like ls, rg, find
 - Use edit_file for precise changes (edits[].oldText must match exactly)
 - When changing multiple separate locations in one file, use one edit call with multiple entries in edits[] instead of multiple edit calls
 - Each edits[].oldText is matched against the original file, not after earlier edits are applied. Do not emit overlapping or nested edits. Merge nearby changes into one edit.
 - Keep edits[].oldText as small as possible while still being unique in the file. Do not pad with large unchanged regions.
 - Use write_file only for new files or complete rewrites.";
 
-/// Events of one turn, streamed from the agent to the UI renderer.
-#[derive(Debug, Clone)]
+/// The ask-mode note of the write guidelines: the model must know a command can
+/// be refused before it runs, so it reports a block instead of retrying it.
+const BASH_ASK_NOTE: &str = "\
+- Bash commands need the user's approval before they run. The user can block a command, and a blocked command is reported as a tool failure. Do not retry a blocked command, report it and ask the user what to do.";
+
+/// Events of one turn, streamed from the agent to the UI renderer. Not `Clone`:
+/// the approval event carries a `oneshot::Sender`.
 pub enum Output {
     MessageToken(String),
     ReasoningToken(String),
@@ -76,6 +84,13 @@ pub enum Output {
         name: String,
         success: bool,
         output: String,
+    },
+    /// A `bash` command the user has to allow or block. The renderer prints the
+    /// question, reads the answer from the terminal, sends the decision back on
+    /// `reply`, and the agent task resumes.
+    Approval {
+        command: String,
+        reply: oneshot::Sender<Decision>,
     },
     Summary(LastCall),
     CompactionStart {
@@ -357,6 +372,7 @@ pub async fn build_system_prompt(
     cwd: &Path,
     context_files: &[PathBuf],
     policy: ToolPolicy,
+    approval: ApprovalMode,
 ) -> anyhow::Result<String> {
     let mut tools = String::new();
     // The tool list is the same in every schema mode: names and descriptions do
@@ -384,12 +400,15 @@ pub async fn build_system_prompt(
     } else {
         "".to_owned()
     };
+    // The ask-mode note goes in the guidelines, not in the tool description: the
+    // description is the same in every approval mode, so the schema index stays
+    // two-dimensional.
+    let write_guidelines = match approval {
+        ApprovalMode::Ask => format!("{BASE_GUIDELINES}\n{WRITE_GUIDELINES}\n{BASH_ASK_NOTE}"),
+        ApprovalMode::Yolo => format!("{BASE_GUIDELINES}\n{WRITE_GUIDELINES}"),
+    };
     let (role, mode_note, guidelines) = match policy {
-        ToolPolicy::ReadWrite => (
-            ROLE_READ_WRITE,
-            "",
-            format!("{BASE_GUIDELINES}\n{WRITE_GUIDELINES}"),
-        ),
+        ToolPolicy::ReadWrite => (ROLE_READ_WRITE, "", write_guidelines),
         ToolPolicy::ReadOnly => (ROLE_READ_ONLY, READ_ONLY_NOTE, BASE_GUIDELINES.to_owned()),
     };
     let system_prompt = SYSTEM_PROMPT
@@ -432,6 +451,7 @@ pub async fn execute(
     state: Arc<Mutex<AgentState>>,
     client: &LlamaCppClient,
     event_sender: Sender<Output>,
+    gate: ApprovalGate,
 ) -> anyhow::Result<()> {
     const MAX_EXECUTE_LOOP: u32 = 200;
 
@@ -513,7 +533,8 @@ pub async fn execute(
                 .await?;
 
             let (success, content) =
-                match handle_tool_call(policy, schema_mode, &root_dir, name, raw_args).await {
+                match handle_tool_call(policy, schema_mode, &root_dir, name, raw_args, &gate).await
+                {
                     Ok(content) => (true, content),
                     Err(err) => (false, err),
                 };

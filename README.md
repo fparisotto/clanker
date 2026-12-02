@@ -2,7 +2,7 @@
 
 A self-bootstrapping coding harness with local AI only, inspired by [Pi](https://pi.dev).
 
-`clanker` is a coding agent: one Rust binary that drives a local OpenAI-compatible inference server, advertises a small set of file and shell tools to the model, and lets it read, edit and run code in your repository. The repository also carries the containers and recipes to download, serve and benchmark the models themselves, so `clanker` builds and runs the AI it works with. No cloud API, no telemetry: everything runs on your machine.
+`clanker` is a coding agent: one Rust binary that drives a local OpenAI-compatible inference server, advertises a small set of file and bash tools to the model, and lets it read, edit and run code in your repository. The repository also carries the containers and recipes to download, serve and benchmark the models themselves, so `clanker` builds and runs the AI it works with. No cloud API, no telemetry: everything runs on your machine.
 
 ## Quick start
 
@@ -43,6 +43,7 @@ clanker [OPTIONS] <COMMAND>
 | `--no-auto-compact` | off | Never compact automatically; use `/compact`. |
 | `--read-only` | env `CLANKER_READ_ONLY`, off | Only the read tools are permitted. |
 | `--tool-strict` | env `CLANKER_TOOL_STRICT`, off | Advertise the strict tool schemas, `strict: true` on every tool. |
+| `--yolo` | env `CLANKER_YOLO`, off | Run bash commands without asking. Off means: ask for every command. |
 | `--temperature` `--top-p` `--top-k` `--min-p` `--seed` `--max-tokens` | server default | Sampling, sent only when set. |
 | `--reasoning-effort` | server default | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
 
@@ -57,10 +58,10 @@ clanker [OPTIONS] <COMMAND>
 | --- | --- |
 | `RUST_LOG` | tracing filter, default `info`. |
 | `NO_COLOR` | disable ANSI colors. |
-| `SHELL` | shell used by the `shell` tool, default `sh`. |
 | `CLANKER_API_KEY` | default for `--api-key`. |
 | `CLANKER_READ_ONLY` | default for `--read-only`. |
 | `CLANKER_TOOL_STRICT` | default for `--tool-strict`. |
+| `CLANKER_YOLO` | default for `--yolo`. |
 
 ## Tools
 
@@ -71,9 +72,26 @@ clanker [OPTIONS] <COMMAND>
 | `grep` | read | Regex over a glob, at most 200 matching lines. |
 | `write_file` | write | Create or overwrite, parent directories created. |
 | `edit_file` | write | Exact, non-overlapping text replacements. |
-| `shell` | write | `$SHELL -c`, 120 s default timeout, keeps the output tail. |
+| `bash` | write | `bash -c`, 120 s default timeout, keeps the output tail. Needs the user's approval, see below. |
 
-`write_file` and `edit_file` refuse paths outside the working directory. The read tools have no path restriction, so the model can read dependency sources outside the repository. `shell` runs with your user rights: there is no confirmation step yet. `--read-only` advertises only the read tools and refuses the others at dispatch.
+`write_file` and `edit_file` refuse paths outside the working directory. The read tools have no path restriction, so the model can read dependency sources outside the repository. `--read-only` advertises only the read tools and refuses the others at dispatch.
+
+### Command approval
+
+A bash command runs with your user rights, so the tool asks before it runs. The session prints the program it resolved at startup, the same lookup `/usr/bin/env bash` does: `/bin/bash` first, then `PATH`.
+
+```
+bash · /bin/bash
+● bash cargo test --all
+◆ bash · cargo test --all
+  allow once [a] · block [b] · allow all this session [s]
+  └ allowed
+  └ ok · 42 lines
+```
+
+One letter, Enter. `a` runs the command, `b` does not, `s` runs it and stops asking for the rest of the session. An empty line or an unknown word blocks. A blocked command never runs, and the model reads it as a tool failure with the instruction to report it and not retry it. The question has no timeout: the turn waits as long as you think.
+
+`--yolo` (env `CLANKER_YOLO`) skips the questions and runs every command. `prompt` with no terminal to read an answer from refuses to start when it can run commands: pass `--read-only` (no bash tool, nothing to ask), pass `--yolo`, or run `clanker chat`.
 
 An `AGENTS.md` in the working directory is injected into the system prompt as project instructions.
 
@@ -94,7 +112,7 @@ Context size is measured from the server-reported prompt size. When it passes `c
 | `src/main.rs` | CLI: arguments, commands, chat loop. |
 | `src/agent.rs` | Agent loop, system prompt, session state, token ledger. |
 | `src/llamacpp_client.rs` | HTTP/SSE client for the provider. |
-| `src/tools.rs` | Tool schemas and dispatch. |
+| `src/tools.rs` | Tool schemas, the approval gate of the bash tool, dispatch. |
 | `src/compaction.rs` | History summarization. |
 | `src/ui.rs` | Terminal renderer. |
 | `engines/` | Engine containers, model recipes, benchmarks. |
