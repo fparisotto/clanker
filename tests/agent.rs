@@ -1,17 +1,22 @@
 mod common;
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use clanker::agent::{
-    AgentState, Output, TokenLedger, TokenReason, TokenRow, build_system_prompt, compact, execute,
+    AgentState, Interrupt, Output, TokenLedger, TokenReason, TokenRow, build_system_prompt,
+    compact, execute,
 };
 use clanker::compaction::CompactionSettings;
 use clanker::llamacpp_client::{
     ChatMessage, LlamaCppClient, Model, Object, ReasoningEffort, RequestOptions, Usage,
 };
 use clanker::tools::test_support::gate_answering;
-use clanker::tools::{ApprovalGate, ApprovalMode, BLOCKED, Decision, SchemaMode, ToolPolicy};
+use clanker::tools::{
+    ApprovalGate, ApprovalMode, BLOCKED, Decision, INTERRUPTED, SchemaMode, ToolPolicy,
+};
 use common::{fake_server, fake_status_server, summary_body, usage};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -977,8 +982,14 @@ async fn test_build_system_prompt_per_policy() -> anyhow::Result<()> {
 
 /// One tool call in a streamed response, as the server sends it.
 fn tool_call(id: &str, name: &str, args: &str) -> Value {
+    tool_call_at(0, id, name, args)
+}
+
+/// A tool call at a given `index`: two calls of one response are distinguished
+/// by their index, which is how the client accumulates them.
+fn tool_call_at(index: u64, id: &str, name: &str, args: &str) -> Value {
     delta(
-        json!({"tool_calls": [{"index": 0, "id": id, "type": "function",
+        json!({"tool_calls": [{"index": index, "id": id, "type": "function",
                 "function": {"name": name, "arguments": args}}]}),
         None,
     )
@@ -1356,6 +1367,259 @@ async fn test_build_system_prompt_ask_mode_carries_the_approval_note() -> anyhow
     assert!(
         !yolo.contains("approval"),
         "yolo mode has no such line: {yolo}"
+    );
+    Ok(())
+}
+
+/// The invariant a chat template enforces: every tool call of the history has a
+/// tool message answering it.
+fn unanswered(messages: &[ChatMessage]) -> Vec<String> {
+    let answered: HashSet<&str> = messages
+        .iter()
+        .filter_map(|message| message.tool_call_id.as_deref())
+        .collect();
+    messages
+        .iter()
+        .filter_map(|message| message.tool_calls.as_ref())
+        .flatten()
+        .filter_map(|call| call.id.as_deref())
+        .filter(|id| !answered.contains(*id))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The roles of a history, the way the other tests read it.
+fn roles(messages: &[ChatMessage]) -> anyhow::Result<Vec<String>> {
+    Ok(serde_json::to_value(messages)?
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|message| message["role"].as_str().expect("role").to_owned())
+        .collect())
+}
+
+#[test]
+fn test_fill_unanswered_tool_calls_answers_only_the_missing_one() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    {
+        let mut state = state.blocking_lock();
+        state.push_message(ChatMessage::assistant_response(
+            "working",
+            None,
+            [
+                ("call_a", "read_file", "{\"path\":\"a.txt\"}"),
+                ("call_b", "read_file", "{\"path\":\"b.txt\"}"),
+            ],
+        ));
+        state.push_message(ChatMessage::tool_answer("call_a", "alpha"));
+    }
+
+    assert_eq!(
+        state
+            .blocking_lock()
+            .fill_unanswered_tool_calls(INTERRUPTED),
+        1,
+        "one of the two calls has no answer"
+    );
+    let guard = state.blocking_lock();
+    let history = guard.history().cloned().collect::<Vec<_>>();
+    drop(guard);
+    assert_eq!(
+        roles(&history)?,
+        ["system", "user", "assistant", "tool", "tool"]
+    );
+    assert_eq!(
+        history[3].content, "alpha",
+        "the answer of the call that ran"
+    );
+    assert_eq!(history[4].tool_call_id.as_deref(), Some("call_b"));
+    assert_eq!(history[4].content, INTERRUPTED);
+    assert_eq!(
+        state
+            .blocking_lock()
+            .fill_unanswered_tool_calls(INTERRUPTED),
+        0,
+        "a second pass answers nothing"
+    );
+    Ok(())
+}
+
+/// The turn Ctrl-C cuts off: the assistant message and its tool calls are already
+/// in the history, the answers of the calls that never ran are not. `run_turn`
+/// closes the event channel, cuts the agent task loose, then writes the missing
+/// answers. This is that sequence, and the history it must leave.
+#[tokio::test]
+async fn test_interrupt_cut_turn_leaves_no_unanswered_tool_call() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let never = tempdir.path().join("never.txt");
+    let body = sse(&[
+        tool_call_at(
+            0,
+            "call_sleep",
+            "bash",
+            &json!({"command": "sleep 20"}).to_string(),
+        ),
+        tool_call_at(
+            1,
+            "call_write",
+            "write_file",
+            &json!({"path": never, "content": "x"}).to_string(),
+        ),
+        tool_calls_done(),
+    ]);
+    // One response only: the turn has nothing to continue with, which is the
+    // point of cutting it off.
+    let (url, _server) = fake_server(vec![body]).await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+
+    let interrupt = Interrupt::new();
+    let (tx, mut rx) = mpsc::channel(100);
+    let task = tokio::spawn({
+        let client = client.clone();
+        let state = state.clone();
+        async move { execute(state, &client, tx, ApprovalGate::yolo()).await }
+    });
+
+    let start = Instant::now();
+    // The first event is the `bash` tool call line, printed before the command
+    // runs, so the cut lands while the command is running and the second call is
+    // still queued.
+    assert!(rx.recv().await.is_some(), "the tool call is announced");
+    interrupt.trigger();
+    drop(rx);
+    task.abort();
+
+    let filled = state.lock().await.fill_unanswered_tool_calls(INTERRUPTED);
+    let guard = state.lock().await;
+    let history = guard.history().cloned().collect::<Vec<_>>();
+    drop(guard);
+    assert_eq!(
+        filled, 2,
+        "the running command and the queued call never ran"
+    );
+    assert!(
+        unanswered(&history).is_empty(),
+        "a cut turn has to stay a history the template accepts: {history:?}"
+    );
+    assert!(
+        history
+            .iter()
+            .all(|message| message.content != INTERRUPTED || message.tool_call_id.is_some()),
+        "an interruption is always a tool answer"
+    );
+    assert!(
+        !tokio::fs::try_exists(&never).await?,
+        "the queued call never runs after the cut"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "the turn ended with the key, not with the command: {:?}",
+        start.elapsed()
+    );
+    Ok(())
+}
+
+/// The cut is a race with the tool loop: a fast turn can answer every call before
+/// its next send fails. Whatever the interleaving, the history `run_turn` leaves
+/// is one a chat template accepts.
+#[tokio::test]
+async fn test_cut_turn_history_keeps_every_tool_call_answered() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let a = tempdir.path().join("a.txt");
+    let b = tempdir.path().join("b.txt");
+    tokio::fs::write(&a, "alpha").await?;
+    tokio::fs::write(&b, "bravo").await?;
+
+    let body = sse(&[
+        tool_call_at(0, "call_a", "read_file", &json!({"path": a}).to_string()),
+        tool_call_at(1, "call_b", "read_file", &json!({"path": b}).to_string()),
+        tool_calls_done(),
+    ]);
+    let (url, _server) = fake_server(vec![body]).await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+
+    let interrupt = Interrupt::new();
+    let (tx, mut rx) = mpsc::channel(100);
+    let task = tokio::spawn({
+        let client = client.clone();
+        let state = state.clone();
+        async move { execute(state, &client, tx, ApprovalGate::yolo()).await }
+    });
+
+    assert!(rx.recv().await.is_some(), "the turn ran");
+    interrupt.trigger();
+    drop(rx);
+    task.abort();
+
+    state.lock().await.fill_unanswered_tool_calls(INTERRUPTED);
+    let guard = state.lock().await;
+    let history = guard.history().cloned().collect::<Vec<_>>();
+    drop(guard);
+    assert!(
+        unanswered(&history).is_empty(),
+        "every tool call has its answer: {history:?}"
+    );
+    let roles = roles(&history)?;
+    assert_eq!(&roles[..3], ["system", "user", "assistant"], "one turn");
+    assert!(
+        roles[3..].iter().all(|role| role == "tool"),
+        "tool answers only: {roles:?}"
+    );
+    Ok(())
+}
+
+/// A command that is running when the user presses Ctrl-C dies with the turn: the
+/// tool future is dropped, `kill_on_drop` kills the child, so the turn ends at
+/// once instead of when the command decides to.
+#[tokio::test]
+async fn test_interrupt_kills_the_running_command() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let body = sse(&[
+        tool_call(
+            "call_sleep",
+            "bash",
+            &json!({"command": "sleep 30"}).to_string(),
+        ),
+        tool_calls_done(),
+    ]);
+    let (url, _server) = fake_server(vec![body]).await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+
+    let interrupt = Interrupt::new();
+    let (tx, mut rx) = mpsc::channel(100);
+    let task = tokio::spawn({
+        let client = client.clone();
+        let state = state.clone();
+        async move { execute(state, &client, tx, ApprovalGate::yolo()).await }
+    });
+
+    let start = Instant::now();
+    // The `bash` tool call line is the event the command runs behind.
+    assert!(rx.recv().await.is_some(), "the tool call is announced");
+    interrupt.trigger();
+    drop(rx);
+    task.abort();
+
+    let filled = state.lock().await.fill_unanswered_tool_calls(INTERRUPTED);
+    let guard = state.lock().await;
+    let history = guard.history().cloned().collect::<Vec<_>>();
+    drop(guard);
+    assert_eq!(filled, 1, "the sleep call never ran");
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "the turn ended with the key, not with the command: {:?}",
+        start.elapsed()
+    );
+    assert!(
+        history.iter().any(
+            |message| message.tool_call_id.as_deref() == Some("call_sleep")
+                && message.content == INTERRUPTED
+        ),
+        "the sleep call is answered as interrupted"
     );
     Ok(())
 }

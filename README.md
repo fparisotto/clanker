@@ -14,6 +14,9 @@ just serve-llama-daisyrose   # serve a model on port 8100
 just chat --show-reasoning   # interactive session against it
 ```
 
+A chat session needs a terminal: the model answers as it streams, one letter and Enter
+answers a command question, Ctrl-C stops a turn that is running.
+
 ## CLI
 
 ```
@@ -89,13 +92,33 @@ bash · /bin/bash
   └ ok · 42 lines
 ```
 
-One letter, Enter. `a` runs the command, `b` does not, `s` runs it and stops asking for the rest of the session. An empty line or an unknown word blocks. A blocked command never runs, and the model reads it as a tool failure with the instruction to report it and not retry it. The question has no timeout: the turn waits as long as you think.
+One letter, Enter. `a` runs the command, `b` does not, `s` runs it and stops asking for the rest of the session. An empty line or an unknown word blocks. A blocked command never runs, and the model reads it as a tool failure with the instruction to report it and not retry it. The question has no timeout: the turn waits as long as you think. Ctrl-C answers a waiting question as a block.
 
 `--yolo` (env `CLANKER_YOLO`) skips the questions and runs every command. `prompt` with no terminal to read an answer from refuses to start when it can run commands: pass `--read-only` (no bash tool, nothing to ask), pass `--yolo`, or run `clanker chat`.
 
 An `AGENTS.md` in the working directory is injected into the system prompt as project instructions.
 
 The arguments of a tool call are checked against the schema the tool advertised, before the tool runs. A missing property, a typo in a name, a number in the wrong place gets an answer naming the property path and the shape to resend, and the tool does not run. `--tool-strict` sends the schemas in the shape grammar-constrained decoding asks for: every property required, the optional ones written as nullable, `strict: true` on the tool. A server that builds a grammar from such a schema generates calls that fit it. Turn it on only for a server you measured against it: the check above is the net for the rest.
+
+### Interrupting a turn
+
+Ctrl-C stops the turn that is running. The transcript stops where it is, `◆ interrupted by
+the user` prints, and the chat prompt comes back: clanker is not killed, the session keeps
+its history.
+
+A turn is the stream of one model call and the tool calls it asks for. Ctrl-C stops the
+stream, and a command that was running dies with the turn: clanker kills the child it
+started, and the command takes the same signal, so a `find` over a whole tree stops at
+once.
+
+The tool calls of the turn you cut get a tool result saying the user stopped them. A chat
+template rejects a tool call with no answer, so the history stays valid, and the model
+reads the interruption as the reason, the way it reads a block. The half of the answer that
+arrived is not kept, and a cut call is not in the token ledger: the usage of a response
+arrives with its last chunk.
+
+Ctrl-C at the chat prompt, where no turn runs, quits clanker: the watcher of the key lives
+exactly as long as a turn.
 
 ## Context compaction
 

@@ -6,13 +6,15 @@
 
 use anyhow::Context;
 use chrono::Local;
-use clanker::agent::{self, AgentState, build_system_prompt};
+use clanker::agent::{self, AgentState, Interrupt, build_system_prompt};
 use clanker::cli::{Options, Slash, parse_slash_command, pick_model, resolve_settings};
 use clanker::compaction::CompactionSettings;
 use clanker::llamacpp_client::{
     ChatMessage, DEFAULT_READ_TIMEOUT_SECS, LlamaCppClient, Model, RequestOptions,
 };
-use clanker::tools::{ApprovalGate, ApprovalMode, NO_BASH, SchemaMode, ToolPolicy, bash_program};
+use clanker::tools::{
+    ApprovalGate, ApprovalMode, INTERRUPTED, NO_BASH, SchemaMode, ToolPolicy, bash_program,
+};
 use clanker::ui::{Terminal, Ui, render};
 use clap::{Parser, Subcommand};
 use reqwest::Url;
@@ -21,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tracing::debug;
@@ -318,24 +321,62 @@ async fn run_turn(
         ApprovalMode::Yolo => ApprovalGate::yolo(),
         ApprovalMode::Ask => ApprovalGate::ask(tx.clone(), session.clone()),
     };
+    let interrupt = Interrupt::new();
+    let watcher = tokio::spawn(watch_ctrl_c(interrupt.clone()));
     let response = tokio::spawn({
         let client = client.clone();
         let state = state.clone();
         async move { agent::execute(state, &client, tx, gate).await }
     });
-    let last = render(rx, ui, term).await?;
+    let turn = render(rx, ui, term, interrupt.clone()).await;
+    // The watcher goes first, on every exit of the turn: while it is registered,
+    // Ctrl-C stops a turn; at the prompt, with no watcher, Ctrl-C is its usual
+    // job, which is to kill the process.
+    watcher.abort();
+    let turn = turn?;
+    if turn.is_interrupted() {
+        // Cut the task loose. Dropping the future closes the response stream and
+        // kills the command that was running (`kill_on_drop`), and the event
+        // channel is already closed, so every send of the agent fails.
+        response.abort();
+        // The assistant message of a cut turn is already in the history with its
+        // tool calls. The ones that never ran need an answer, or the chat
+        // template of the next request rejects the whole history.
+        let filled = state.lock().await.fill_unanswered_tool_calls(INTERRUPTED);
+        debug!("turn interrupted by Ctrl-C, {filled} tool calls answered as interrupted");
+        return Ok(());
+    }
     match response.await {
         Ok(result) => result.context("Fail to execute agent call")?,
         Err(err) => anyhow::bail!("Join error: {err:?}"),
     }
     // The ledger is complete here: the channel closed when execute returned.
     if ui.show_summary()
-        && let Some(call) = last
+        && let Some(call) = turn.last()
     {
         let ledger = state.lock().await.tokens();
-        println!("{}", ui.token_report(&ledger, Some(&call)));
+        println!("{}", ui.token_report(&ledger, Some(call)));
     }
     Ok(())
+}
+
+/// Hear Ctrl-C for the duration of one turn: every press sets the interrupt flag
+/// the renderer stops at. The handler is the signal handler of the process, so
+/// the watcher must live exactly as long as the turn: drop it and Ctrl-C returns
+/// to killing the process.
+///
+/// Ctrl-C reaches the whole foreground process group, so a command the tool is
+/// running takes the same signal and dies with the turn.
+async fn watch_ctrl_c(interrupt: Interrupt) {
+    match signal(SignalKind::interrupt()) {
+        Ok(mut ctrl_c) => loop {
+            if ctrl_c.recv().await.is_none() {
+                return;
+            }
+            interrupt.trigger();
+        },
+        Err(err) => debug!("Ctrl-C cannot be watched, a turn cannot be stopped: {err}"),
+    }
 }
 
 async fn new_state(

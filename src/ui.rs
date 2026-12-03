@@ -1,6 +1,7 @@
 //! Terminal renderer for agent events: streamed text, tool lines, compaction
 //! reports, token summaries and the chat prompt. Colors are off when stdout
-//! is not a terminal or `NO_COLOR` is set.
+//! is not a terminal or `NO_COLOR` is set. A turn ends when the event channel
+//! closes, or when the user presses Ctrl-C.
 
 use std::io::{self, IsTerminal, Write};
 
@@ -10,7 +11,9 @@ use tokio::sync::mpsc::Receiver;
 use tokio::sync::oneshot;
 use tracing::debug;
 
-use crate::agent::{CompactionReport, LastCall, Output, TokenLedger, TokenReason, TokenRow};
+use crate::agent::{
+    CompactionReport, Interrupt, LastCall, Output, TokenLedger, TokenReason, TokenRow,
+};
 use crate::tools::{ApprovalMode, Decision, TOOL_BASH};
 
 const RESET: &str = "\x1b[0m";
@@ -254,6 +257,11 @@ impl Ui {
         self.paint(style, text)
     }
 
+    /// The line that closes a turn the user cut off with Ctrl-C.
+    pub fn interrupted(&self) -> String {
+        self.paint(YELLOW, "◆ interrupted by the user · Ctrl-C")
+    }
+
     /// One tool call line: marker, tool name, one-line title of the arguments.
     pub fn tool_call(&self, name: &str, args: &str) -> String {
         format!(
@@ -365,10 +373,13 @@ struct Renderer<'a> {
     ui: Ui,
     out: io::Stdout,
     term: &'a mut Terminal,
+    interrupt: Interrupt,
     block: Block,
     at_line_start: bool,
     wait: Option<&'static str>,
     last: Option<LastCall>,
+    /// Set when Ctrl-C answered an approval question: the turn is over.
+    interrupted: bool,
 }
 
 impl Renderer<'_> {
@@ -473,6 +484,9 @@ impl Renderer<'_> {
     /// Ask the user about one command and send the answer back. This renderer is
     /// the only writer of stdout and the only reader of the terminal while a turn
     /// runs, so the question cannot interleave with the transcript.
+    ///
+    /// Ctrl-C answers a question that is still waiting: the command does not run,
+    /// and the turn ends with the interrupt.
     async fn answer(
         &mut self,
         command: &str,
@@ -491,13 +505,25 @@ impl Renderer<'_> {
         self.write(&question)?;
         self.out.flush()?;
 
-        let decision = match self.term.read_line().await? {
-            Some(line) => Decision::from_input(&line),
-            // End of input: nobody answered, the command does not run.
-            None => Decision::Block,
+        let decision = tokio::select! {
+            line = self.term.read_line() => match line? {
+                Some(line) => Decision::from_input(&line),
+                // End of input: nobody answered, the command does not run.
+                None => Decision::Block,
+            },
+            _ = self.interrupt.wait() => {
+                self.interrupted = true;
+                Decision::Block
+            }
         };
         self.write(&format!("{}\n", self.ui.approval_decision(decision)))?;
         self.out.flush()?;
+        if self.interrupted {
+            // No spinner to restart, and a closed reply channel is no error: the
+            // turn is over, nobody is waiting for the answer any more.
+            let _ = reply.send(decision);
+            return Ok(());
+        }
         self.set_wait("waiting for model")?;
         // A closed reply channel is not an error here: the turn is over, nobody
         // is waiting for the answer any more.
@@ -545,30 +571,66 @@ impl Default for Terminal {
     }
 }
 
-/// Print agent events until the sender closes. Returns the last model call seen,
-/// `None` when the stream carried none.
+/// How a turn ended.
+pub enum TurnEnd {
+    /// The agent finished its last call and closed the event channel.
+    Finished { last: Option<LastCall> },
+    /// The user pressed Ctrl-C. The renderer stopped, the agent task is cut off.
+    Interrupted { last: Option<LastCall> },
+}
+
+impl TurnEnd {
+    pub fn is_interrupted(&self) -> bool {
+        matches!(self, Self::Interrupted { .. })
+    }
+
+    /// The last model call the stream reported, `None` when it carried none.
+    pub fn last(&self) -> Option<&LastCall> {
+        match self {
+            Self::Finished { last } | Self::Interrupted { last } => last.as_ref(),
+        }
+    }
+}
+
+/// Print agent events until the sender closes, or until `interrupt` fires. The
+/// interrupt is the user's Ctrl-C: the renderer stops where it is, prints its
+/// line, and returns, which drops `rx`: every event send of the agent task then
+/// fails, so the task ends with the turn.
 ///
 /// An `Output::Approval` event is a question for the user: it is printed, the
 /// answer is read from `term`, the decision goes back to the agent. No timeout: a
 /// question waits as long as the user thinks, and end of input answers `Block`.
+/// Ctrl-C answers a waiting question with `Block` and ends the turn.
 pub async fn render(
     mut rx: Receiver<Output>,
     ui: Ui,
     term: &mut Terminal,
-) -> anyhow::Result<Option<LastCall>> {
+    mut interrupt: Interrupt,
+) -> anyhow::Result<TurnEnd> {
     let mut renderer = Renderer {
         ui,
         out: io::stdout(),
         term,
+        interrupt: interrupt.clone(),
         block: Block::None,
         at_line_start: true,
         wait: None,
         last: None,
+        interrupted: false,
     };
     renderer.set_wait("waiting for model")?;
     renderer.out.flush()?;
     let mut footer = None;
-    while let Some(output) = rx.recv().await {
+    let mut interrupted = false;
+    loop {
+        let output = tokio::select! {
+            output = rx.recv() => output,
+            _ = interrupt.wait() => {
+                interrupted = true;
+                break;
+            }
+        };
+        let Some(output) = output else { break };
         if let Output::Summary(call) = &output
             && let Some(timings) = &call.timings
         {
@@ -578,17 +640,32 @@ pub async fn render(
             });
         }
         renderer.handle(output).await?;
+        // Ctrl-C answered an approval question: the loop above is blocked on
+        // `handle` while the question waits, so the interrupt surfaces here.
+        if renderer.interrupted {
+            interrupted = true;
+            break;
+        }
     }
     renderer.clear_wait()?;
     if !renderer.at_line_start {
         renderer.write("\n")?;
+    }
+    let last = renderer.last.take();
+    if interrupted {
+        // The tty echoed `^C`, so start on a clean line. No footer: a cut turn
+        // has no completed call to summarize.
+        let line = ui.interrupted();
+        renderer.write(&format!("{line}\n"))?;
+        renderer.out.flush()?;
+        return Ok(TurnEnd::Interrupted { last });
     }
     if let Some(footer) = footer {
         let footer = ui.paint(DIM, &footer);
         renderer.write(&format!("\n{footer}\n"))?;
     }
     renderer.out.flush()?;
-    Ok(renderer.last)
+    Ok(TurnEnd::Finished { last })
 }
 
 // ---------------------------------------------------------------------------

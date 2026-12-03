@@ -224,6 +224,11 @@ impl ApprovalGate {
 pub const BLOCKED: &str = "Command blocked by the user. The command did not run. \
     Do not retry it, report it to the user and ask what to do.";
 
+/// The tool result the model reads for a call of an interrupted turn: the user
+/// stopped the turn with Ctrl-C, so the call was cut off and never ran.
+pub const INTERRUPTED: &str = "Interrupted by the user. This call did not run. \
+    Do not retry it, report the interruption to the user and ask what to do.";
+
 /// Execute one tool call: refuse tools outside the policy, check the JSON
 /// arguments against the schema advertised for the tool, ask the approval
 /// question a `bash` call carries, dispatch.

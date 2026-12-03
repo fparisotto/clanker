@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::anyhow;
-use clanker::agent::{CompactionReport, LastCall, Output, TokenLedger, TokenReason};
+use clanker::agent::{CompactionReport, Interrupt, LastCall, Output, TokenLedger, TokenReason};
 use clanker::llamacpp_client::{Timings, Usage};
 use clanker::tools::{ApprovalMode, Decision};
 use clanker::ui::render;
@@ -10,6 +10,7 @@ use clanker::ui::{Terminal, Ui};
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::io::Cursor;
+use std::time::Duration;
 use tokio::io::BufReader;
 use tokio::sync::{mpsc, oneshot};
 
@@ -301,8 +302,10 @@ async fn render_one_approval(input: &str) -> Decision {
     drop(tx);
 
     let mut term = Terminal::from_reader(BufReader::new(Cursor::new(input.as_bytes().to_vec())));
-    let last = render(rx, plain(), &mut term).await.expect("render");
-    assert!(last.is_none(), "the stream carried no model call");
+    let turn = render(rx, plain(), &mut term, Interrupt::new())
+        .await
+        .expect("render");
+    assert!(turn.last().is_none(), "the stream carried no model call");
     answer.await.expect("answer")
 }
 
@@ -313,5 +316,98 @@ async fn test_render_answers_the_approval_question() -> anyhow::Result<()> {
     assert_eq!(render_one_approval("b\n").await, Decision::Block);
     // End of input answers the safe decision: the command does not run.
     assert_eq!(render_one_approval("").await, Decision::Block);
+    Ok(())
+}
+
+#[test]
+fn test_interrupted_line() {
+    let ui = plain();
+    assert_eq!(ui.interrupted(), "◆ interrupted by the user · Ctrl-C");
+    assert_eq!(
+        ui.with_ansi(true).interrupted(),
+        "\x1b[33m◆ interrupted by the user · Ctrl-C\x1b[0m"
+    );
+}
+
+#[tokio::test]
+async fn test_render_stops_at_the_interrupt() -> anyhow::Result<()> {
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(Output::MessageToken("hello".to_owned()))
+        .await
+        .expect("event");
+    // The channel stays open, no send and no drop: by the time the key is
+    // pressed the renderer is waiting on the empty channel, so the interrupt is
+    // the only ready arm of its select, and the test has no racing arms.
+    let keeper = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        drop(tx);
+    });
+    // A terminal with no input to read: the reader side of a duplex pair, which
+    // waits for a writer that never writes.
+    let (reader, _no_input) = tokio::io::duplex(16);
+    let mut term = Terminal::from_reader(BufReader::new(reader));
+
+    let interrupt = Interrupt::new();
+    let press = {
+        let pressed = interrupt.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            pressed.trigger();
+        })
+    };
+
+    let turn = render(rx, plain(), &mut term, interrupt).await?;
+    assert!(turn.is_interrupted(), "Ctrl-C ends the turn");
+    assert!(turn.last().is_none(), "no model call was reported");
+    keeper.abort();
+    press.await?;
+    Ok(())
+}
+
+/// Ctrl-C while a question is waiting: the command does not run, and the turn
+/// ends. The question is answered by the interrupt alone, so the terminal input
+/// has to stay unread.
+#[tokio::test]
+async fn test_interrupt_blocks_a_pending_question() -> anyhow::Result<()> {
+    let (tx, rx) = mpsc::channel(10);
+    let (reply, answer) = oneshot::channel();
+    tx.send(Output::ToolCall {
+        name: "bash".to_owned(),
+        args: json!({"command": "cargo test"}).to_string(),
+    })
+    .await
+    .expect("event");
+    tx.send(Output::Approval {
+        command: "cargo test".to_owned(),
+        reply,
+    })
+    .await
+    .expect("question");
+
+    let (reader, _no_input) = tokio::io::duplex(16);
+    let mut term = Terminal::from_reader(BufReader::new(reader));
+    let interrupt = Interrupt::new();
+    // The press comes after the renderer has read the two events and is waiting
+    // on the question: the terminal has nothing to read, so the interrupt is the
+    // only arm of that select that can resolve.
+    let press = {
+        let pressed = interrupt.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            pressed.trigger();
+        })
+    };
+
+    let turn = render(rx, plain(), &mut term, interrupt)
+        .await
+        .expect("render");
+    drop(tx);
+    press.await?;
+    assert!(turn.is_interrupted(), "Ctrl-C ends the turn");
+    assert_eq!(
+        answer.await.expect("answer"),
+        Decision::Block,
+        "an interrupted command does not run"
+    );
     Ok(())
 }

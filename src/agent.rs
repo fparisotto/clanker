@@ -2,7 +2,7 @@
 //! their tool calls, feed the results back, and keep the session state
 //! (history, compaction, token ledger).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,6 +23,7 @@ use crate::tools::{
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::oneshot;
+use tokio::sync::watch;
 use tokio_stream::StreamExt;
 use tracing::debug;
 
@@ -70,6 +71,59 @@ const WRITE_GUIDELINES: &str = "\
 /// be refused before it runs, so it reports a block instead of retrying it.
 const BASH_ASK_NOTE: &str = "\
 - Bash commands need the user's approval before they run. The user can block a command, and a blocked command is reported as a tool failure. Do not retry a blocked command, report it and ask the user what to do.";
+
+/// The Ctrl-C of one turn. The signal watcher sends it, the renderer stops
+/// rendering at it, and `run_turn` ends the turn on it.
+///
+/// A `watch`, not a `Notify`: the key press is state, so a checkpoint reached
+/// after the press still sees it, whatever the ordering of the two tasks.
+/// Every clone reads and writes the same flag.
+#[derive(Clone)]
+pub struct Interrupt {
+    fire: watch::Sender<bool>,
+    seen: watch::Receiver<bool>,
+}
+
+impl Interrupt {
+    /// The flag of a turn nobody has cut off.
+    pub fn new() -> Self {
+        let (fire, seen) = watch::channel(false);
+        Self { fire, seen }
+    }
+
+    /// The user pressed Ctrl-C.
+    pub fn trigger(&self) {
+        // Every receiver of this channel is a clone made here, and the turn
+        // keeps one of its own, so a send cannot fail while the turn runs.
+        let _ = self.fire.send(true);
+    }
+
+    /// True once the user pressed Ctrl-C. Cheap: a checkpoint of the agent loop
+    /// can ask it on every iteration.
+    pub fn triggered(&self) -> bool {
+        *self.seen.borrow()
+    }
+
+    /// Resolves when the flag is set, and never on its own: `run_turn` keeps a
+    /// sender clone alive for the whole turn, so a select arm on this waits for
+    /// the key press alone.
+    pub async fn wait(&mut self) {
+        loop {
+            if *self.seen.borrow_and_update() {
+                return;
+            }
+            if self.seen.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
+impl Default for Interrupt {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Events of one turn, streamed from the agent to the UI renderer. Not `Clone`:
 /// the approval event carries a `oneshot::Sender`.
@@ -358,6 +412,36 @@ impl AgentState {
     /// Append one message to the history.
     pub fn push_message(&mut self, message: ChatMessage) {
         self.history.push(message);
+    }
+
+    /// Answer every tool call of the history that has no tool message, with
+    /// `text`, and return how many answers were appended.
+    ///
+    /// A turn cut off by Ctrl-C stops between an assistant message and the
+    /// answers of its tool calls. Chat templates reject a tool call with no
+    /// answer, so the next request would fail: the missing answers are written
+    /// before the session goes back to the prompt. Only the trailing group of
+    /// tool calls can be missing answers, so appending at the end keeps each
+    /// answer next to the call it answers.
+    pub fn fill_unanswered_tool_calls(&mut self, text: &str) -> usize {
+        let answered: HashSet<&str> = self
+            .history
+            .iter()
+            .filter_map(|message| message.tool_call_id.as_deref())
+            .collect();
+        let missing: Vec<String> = self
+            .history
+            .iter()
+            .filter_map(|message| message.tool_calls.as_ref())
+            .flatten()
+            .filter_map(|call| call.id.as_deref())
+            .filter(|id| !answered.contains(*id))
+            .map(str::to_owned)
+            .collect();
+        for id in &missing {
+            self.history.push(ChatMessage::tool_answer(id, text));
+        }
+        missing.len()
     }
 
     /// The chat history, oldest first.
