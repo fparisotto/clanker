@@ -1,5 +1,5 @@
-# radiance server configuration for Inkling-2-Mini, mounted read-only at /etc/radiance/inkling.yaml
-# by compose.yaml (service inkling).
+# radiance server configuration for Swift Inkling 2 Mini, mounted read-only at /etc/radiance/inkling.yaml
+# by compose.yaml (service swift-inkling).
 #
 # Without an API key, radiance answers loopback callers only.
 server:
@@ -9,12 +9,13 @@ memory:
   # The display is on this card: leave room for the desktop.
   gpu-headroom-mib: 1024
 models:
-  # Inkling-2-Mini IQ4R-V4 (14.43 GiB file): every routed expert in IQR-V4's four-bit trellis form,
-  # rotated int8 attention, an int8 head and embedding, incoai's DFlash 2 drafter and the vision
-  # tower. Against the release's own NVFP4 / MXFP8 weights: mean KL 0.0066, top-1 agreement 97.6%
-  # (its model card). Needs radiance 2.3.0 or later; radiance serves Inkling only with DFlash 2.
-  inkling-2-mini:
-    model: /models/inkling-2-mini-iq4r-v4.rad
+  # Swift Inkling 2 Mini IQ4R-V4 (14.43 GiB file): UkisAI's fine-tune of Inkling-2-Mini, which
+  # thinks less, in a community conversion (TooSlow79) with the recipe of the Inkling IQ4R-V4 file:
+  # IQR-V4 experts, int8 attention, head and embedding, incoai's DFlash 2 drafter (trained on the
+  # base model) and the vision tower. Against Swift's own weights, on text the model writes: mean
+  # KL 0.0026, top-1 agreement 98.3% (its model card).
+  swift-inkling-2-mini:
+    model: /models/swift-inkling-2-mini-iq4r-v4.rad
     tp: 1
     max-num-seqs: 1
     max-model-len: 131072

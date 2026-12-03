@@ -1,5 +1,5 @@
 # llama.cpp (Vulkan) on the RX 9070 XT, under rootless podman (`podman compose`).
-# Recipes in ../../justfile drive it: serve-llama-daisyrose, serve-llama-bonsai.
+# Recipes in ../../justfile drive it: serve-llama-swift27b, serve-llama-bonsai.
 name: clanker-llama
 
 x-llama: &llama
@@ -16,25 +16,6 @@ x-llama: &llama
   stop_grace_period: 30s
 
 services:
-  # DaisyRose 27B IQ3_XXS, RadixArk's fine-tune of Qwen3.8-27B, with its MTP drafter (2 tokens a
-  # step). -fitt sizes the context to keep 1 GiB of VRAM free: about 128K tokens with the display
-  # on this card. q4_0 KV. Vulkan0 is the RX 9070 XT; Vulkan1 is the iGPU.
-  daisyrose:
-    <<: *llama
-    container_name: clanker-llama-daisyrose
-    volumes:
-      # -hf downloads into this Hugging Face cache at the first start and reuses it later.
-      - ${CLANKER_STORAGE:?run through the justfile}/llama/huggingface:/root/.cache/huggingface
-    command: >-
-      -hf bartowski/RadixArk_DaisyRose-27B-GGUF:IQ3_XXS
-      -dev Vulkan0
-      -ngl 99 -fitt 1024 -ub 256
-      --cache-type-k q4_0 --cache-type-v q4_0
-      -fa on --jinja --no-mmproj
-      -np 1
-      --spec-type draft-mtp --spec-draft-n-max 2
-      --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.00
-
   # Ternary Bonsai 2.5 27B: PrismML's ternary Qwen3.8-27B (1.76 bits a weight), tuned for agents,
   # in llama.cpp's Q2_0 slot with its MTP head. Stock llama.cpp runs Q2_0 from b11556, which added
   # the Hadamard activation transform the weights need (the Vulkan backend runs it as fwht).
@@ -56,4 +37,24 @@ services:
       -fa on --jinja --no-mmproj
       -np 1
       --spec-type draft-mtp --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-draft-p-min 0
+      --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.00
+
+  # Swift 1.5 Qwen3.8-27B GSQ-RCO IQ3_S with its MTP head (12.12 GB): UkisAI's agentic fine-tune of
+  # Qwen3.8-27B, which thinks less. MTP drafter, 2 tokens a step. -fitt sizes the context to keep
+  # 1 GiB of VRAM free: 116K to 123K tokens with the desktop on this card. q4_0 KV. Vulkan0 is the
+  # RX 9070 XT; Vulkan1 is the iGPU.
+  swift27b:
+    <<: *llama
+    container_name: clanker-llama-swift27b
+    volumes:
+      - ${CLANKER_STORAGE:?run through the justfile}/llama/huggingface:/root/.cache/huggingface
+    command: >-
+      -hf ukisai/Swift-1.5-Qwen3.8-27B-GSQ-RCO-GGUF
+      -hff Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf
+      -dev Vulkan0
+      -ngl 99 -fitt 1024 -ub 256
+      --cache-type-k q4_0 --cache-type-v q4_0
+      -fa on --jinja --no-mmproj
+      -np 1
+      --spec-type draft-mtp --spec-draft-n-max 2
       --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.00

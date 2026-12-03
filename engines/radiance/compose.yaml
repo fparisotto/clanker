@@ -1,5 +1,5 @@
 # radiance on the RX 9070 XT, under rootless podman (`podman compose`).
-# Recipes in ../../justfile drive it: serve-radiance-qwen, serve-radiance-inkling; their setup
+# Recipes in ../../justfile drive it: serve-radiance-qwen, serve-radiance-swiftinkling; their setup
 # recipes download the model and validate its config. Each model's settings (drafter, KV type,
 # context, placement) are in its config file; diagnose.yaml runs the Qwen model as a benchmark.
 name: clanker-radiance
@@ -35,15 +35,21 @@ services:
       - ./radiance.yaml:/etc/radiance/radiance.yaml:ro
     command: --config /etc/radiance/radiance.yaml
 
-  # Inkling-2-Mini IQ4R-V4: the most used experts in VRAM, the others in a pinned host pool.
-  inkling:
+  # Swift Inkling 2 Mini IQ4R-V4: the most used experts in VRAM, the others in a pinned host pool.
+  swift-inkling:
     <<: *radiance
-    container_name: clanker-radiance-inkling
+    container_name: clanker-radiance-swiftinkling
     # Rootless podman cannot raise the limit above the host's hard memlock limit (8 MiB); the GPU
     # pins go through the KFD driver, which does not count it.
     ulimits:
       memlock: { soft: -1, hard: -1 }
+    environment:
+      ROCR_VISIBLE_DEVICES: ${RADIANCE_GPU:-GPU-2fb62e343c32f604}
+      # Opt-in variant of the relative-position attention kernel, for an i8 KV cache: +14% decode
+      # on the 42K-token prompt, no change on short prompts (BENCHMARKS.md).
+      RADIANCE_REL_COMPACT_MIN: ${RADIANCE_REL_COMPACT_MIN:-1}
+      RADIANCE_REL_VARIANT: ${RADIANCE_REL_VARIANT:-2}
     volumes:
       - ${CLANKER_STORAGE:?run through the justfile}/radiance/models:/models:ro
-      - ./inkling.yaml:/etc/radiance/inkling.yaml:ro
+      - ./swift-inkling.yaml:/etc/radiance/inkling.yaml:ro
     command: --config /etc/radiance/inkling.yaml

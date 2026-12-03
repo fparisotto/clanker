@@ -18,13 +18,13 @@ default:
 # One server at a time: each one takes most of the VRAM.
 # setup-<engine>-<model>: downloads the model once, without the GPU, and checks its SHA-256.
 
-# Serve DaisyRose 27B IQ3_XXS on llama.cpp (Vulkan).
-serve-llama-daisyrose: dirs
-  podman compose -f engines/llama/compose.yaml run --rm --service-ports --name clanker-llama-daisyrose daisyrose
-
 # Serve Ternary Bonsai 2.5 27B Q2_0 on llama.cpp (Vulkan).
 serve-llama-bonsai: dirs
   podman compose -f engines/llama/compose.yaml run --rm --service-ports --name clanker-llama-bonsai bonsai
+
+# Serve Swift 1.5 Qwen3.8-27B IQ3_S with its MTP head on llama.cpp (Vulkan).
+serve-llama-swift27b: dirs
+  podman compose -f engines/llama/compose.yaml run --rm --service-ports --name clanker-llama-swift27b swift27b
 
 # Download Qwen3.8-27B IQ3R-S-V4 for radiance and validate radiance.yaml.
 setup-radiance-qwen: dirs
@@ -36,15 +36,15 @@ setup-radiance-qwen: dirs
 serve-radiance-qwen: setup-radiance-qwen
   podman compose -f engines/radiance/compose.yaml run --rm --name clanker-radiance-qwen qwen
 
-# Download Inkling-2-Mini IQ4R-V4 for radiance and validate inkling.yaml.
-setup-radiance-inkling: dirs
-  @just fetch {{hf}}/StillDeadcode/inkling-2-mini-iq4r-v4/resolve/e1eca628d2c9b855d82e0e402a0f1e2d1c54f49e/inkling-2-mini-iq4r-v4.rad \
-    {{radiance_models}}/inkling-2-mini-iq4r-v4.rad 1522e6d7e0432cd8308ba0478a969d678648d0245983d05e964caecb4b03dcc9
-  podman compose -f engines/radiance/compose.yaml run --rm inkling --config /etc/radiance/inkling.yaml --check
+# Download Swift Inkling 2 Mini IQ4R-V4 for radiance and validate swift-inkling.yaml.
+setup-radiance-swiftinkling: dirs
+  @just fetch {{hf}}/TooSlow79/swift-inkling-2-mini-iq4r-v4/resolve/6bd33cafae31c73d4ad3a42db5d965543c7a96f3/swift-inkling-2-mini-iq4r-v4.rad \
+    {{radiance_models}}/swift-inkling-2-mini-iq4r-v4.rad 12ad51b549f3e2f170ce454e3aeef06ed03bb265b46f2ac7322e3b0f92718f97
+  podman compose -f engines/radiance/compose.yaml run --rm swift-inkling --config /etc/radiance/inkling.yaml --check
 
-# Serve Inkling-2-Mini IQ4R-V4 on radiance (ROCm).
-serve-radiance-inkling: setup-radiance-inkling
-  podman compose -f engines/radiance/compose.yaml run --rm --name clanker-radiance-inkling inkling
+# Serve Swift Inkling 2 Mini IQ4R-V4 on radiance (ROCm).
+serve-radiance-swiftinkling: setup-radiance-swiftinkling
+  podman compose -f engines/radiance/compose.yaml run --rm --name clanker-radiance-swiftinkling swift-inkling
 
 # Download Swift 1.5 IQ3_XXS for Strata.
 setup-strata-swift: dirs

@@ -10,7 +10,7 @@ Run one engine server at a time; each takes most of the VRAM.
 
 ```sh
 just                         # list the recipes
-just serve-llama-daisyrose   # serve a model on port 8100
+just serve-llama-swift27b    # serve a model on port 8100
 just chat --show-reasoning   # interactive session against it
 ```
 
