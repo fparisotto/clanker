@@ -1,40 +1,46 @@
 # Engine benchmarks
 
-Measured on 2026-11-24, 2026-11-25 and 2026-11-29: RX 9070 XT 16 GB (gfx1201), Ryzen 9 9950X,
-64 GB RAM, with the display on the RX 9070 XT. The Strata rows are image 0.2.21, except the Swift
-row of the summary, which is 0.2.22. The raw results are in `~/.local/state/clanker-bench/*.jsonl`. No
-amdgpu reset or fault in the kernel log during any run.
+Measured on 2026-11-24, 2026-11-25, 2026-11-29 and 2026-12-03: RX 9070 XT 16 GB (gfx1201), Ryzen 9
+9950X, 64 GB RAM, with the display on the RX 9070 XT. Each row names its engine version. The rows
+with a recipe use the versions that the compose files pin: Strata 0.2.24, radiance 2.4.1, llama.cpp
+build 12949. The raw results are in `~/.local/state/clanker-bench/*.jsonl`. No amdgpu reset or fault
+in the kernel log during any run. When a container stops, amdgpu logs some `Freeing queue vital
+buffer ..., queue evicted` lines: they come from the release of the GPU queues.
 
 ## Summary of the engines (display on the dGPU)
 
 RX 9070 XT 16 GB, Ryzen 9 9950X, 64 GB RAM. Prefill on the long prompt; decode as the median of
-1,024-token answers. The sections below have the method and the details.
+1,024-token answers. Context: the tokens that the server holds for one request. The sections below
+have the method and the details.
 
 | Engine | Model | Quant (size) | Prefill, long prompt | Decode, long prompt | Decode, short prompts | Context | Notes |
 |---|---|---|---|---|---|---|---|
-| Strata, ROCm | Swift 1.5 (Qwen3.8-Flash-Next fine-tune, MoE) | IQ3_XXS (76 GB) | 3,677 tok/s | 85 tok/s | 89 to 102 tok/s | 131K | `serve-strata-swift`, Strata 0.2.22; experts in RAM, 15 CPU workers |
-| Strata, ROCm | Qwen3.8-Flash-Next | IQ3_XXS (76 GB) | 3,121 tok/s | 87 tok/s | 90 to 104 tok/s | 131K | no recipe |
-| radiance, ROCm | Qwen3.8-27B, dense | IQ3R-S-V4 (13.2 GB) | 2,884 tok/s (1) | 77 tok/s (1) | 79 to 109 tok/s (1) | 38K | `serve-radiance-qwen`; DFlash2 drafter |
-| radiance, ROCm | Qwen3.8-27B, dense | IQ3R-S-V4 | 2,885 tok/s (1) | 45 to 49 tok/s (1) | 49 tok/s (1) | 96K | drafter off |
-| Strata, ROCm | Inkling-2-Mini | SQ-10 (10.5 GB) | 1,715 tok/s | 57 tok/s | 76 tok/s | 131K | recipe removed; every expert in VRAM |
-| Maya, ROCm | Inkling-2-Mini | UD-Q4_K_XL (17.6 GB) | 732 tok/s | 57 tok/s | 58 to 74 tok/s | 131K | `serve-maya-inkling`; 8.6 GB of experts in VRAM, 6.1 GB pinned in RAM |
-| Strata, ROCm | Inkling-2-Mini | SQ-15 (14.35 GB) | 336 tok/s | 34 tok/s | 53 to 58 tok/s | 131K | `vram-experts-gb=10`, the rest in RAM; recipe removed: retest with the display on the iGPU |
-| Strata, ROCm | Inkling-2-Mini | UD-IQ3_XXS (11.7 GB) | 907 tok/s | 31 tok/s | 48 to 50 tok/s | 131K | `vram-experts-gb=9.7` |
-| Strata, ROCm | Inkling-2-Mini | UD-Q4_K_XL (17.6 GB) | 483 tok/s | 22 tok/s | 27 to 32 tok/s | 131K | `vram-experts-gb=9.5`; Strata's plan: 447 / 15 / 17 to 18 |
-| llama.cpp, Vulkan | Inkling-2-Mini | UD-IQ3_XXS (11.7 GB) | 253 tok/s | 37 tok/s | not measured | 131K | recipe removed: the other Inkling setups beat it |
-| llama.cpp, Vulkan | Inkling-2-Mini | UD-Q4_K_XL (17.6 GB) | 263 tok/s | 19 tok/s | 19 to 21 tok/s | 131K | experts of 8 layers on the CPU |
-| llama.cpp, Vulkan | Ternary Bonsai 2.5 27B (Qwen3.8-27B, ternary), dense | Q2_0 + MTP head (7.9 GB) | 1,030 tok/s | 65 tok/s | 75 to 86 tok/s | 131K | `serve-llama-bonsai`; all on the GPU, 14.2 GB of VRAM in use |
-| llama.cpp, Vulkan | DaisyRose 27B, dense | IQ3_XXS (12.2 GB) | 804 tok/s | 48 tok/s | 57 to 69 tok/s | 128.5K | `serve-llama-daisyrose`; MTP drafter |
-| llama.cpp, Vulkan, Nix build 12359 | DaisyRose 27B, dense | IQ3_XXS | 790 tok/s | 49 tok/s | 55 to 61 tok/s | 119K | |
-| llama.cpp, ROCm | DaisyRose 27B, dense | IQ3_XXS | 999 tok/s | 38 tok/s | 48 to 57 tok/s | 107K | `-fitt 2048` |
+| Strata 0.2.24, ROCm | Swift 1.5 (Qwen3.8-Flash-Next fine-tune, MoE) | IQ3_XXS (76 GB) | 3,308 tok/s | 82 tok/s | 86 to 99 tok/s | 131K | `serve-strata-swift`; experts in RAM, 15 CPU workers; MTP drafter |
+| Strata 0.2.21, ROCm | Qwen3.8-Flash-Next | IQ3_XXS (76 GB) | 3,121 tok/s | 87 tok/s | 90 to 104 tok/s | 131K | no recipe |
+| radiance 2.4.1, ROCm | Qwen3.8-27B, dense | IQ3R-S-V4 (13.2 GB) | 2,744 tok/s | 96 tok/s | 107 to 117 tok/s | 46K | `serve-radiance-qwen`; DFlash2 drafter |
+| radiance 2.2.0, ROCm | Qwen3.8-27B, dense | IQ3R-S-V4 | 2,885 tok/s (1) | 45 to 49 tok/s (1) | 49 tok/s (1) | 96K | drafter off |
+| radiance 2.4.1, ROCm | Inkling-2-Mini | IQ4R-V4 (14.43 GiB) | 5,014 tok/s | 90 tok/s | 75 to 88 tok/s | 131K | `serve-radiance-inkling`; DFlash 2 drafter; 9.76 GiB in VRAM, 3.69 GiB pinned in RAM |
+| Strata 0.2.24, ROCm | Inkling-2-Mini | SQ-10 (10.5 GB) | 1,715 tok/s | 71 tok/s | 82 to 111 tok/s | 131K | recipe removed; DFlash 2 drafter; every expert in VRAM |
+| Strata 0.2.24, ROCm | Inkling-2-Mini | SQ-10 | 1,734 tok/s | 57 tok/s | 75 to 76 tok/s | 131K | recipe removed; drafter off |
+| Strata 0.2.24, ROCm | Inkling-2-Mini | GSQ-RCO IQ3_S (11.4 GB) | 1,479 tok/s | 52 tok/s | 60 to 79 tok/s | 131K | recipe removed; `vram-experts-gb=9.7`; DFlash 2 drafter; fp8 KV |
+| Maya v1.1.78, ROCm | Inkling-2-Mini | UD-Q4_K_XL (17.6 GB) | 732 tok/s | 57 tok/s | 58 to 74 tok/s | 131K | engine removed; 8.6 GB of experts in VRAM, 6.1 GB pinned in RAM |
+| Strata 0.2.21, ROCm | Inkling-2-Mini | SQ-15 (14.35 GB) | 336 tok/s | 34 tok/s | 53 to 58 tok/s | 131K | `vram-experts-gb=10`, the rest in RAM; retest with the display on the iGPU |
+| Strata 0.2.21, ROCm | Inkling-2-Mini | UD-IQ3_XXS (11.7 GB) | 907 tok/s | 31 tok/s | 48 to 50 tok/s | 131K | `vram-experts-gb=9.7`; Strata 0.2.24 no longer offers it |
+| Strata 0.2.21, ROCm | Inkling-2-Mini | UD-Q4_K_XL (17.6 GB) | 483 tok/s | 22 tok/s | 27 to 32 tok/s | 131K | `vram-experts-gb=9.5`; Strata's plan: 447 / 15 / 17 to 18 |
+| llama.cpp 12679, Vulkan | Inkling-2-Mini | UD-IQ3_XXS (11.7 GB) | 253 tok/s | 37 tok/s | not measured | 131K | the other Inkling setups beat it |
+| llama.cpp 12679, Vulkan | Inkling-2-Mini | UD-Q4_K_XL (17.6 GB) | 263 tok/s | 19 tok/s | 19 to 21 tok/s | 131K | experts of 8 layers on the CPU |
+| llama.cpp 12949, Vulkan | Ternary Bonsai 2.5 27B (Qwen3.8-27B, ternary), dense | Q2_0 + MTP head (7.9 GB) | 1,080 tok/s | 77 tok/s | 75 to 91 tok/s | 170K | `serve-llama-bonsai`; `-fitt 1024`, all on the GPU |
+| llama.cpp 12949, Vulkan | DaisyRose 27B, dense | IQ3_XXS (12.2 GB) | 841 tok/s | 56 tok/s | 61 to 69 tok/s | 149K | `serve-llama-daisyrose`; `-fitt 1024`; MTP drafter |
+| llama.cpp 12359 (Nix), Vulkan | DaisyRose 27B, dense | IQ3_XXS | 790 tok/s | 49 tok/s | 55 to 61 tok/s | 119K | |
+| llama.cpp 12679, ROCm | DaisyRose 27B, dense | IQ3_XXS | 999 tok/s | 38 tok/s | 48 to 57 tok/s | 107K | `-fitt 2048` |
 
 (1) Another benchmark script, with a 32.5K-token prompt. The other rows: `bench/` (its README has
 the prompts and formulas), long prompt 36.2K tokens (41.9K with the Inkling tokenizer).
 
 ## Quality of the models and quants
 
-Published numbers, collected on 2026-11-25. Each project measures on its own texts, context and
-reference, so compare a KL value only with another of the same model and source.
+Published numbers, collected on 2026-11-25 and 2026-12-03. Each project measures on its own texts,
+context and reference, so compare a KL value only with another of the same model and source.
 
 Model level, full precision:
 
@@ -54,10 +60,12 @@ Quant level, distance to the full model:
 | strata, Flash-Next | ISTA IQ3_XXS | 99.4% of the BF16 task average (AIME25 100.0 = BF16, GPQA-D 91.4 against 91.9, LCB v6 86.3 against 87.4); Strata's next-token test: 84.5% same top token as Q8_0, KL 0.202 | ISTA-DASLab, against BF16 |
 | strata, Swift 1.5 | IQ3_XXS | KLD 0.119 code, 0.116 prose | UkisAI, against Swift BF16, 512-token context |
 | radiance, Qwen3.8-27B | IQ3R-S-V4 | KL 0.022, 94.8% same top token | radiance leaderboard, against BF16 |
+| radiance, Inkling | IQ4R-V4 | KL 0.0066, 97.6% same top token; perplexity 2.896 against 2.884 | StillDeadcode, against the release's NVFP4 / MXFP8 weights |
 | llama.cpp, Bonsai 2.5 | ternary, 1.76 bits a weight (Q2_0 slot) | SWE-bench Verified 75.6 (FP16 80.6, GSQ-RCO IQ3_XXS 73.2); tool calling 77.2 (FP16 77.7); 16 general benchmarks 82.1 (FP16 84.3, IQ3_XXS 81.7) | PrismML, against Qwen3.8-27B FP16 |
 | llama.cpp, DaisyRose | bartowski IQ3_XXS | not published (Q3_K_M 0.057, IQ2_XXS 0.28 KLD) | bartowski |
-| Maya, Inkling | UD-Q4_K_XL | 98.0% same top token, KLD 0.011 | Unsloth, against UD-Q8_K_XL |
+| strata or Maya, Inkling | UD-Q4_K_XL | 98.0% same top token, KLD 0.011 | Unsloth, against UD-Q8_K_XL |
 | strata or llama.cpp, Inkling | UD-IQ3_XXS | 94.7%, KLD 0.027 | Unsloth, against UD-Q8_K_XL |
+| strata, Inkling | GSQ-RCO IQ3_S | 99.2% of the base model's task average | ISTA-DASLab model card; Strata did not measure it again |
 | strata, Inkling | SQ-10 | 92.4% same word, KL 0.050; WikiText-2 perplexity 6.46 against 6.14 | Strata, against the original model |
 | strata, Inkling | SQ-15 (needs the display on the iGPU to fit) | 96.7%, KL 0.009 | Strata, against the original model |
 
@@ -66,6 +74,8 @@ Quant level, distance to the full model:
 - Inkling-2-Mini, Qwen3.8-27B, DaisyRose and Bonsai 2.5 are about one level below, close to each
   other; Inkling and DaisyRose lead on agentic coding. Bonsai 2.5 is a compressed Qwen3.8-27B that
   PrismML measures above a 3-bit quant of it, at 1.76 bits a weight.
+- For Inkling on this card, radiance's IQ4R-V4 has the best fidelity and the best speed on long
+  prompts. Strata's SQ-10 is the smallest and has the lowest fidelity.
 
 ## Speed reference (display on the dGPU)
 
@@ -74,10 +84,10 @@ Medians of 3 runs, 1,024 generated tokens:
 | Setup | Prefill, 32.5K-token prompt | Decode |
 |---|---|---|
 | llama.cpp, MTP on | 814 tok/s (TTFT 39.9 s) | 49 to 60 tok/s |
-| radiance, drafter on, chunk 2048 | 2,884 tok/s (TTFT 11.3 s) | 77 to 109 tok/s |
-| radiance, drafter on, chunk 1024 | 2,781 tok/s | 73 to 115 tok/s |
-| radiance, drafter on, chunk 512 | 2,567 tok/s | 77 to 133 tok/s |
-| radiance, drafter off, chunk 2048 | 2,885 tok/s | 45 to 49 tok/s |
+| radiance 2.2.0, drafter on, chunk 2048 | 2,884 tok/s (TTFT 11.3 s) | 77 to 109 tok/s |
+| radiance 2.2.0, drafter on, chunk 1024 | 2,781 tok/s | 73 to 115 tok/s |
+| radiance 2.2.0, drafter on, chunk 512 | 2,567 tok/s | 77 to 133 tok/s |
+| radiance 2.2.0, drafter off, chunk 2048 | 2,885 tok/s | 45 to 49 tok/s |
 | strata, Flash-Next IQ3_XXS, MTP on, 15 CPU workers | 3,121 tok/s (TTFT 11.6 s) | 87 to 104 tok/s |
 | strata 0.2.21, Swift 1.5 IQ3_XXS, MTP on, 15 CPU workers | 3,078 tok/s (TTFT 11.8 s) | 89 to 101 tok/s |
 | strata 0.2.22, Swift 1.5 IQ3_XXS, MTP on, 15 CPU workers | 3,677 tok/s (TTFT 9.8 s) | 85 to 102 tok/s |
@@ -91,25 +101,45 @@ On the short prompts, the strata time to first token is 0.4 to 0.6 s (radiance: 
 `~/.local/state/clanker-bench/*-strata*.jsonl`. No amdgpu reset or fault in the kernel log during
 the runs.
 
-### Strata 0.2.21 against 0.2.22
+### Strata 0.2.21, 0.2.22 and 0.2.24
 
 Swift 1.5 IQ3_XXS, `serve-strata-swift`, the same settings and prompts. Medians of 3 runs, decode in
 tok/s, MTP acceptance as accepted / drafted tokens over the 3 runs:
 
-| Prompt | Decode 0.2.21 | Decode 0.2.22 | MTP acceptance 0.2.21 | MTP acceptance 0.2.22 |
-|---|---|---|---|---|
-| `big` (prefill 3,078 against 3,677 tok/s) | 89.3 | 84.9 | 76.7% | 71.6% |
-| `write-fn` | 101.0 | 95.5 | 78.6% | 73.3% |
-| `explain` | 91.8 | 88.8 | 73.4% | 67.6% |
-| `refactor` | 100.1 | 102.0 | 78.6% | 74.9% |
+| Prompt | Decode 0.2.21 | Decode 0.2.22 | Decode 0.2.24 | MTP acceptance 0.2.21 | 0.2.22 | 0.2.24 |
+|---|---|---|---|---|---|---|
+| `big` (prefill 3,078 / 3,677 / 3,308 tok/s) | 89.3 | 84.9 | 81.7 | 76.7% | 71.6% | 66.9% |
+| `write-fn` | 101.0 | 95.5 | 94.2 | 78.6% | 73.3% | 73.2% |
+| `explain` | 91.8 | 88.8 | 86.3 | 73.4% | 67.6% | 66.8% |
+| `refactor` | 100.1 | 102.0 | 99.2 | 78.6% | 74.9% | 73.3% |
 
-- Prefill on the long prompt is 19% faster (TTFT 11.75 s against 9.84 s).
-- Decode is 3 to 5% slower on three prompts. `bench.py` sends no sampling parameters: 0.2.21 picks
-  greedy for such a request when MTP is on, 0.2.22 uses the sampling of the model card (Strata
-  #7070). Sampled text gives the drafter about 5 points less acceptance, which explains the decode
-  difference. The 0.2.22 decode numbers are the speed with the model's own sampling.
-- Results: `20261124-184904-strata-swift.jsonl` and `20261129-165207-strata-swift-0.2.22.jsonl`.
-  Start to `/health`: 99 s. No amdgpu reset or fault in the kernel log.
+- 0.2.22 reads the long prompt 19% faster than 0.2.21 (TTFT 11.75 s against 9.84 s). 0.2.24 is 10%
+  slower than 0.2.22 (TTFT 10.94 s).
+- Decode is 3 to 5% slower on 0.2.22 than on 0.2.21. `bench.py` sends no sampling parameters:
+  0.2.21 picks greedy for such a request when MTP is on, 0.2.22 uses the sampling of the model card
+  (Strata #7070). Sampled text gives the drafter about 5 points less acceptance, which explains the
+  decode difference. The 0.2.22 and 0.2.24 decode numbers are the speed with the model's own sampling.
+- 0.2.24 decodes 1 to 4% slower than 0.2.22. On the long prompt, the drafter accepts 5 points less.
+- Results: `20261124-184904-strata-swift.jsonl`, `20261129-165207-strata-swift-0.2.22.jsonl` and
+  `20261203-074912-strata-swift-0.2.24.jsonl`. Start to `/health`: 99 s on each version.
+
+### llama.cpp: build 12679 against build 12949
+
+The `server-vulkan` container, the same flags and prompts. Medians of 3 runs:
+
+| Model, build | Context | Prefill, long prompt | Decode, long prompt | Decode, short prompts | VRAM in use |
+|---|---|---|---|---|---|
+| DaisyRose, 12679, `-fitt 1024` | 128,512 | 804 tok/s (TTFT 45.0 s) | 48 tok/s | 57 to 69 tok/s | |
+| DaisyRose, 12949, `-fitt 1024` | 149,248 | 841 tok/s (TTFT 43.0 s) | 56 tok/s | 61 to 69 tok/s | 15.3 GB |
+| Bonsai, 12679, `-c 131072` | 131,072 | 1,030 tok/s | 65 tok/s | 75 to 86 tok/s | 14.2 GB |
+| Bonsai, 12949, `-c 131072` | 131,072 | 1,072 tok/s (TTFT 33.8 s) | 76 tok/s | 75 to 84 tok/s | 13.8 GB |
+| Bonsai, 12949, `-fitt 1024` | 169,984 | 1,080 tok/s (TTFT 33.5 s) | 77 tok/s | 75 to 91 tok/s | 15.3 GB |
+
+- Build 12949 decodes the long prompt 16 to 17% faster. Prefill is 4 to 5% faster.
+- With the same 1 GiB margin, `-fit` gives DaisyRose 20.7K more tokens of context.
+- With `-fitt 1024`, Bonsai gets 170K tokens of context at the same speed as with 131K.
+- Results: `20261203-075407-llama-daisyrose-12949.jsonl`, `20261203-080029-llama-bonsai-12949.jsonl`
+  and `20261203-083638-llama-bonsai-fitt-12949.jsonl`.
 
 ### llama.cpp: system build against the container
 
@@ -139,6 +169,16 @@ on Vulkan. Medians of 3 runs:
 ROCm reads prompts 24% faster, but decodes 15 to 20% slower and holds 21K fewer tokens of context.
 `serve-llama-daisyrose` uses `server-vulkan`, for the decode speed and the context.
 
+### radiance 2.4.1: Qwen3.8-27B
+
+`serve-radiance-qwen`, `bench/` prompts (long prompt 36.2K tokens). Medians of 3 runs: prefill
+2,744 tok/s (TTFT 13.2 s), decode 96 tok/s on the long prompt and 107 to 117 tok/s on the short
+prompts. The KV cache holds 46,096 tokens, so `max-model-len` stays at 46,080. Start to `/health`:
+25 s. Result: `20261203-083235-radiance-qwen-2.4.1.jsonl`.
+
+radiance 2.2.0 was measured with another script (32.5K-token prompt, table above): 77 to 109 tok/s
+decode. The two scripts are not the same, but 2.4.1 decodes the long prompt about 25% faster.
+
 ### Swift 1.5 against Flash-Next: tokens written
 
 The same 7 prompts, 2 runs each, no low output cap (`20261124-185252-verbosity.jsonl`). Swift wrote
@@ -148,24 +188,38 @@ answer the two are equal. Both gave the correct answer to the math, logic and on
 
 ### Inkling-2-Mini
 
-Same script and prompts; the long prompt has 41.9K tokens with the Inkling tokenizer. Context 131K,
-no drafter. Medians of 3 runs (llama.cpp: 1 run).
+Same script and prompts; the long prompt has 41.9K tokens with the Inkling tokenizer. Context 131K.
+Medians of 3 runs (llama.cpp: 1 run).
 
-| Setup | Prefill, long prompt | Decode, long prompt | Decode, short prompts |
-|---|---|---|---|
-| strata, SQ-10 (10.5 GB), `vram-experts-gb=8.1` | 1,715 tok/s (TTFT 24.4 s) | 57 tok/s | 76 tok/s |
-| Maya, UD-Q4_K_XL (17.6 GB), offload path: 8.6 GB of experts in VRAM, 6.1 GB pinned in RAM | 732 tok/s (TTFT 57.3 s) | 57 tok/s | 58 to 74 tok/s |
-| strata, SQ-15 (14.35 GB), `vram-experts-gb=10 ram-experts-gb=2` | 336 tok/s (TTFT 124.7 s) | 34 tok/s | 53 to 58 tok/s |
-| strata, UD-IQ3_XXS (11.7 GB), `vram-experts-gb=9.7` | 907 tok/s (TTFT 46.2 s) | 31 tok/s | 48 to 50 tok/s |
-| strata, UD-Q4_K_XL (17.6 GB), `vram-experts-gb=9.5 ram-experts-gb=5.5` | 483 tok/s | 22 tok/s | 27 to 32 tok/s |
-| strata, UD-Q4_K_XL, Strata's plan (`--vram-experts-gb 4.80 --ram-experts-gb 9.78`) | 447 tok/s | 15 tok/s | 17 to 18 tok/s |
-| llama.cpp Vulkan, UD-IQ3_XXS, every layer on the GPU | 253 tok/s (TTFT 165.8 s) | 37 tok/s | not measured |
-| llama.cpp Vulkan, UD-Q4_K_XL, experts of layers 4, 5, 18 to 23 on the CPU | 263 tok/s | 19 tok/s | 19 to 21 tok/s |
+| Setup | Drafter | Prefill, long prompt | Decode, long prompt | Decode, short prompts |
+|---|---|---|---|---|
+| radiance 2.4.1, IQ4R-V4 (14.43 GiB), `expert_tiered`, 3.25 GiB of experts in pinned RAM | DFlash 2 | 5,014 tok/s (TTFT 8.4 s) | 90 tok/s | 75 to 88 tok/s |
+| strata 0.2.24, SQ-10 (10.5 GB), `vram-experts-gb=8.1` | DFlash 2 | 1,715 tok/s (TTFT 24.4 s) | 71 tok/s | 82 to 111 tok/s |
+| strata 0.2.24, SQ-10, `vram-experts-gb=8.1` | none | 1,734 tok/s (TTFT 24.2 s) | 57 tok/s | 75 to 76 tok/s |
+| strata 0.2.24, GSQ-RCO IQ3_S (11.4 GB), `vram-experts-gb=9.7`, fp8 KV | DFlash 2 | 1,479 tok/s (TTFT 28.4 s) | 52 tok/s | 60 to 79 tok/s |
+| strata 0.2.21, SQ-10, `vram-experts-gb=8.1` | none | 1,715 tok/s (TTFT 24.4 s) | 57 tok/s | 76 tok/s |
+| Maya v1.1.78, UD-Q4_K_XL (17.6 GB), offload path: 8.6 GB of experts in VRAM, 6.1 GB pinned in RAM | none | 732 tok/s (TTFT 57.3 s) | 57 tok/s | 58 to 74 tok/s |
+| strata 0.2.21, SQ-15 (14.35 GB), `vram-experts-gb=10 ram-experts-gb=2` | none | 336 tok/s (TTFT 124.7 s) | 34 tok/s | 53 to 58 tok/s |
+| strata 0.2.21, UD-IQ3_XXS (11.7 GB), `vram-experts-gb=9.7` | none | 907 tok/s (TTFT 46.2 s) | 31 tok/s | 48 to 50 tok/s |
+| strata 0.2.21, UD-Q4_K_XL (17.6 GB), `vram-experts-gb=9.5 ram-experts-gb=5.5` | none | 483 tok/s | 22 tok/s | 27 to 32 tok/s |
+| strata 0.2.21, UD-Q4_K_XL, Strata's plan (`--vram-experts-gb 4.80 --ram-experts-gb 9.78`) | none | 447 tok/s | 15 tok/s | 17 to 18 tok/s |
+| llama.cpp 12679 Vulkan, UD-IQ3_XXS, every layer on the GPU | none | 253 tok/s (TTFT 165.8 s) | 37 tok/s | not measured |
+| llama.cpp 12679 Vulkan, UD-Q4_K_XL, experts of layers 4, 5, 18 to 23 on the CPU | none | 263 tok/s | 19 tok/s | 19 to 21 tok/s |
 
+- radiance IQ4R-V4 is the fastest Inkling setup on the long prompt: 3 times the prefill of Strata
+  and 27% more decode than SQ-10 with DFlash 2. It also has the best fidelity of the setups that fit
+  (KL 0.0066). 9.76 GiB of weights are in VRAM and 3.69 GiB in the pinned host pool (3.25 GiB of
+  experts, 0.45 GiB of token embedding).
+- radiance 2.4.1 serves Inkling only with the DFlash 2 drafter. It refuses the IQ8R file, which
+  carries the DSpark drafter.
+- DFlash 2 makes Strata SQ-10 26% faster on the long prompt and 8 to 47% faster on the short
+  prompts. Prefill does not change. Without the drafter, 0.2.24 and 0.2.21 are equal.
+- Strata 0.2.24 reads the GSQ-RCO IQ3_S GGUF with native GGUF kernels for all 3,072 experts, and
+  no expert stays in RAM. The kernels are slower than those of SQ-10: 27% less decode. The fp16 KV
+  cache does not fit next to its experts, so Strata picks fp8.
 - Maya's offload path copies a missing expert from pinned RAM on the GPU; Strata computes it on the
   CPU, which costs most in prefill (SQ-15 and UD-Q4_K_XL with experts in RAM).
-- Strata's own format is the fastest: its native kernels read SQ-10 directly. A GGUF is transcoded at
-  load, and some UD-IQ3_XXS experts (1.19 GiB) stayed in RAM.
+- Strata 0.2.21 transcoded a GGUF at load, and some UD-IQ3_XXS experts (1.19 GiB) stayed in RAM.
 - Strata's plan for Inkling puts most experts in RAM on this card. Set `vram-experts-gb` to the size
   of the experts in GiB (SQ-10: 8.60 GB, so 8.1).
 - llama.cpp builds the relative-position bias of Inkling as a dense mask, which disables the fast
@@ -173,4 +227,4 @@ no drafter. Medians of 3 runs (llama.cpp: 1 run).
   cards are 15 to 41 tok/s decode.
 - Unsloth's mainline DSpark drafter does not load in llama.cpp build 12679 (`joint_proj` 5120x768
   against 2816x768), and Strata cannot read it either.
-- No amdgpu reset or fault in the kernel log during the runs.
+- Results: `20261203-0807*`, `-0813*`, `-0819*` (Strata) and `20261203-082718-radiance-inkling-iq4r-2.4.1.jsonl`.

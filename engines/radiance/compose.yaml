@@ -5,7 +5,8 @@
 name: clanker-radiance
 
 x-radiance: &radiance
-  image: ${RADIANCE_IMAGE:-docker.io/stilldeadcode/radiance:latest}
+  # radiance 2.4.1.
+  image: ${RADIANCE_IMAGE:-docker.io/stilldeadcode/radiance@sha256:35eeee1966e4f6e04173922e0acbe277ec6f3dc63f123adf43943273b7247db7}
   init: true
   # The config files bind the server to 127.0.0.1:8100.
   network_mode: host
@@ -34,7 +35,7 @@ services:
       - ./radiance.yaml:/etc/radiance/radiance.yaml:ro
     command: --config /etc/radiance/radiance.yaml
 
-  # Inkling-2-Mini IQ8R: the most used experts in VRAM, the others in a pinned host pool.
+  # Inkling-2-Mini IQ4R-V4: the most used experts in VRAM, the others in a pinned host pool.
   inkling:
     <<: *radiance
     container_name: clanker-radiance-inkling

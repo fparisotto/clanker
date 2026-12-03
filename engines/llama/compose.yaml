@@ -3,8 +3,8 @@
 name: clanker-llama
 
 x-llama: &llama
-  # server-vulkan, build 12679 (af5c58347).
-  image: ${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp@sha256:5766735f77edf02ca179264e71e18ed1466e9332912e30f88f7a4ccd0dc6d5b6}
+  # server-vulkan, build 12949 (ee4671584).
+  image: ${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp@sha256:4ad0fff4a6e74ab240338a91b5b66f21043c82298845a4f3b79b55d614e9df80}
   # The server listens on every address inside the container, so the port is bound to loopback here.
   ports:
     - "127.0.0.1:${LLAMA_PORT:-8100}:8080"
@@ -39,8 +39,9 @@ services:
   # in llama.cpp's Q2_0 slot with its MTP head. Stock llama.cpp runs Q2_0 from b11556, which added
   # the Hadamard activation transform the weights need (the Vulkan backend runs it as fwht).
   # PrismML's smaller PTQ1_0 and PQ2_0 files need its fork, which has CUDA and Metal kernels only.
-  # The 7.9 GB file leaves room for a 131K context with a q8_0 KV cache. Drafting: PrismML's preset
-  # for consumer GPUs (up to 3 drafts, no cut-off). Sampling: the Qwen3.8 card's thinking mode.
+  # -fitt sizes the context to keep 1 GiB of VRAM free, with a q8_0 KV cache next to the 7.9 GB
+  # file. Drafting: PrismML's preset for consumer GPUs (up to 3 drafts, no cut-off). Sampling: the
+  # Qwen3.8 card's thinking mode.
   bonsai:
     <<: *llama
     container_name: clanker-llama-bonsai
@@ -50,7 +51,7 @@ services:
       -hf prism-ml/Ternary-Bonsai-2.5-27B-GGUF
       -hff Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf
       -dev Vulkan0
-      -ngl 99 -c 131072
+      -ngl 99 -fitt 1024
       --cache-type-k q8_0 --cache-type-v q8_0
       -fa on --jinja --no-mmproj
       -np 1

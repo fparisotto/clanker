@@ -36,13 +36,13 @@ setup-radiance-qwen: dirs
 serve-radiance-qwen: setup-radiance-qwen
   podman compose -f engines/radiance/compose.yaml run --rm --name clanker-radiance-qwen qwen
 
-# Download Inkling-2-Mini IQ8R for radiance and validate inkling.yaml.
+# Download Inkling-2-Mini IQ4R-V4 for radiance and validate inkling.yaml.
 setup-radiance-inkling: dirs
-  @just fetch {{hf}}/StillDeadcode/inkling-2-mini-iq8r/resolve/de2e80866f6d07ceff9881bf231c15181596e666/inkling-2-mini-iq8r.rad \
-    {{radiance_models}}/inkling-2-mini-iq8r.rad eb05804beaa72d47f52a9a9ae65d880d8370e10826301853b0a60ecb0e6e42e9
+  @just fetch {{hf}}/StillDeadcode/inkling-2-mini-iq4r-v4/resolve/e1eca628d2c9b855d82e0e402a0f1e2d1c54f49e/inkling-2-mini-iq4r-v4.rad \
+    {{radiance_models}}/inkling-2-mini-iq4r-v4.rad 1522e6d7e0432cd8308ba0478a969d678648d0245983d05e964caecb4b03dcc9
   podman compose -f engines/radiance/compose.yaml run --rm inkling --config /etc/radiance/inkling.yaml --check
 
-# Serve Inkling-2-Mini IQ8R on radiance (ROCm).
+# Serve Inkling-2-Mini IQ4R-V4 on radiance (ROCm).
 serve-radiance-inkling: setup-radiance-inkling
   podman compose -f engines/radiance/compose.yaml run --rm --name clanker-radiance-inkling inkling
 
@@ -60,15 +60,6 @@ setup-strata-swift: dirs
 serve-strata-swift: setup-strata-swift
   podman compose -f engines/strata/compose.yaml run --rm --service-ports --name clanker-strata-swift swift
 
-# Build the Maya image and run Maya's own setup for Inkling-2-Mini UD-Q4_K_XL.
-setup-maya-inkling: dirs
-  podman compose -f engines/maya/compose.yaml build
-  podman compose -f engines/maya/compose.yaml run --rm setup-inkling
-
-# Serve Inkling-2-Mini UD-Q4_K_XL on Maya (ROCm).
-serve-maya-inkling: setup-maya-inkling
-  podman compose -f engines/maya/compose.yaml run --rm --name clanker-maya-inkling inkling
-
 # Creates the host directories that the compose files mount.
 [private]
 dirs:
@@ -76,9 +67,7 @@ dirs:
     "$CLANKER_STORAGE/llama/huggingface" \
     "$CLANKER_STORAGE/radiance/models" \
     "$CLANKER_STORAGE/strata/models" "$CLANKER_STORAGE/strata/mtp" "$CLANKER_STORAGE/strata/packs" \
-    "$CLANKER_STORAGE/maya/models" \
-    "$CLANKER_STATE/strata/Strata-data" \
-    "$CLANKER_STATE/maya"
+    "$CLANKER_STATE/strata/Strata-data"
 
 [private]
 fetch url dest sha mark="":

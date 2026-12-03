@@ -9,21 +9,20 @@ memory:
   # The display is on this card: leave room for the desktop.
   gpu-headroom-mib: 1024
 models:
-  # Inkling-2-Mini IQ8R (26.1 GiB file): every routed expert, the attention and the head as int8 in
-  # the Hadamard domain, with Inkling's DSpark drafter and the vision tower. Against the release's
-  # own NVFP4 / MXFP8 weights: mean KL 0.0042, top-1 agreement 98.2% (its model card).
-  # Needs a radiance release after 2.2.0: 2.2.0 has no inkling2 architecture plugin and stops with
-  # "no architecture plugin claims 'inkling2'".
+  # Inkling-2-Mini IQ4R-V4 (14.43 GiB file): every routed expert in IQR-V4's four-bit trellis form,
+  # rotated int8 attention, an int8 head and embedding, incoai's DFlash 2 drafter and the vision
+  # tower. Against the release's own NVFP4 / MXFP8 weights: mean KL 0.0066, top-1 agreement 97.6%
+  # (its model card). Needs radiance 2.3.0 or later; radiance serves Inkling only with DFlash 2.
   inkling-2-mini:
-    model: /models/inkling-2-mini-iq8r.rad
+    model: /models/inkling-2-mini-iq4r-v4.rad
     tp: 1
     max-num-seqs: 1
     max-model-len: 131072
     kv-cache-dtype: i8
-    # The model does not fit in 16 GB: the most used experts stay in VRAM, the others in a pinned
-    # host pool (about 15 GiB of them, plus room).
+    # The model does not fit in 16 GB with the KV cache and the desktop: the most used experts stay
+    # in VRAM, the others in a pinned host pool.
     placement: expert_tiered
-    host-pool-mib: 20480
+    host-pool-mib: 12288
     # Text only: no vision tower in VRAM and no media buffers. Image inputs are refused.
     mm-max-patches: 0
     # The model card's drafter setting: up to 7 drafts, each sequence's window following its

@@ -126,7 +126,7 @@ Context size is measured from the server-reported prompt size. When it passes `c
 
 ## Engines
 
-`engines/` holds a compose file per inference engine: llama.cpp (Vulkan), radiance (ROCm), Strata (ROCm), Maya (ROCm). The `just` recipes download model weights with SHA-256 verification and serve them on port 8100. `engines/BENCHMARKS.md` has the measured prefill and decode numbers.
+`engines/` holds a compose file per inference engine: llama.cpp (Vulkan), radiance (ROCm), Strata (ROCm). The `just` recipes download model weights with SHA-256 verification and serve them on port 8100. `engines/BENCHMARKS.md` has the measured prefill and decode numbers.
 
 ## Layout
 
@@ -144,7 +144,7 @@ Context size is measured from the server-reported prompt size. When it passes `c
 
 ### Bootstrap
 
-The initial commits were written by hand, no AI assistance, the old way: reading the OpenAI API docs, building a bare minimal agent, reading Pi code. Once the minimal agent worked, it started writing itself: clanker runs on a local model and edits its own repository. That is the bootstrap. The local models were mainly the Qwen3.8 family, mostly Qwen3.8-Flash-Next served by Strata with a 132K context, on an AMD Ryzen 9 9950X, 64 GB DDR5 RAM and an AMD Radeon RX 9070 XT. Frontier models touched only `engines/` and the `just` recipes that download and serve the models, where a hosted model helps with hardware, quantization and server choices.
+The initial commits were written by hand, no AI assistance, the old way: reading the OpenAI API docs, building a bare minimal agent, reading Pi code. Once the minimal agent worked, it started writing itself: clanker runs on a local model and edits its own repository. That is the bootstrap. The local models were all from the Qwen3.8 family: initially DaisyRose 27B, served by llama.cpp; right after, Swift 1.5, a Qwen3.8-Flash-Next fine-tune served by Strata with a 131K context, wrote most of the agent code. They ran on an AMD Ryzen 9 9950X, 64 GB DDR5 RAM and an AMD Radeon RX 9070 XT. Frontier models touched only `engines/` and the `just` recipes that download and serve the models, where a hosted model helps with hardware, quantization and server choices.
 
 ### Commands
 
