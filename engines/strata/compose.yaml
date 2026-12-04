@@ -1,5 +1,5 @@
 # Strata on the RX 9070 XT, under rootless podman (`podman compose`).
-# The serve-strata-swift recipe in ../../justfile drives it.
+# The serve-strata-swift and serve-strata-qwen4 recipes in ../../justfile drive it.
 # The model files, the MTP drafter and the prepared packs live in CLANKER_STORAGE/strata; the
 # preset, the key, the logs and the conversation spill in CLANKER_STATE/strata. The setup-strata-swift
 # recipe downloads the model files and writes Strata's finish marker (<file>.done, "sha256 <hash>"),
@@ -39,6 +39,10 @@ x-env: &env
   VISION: "off"
   PARALLEL: "1"
   TUNE: skip
+  # The engine flag --vram-reserve-mib: 1 GiB of VRAM stays free after the load, for the desktop
+  # and other programs. Below about 512 MiB the driver can move GPU memory to system RAM, and
+  # decode then falls to a few tokens a second.
+  STRATA_SET: vram-reserve-mib=1024
   # Strata requires a key once it listens beyond loopback, as it does inside the container.
   API_KEY: ${CLANKER_API_KEY:?set CLANKER_API_KEY in the justfile}
 
@@ -55,5 +59,22 @@ services:
       FAMILY: swift
       MODEL: IQ3_XXS
       KV: int8
+      DRAFTING: auto
+
+  # Qwen4-35B-A3B UD-IQ3_XXS (Unsloth), MoE, 35B parameters, 3B active. Strata 0.2.26 and later run
+  # Qwen 4 on the strata-q4-lite engine; at the first start it writes a trunk view of the model
+  # (16.7 GB) and a pack beside the files, and builds the MTP drafter from the mtp.* tensors of
+  # Qwen's BF16 repo. The most used experts stay in a VRAM cache (10.7 GiB), the others and the
+  # n-gram table in RAM. int8 KV, 131K context: 32K tokens of each QSA layer in VRAM, the rest in
+  # pinned RAM.
+  qwen4:
+    <<: *strata
+    # 0.2.27-rocm-gfx120x.
+    image: ${STRATA_IMAGE:-ghcr.io/niko1221/strata@sha256:965b84333d8450a253025c6b0b38668bb59cbf2e041312162a8966d23c8250bd}
+    container_name: clanker-strata-qwen4
+    environment:
+      <<: *env
+      FAMILY: qwen4-35b-a3b
+      MODEL: UD-IQ3_XXS
       DRAFTING: auto
 

@@ -2,8 +2,8 @@
 
 Measured on 2026-11-24, 2026-11-25, 2026-11-29, 2026-12-03 and 2026-12-04: RX 9070 XT 16 GB (gfx1201), Ryzen 9
 9950X, 64 GB RAM, with the display on the RX 9070 XT. Each row names its engine version. The rows
-with a recipe use the versions that the compose files pin: Strata 0.2.24, radiance 2.4.1, llama.cpp
-build 12949 (v1.1.1 for Qwen 4). The raw results are in `~/.local/state/clanker-bench/*.jsonl`. No amdgpu reset or fault
+with a recipe use the versions that the compose files pin: Strata 0.2.24 (0.2.27 for Qwen 4), radiance 2.4.1, llama.cpp
+build 12949. The raw results are in `~/.local/state/clanker-bench/*.jsonl`. No amdgpu reset or fault
 in the kernel log during any run. When a container stops, amdgpu logs some `Freeing queue vital
 buffer ..., queue evicted` lines: they come from the release of the GPU queues.
 
@@ -15,7 +15,8 @@ have the method and the details.
 
 | Engine | Model | Quant (size) | Prefill, long prompt | Decode, long prompt | Decode, short prompts | Context | Notes |
 |---|---|---|---|---|---|---|---|
-| Strata 0.2.24, ROCm | Swift 1.5 (Qwen3.8-Flash-Next fine-tune, MoE) | IQ3_XXS (76 GB) | 3,308 tok/s | 82 tok/s | 86 to 99 tok/s | 131K | `serve-strata-swift`; experts in RAM, 15 CPU workers; MTP drafter |
+| Strata 0.2.24, ROCm | Swift 1.5 (Qwen3.8-Flash-Next fine-tune, MoE) | IQ3_XXS (76 GB) | 3,607 tok/s | 83 tok/s | 83 to 95 tok/s | 131K | `serve-strata-swift`; experts in RAM, 15 CPU workers; MTP drafter; 1 GiB of VRAM kept free |
+| Strata 0.2.27, ROCm | Qwen4-35B-A3B, MoE | UD-IQ3_XXS (17.21 GB) + n-gram table (11.52 GB) | 3,633 tok/s | 86 tok/s | 108 to 122 tok/s | 131K | `serve-strata-qwen4`; strata-q4-lite engine; 10.20 GiB expert cache in VRAM, the rest in RAM; MTP drafter; 1 GiB of VRAM kept free |
 | Strata 0.2.21, ROCm | Qwen3.8-Flash-Next | IQ3_XXS (76 GB) | 3,121 tok/s | 87 tok/s | 90 to 104 tok/s | 131K | no recipe |
 | radiance 2.4.1, ROCm | Qwen3.8-27B, dense | IQ3R-S-V4 (13.2 GB) | 2,744 tok/s | 96 tok/s | 107 to 117 tok/s | 46K | `serve-radiance-qwen`; DFlash2 drafter |
 | radiance 2.2.0, ROCm | Qwen3.8-27B, dense | IQ3R-S-V4 | 2,885 tok/s (1) | 45 to 49 tok/s (1) | 49 tok/s (1) | 96K | drafter off |
@@ -31,7 +32,7 @@ have the method and the details.
 | llama.cpp 12679, Vulkan | Inkling-2-Mini | UD-IQ3_XXS (11.7 GB) | 253 tok/s | 37 tok/s | not measured | 131K | the other Inkling setups beat it |
 | llama.cpp 12679, Vulkan | Inkling-2-Mini | UD-Q4_K_XL (17.6 GB) | 263 tok/s | 19 tok/s | 19 to 21 tok/s | 131K | experts of 8 layers on the CPU |
 | llama.cpp 12949, Vulkan | Ternary Bonsai 2.5 27B (Qwen3.8-27B, ternary), dense | Q2_0 + MTP head (7.9 GB) | 1,080 tok/s | 77 tok/s | 75 to 91 tok/s | 170K | `serve-llama-bonsai`; `-fitt 1024`, all on the GPU |
-| llama.cpp v1.1.1, Vulkan | Qwen4-35B-A3B, MoE | UD-IQ3_XXS + MTP head (17.21 GB) + n-gram table (11.52 GB) | 1,320 tok/s | 50 tok/s | 47 to 54 tok/s | 131K | `serve-llama-qwen4`; `-fitt 1024 -ub 2048` moves experts to the CPU; n-gram table in RAM; MTP drafter |
+| llama.cpp v1.1.1, Vulkan | Qwen4-35B-A3B, MoE | UD-IQ3_XXS + MTP head (17.21 GB) + n-gram table (11.52 GB) | 1,320 tok/s | 50 tok/s | 47 to 54 tok/s | 131K | recipe removed; `-fitt 1024 -ub 2048` moves experts to the CPU; n-gram table in RAM; MTP drafter |
 | llama.cpp 12949, Vulkan | Swift 1.5 27B (Qwen3.8-27B fine-tune), dense | GSQ-RCO IQ3_S + MTP head (12.12 GB) | 834 tok/s | 56 tok/s | 64 to 66 tok/s | 116K | `serve-llama-swift27b`; `-fitt 1024`; MTP drafter |
 | llama.cpp 12949, Vulkan | DaisyRose 27B, dense | IQ3_XXS (12.2 GB) | 841 tok/s | 56 tok/s | 61 to 69 tok/s | 149K | recipe removed; `-fitt 1024`; MTP drafter |
 | llama.cpp 12359 (Nix), Vulkan | DaisyRose 27B, dense | IQ3_XXS | 790 tok/s | 49 tok/s | 55 to 61 tok/s | 119K | |
@@ -67,7 +68,7 @@ Quant level, distance to the full model:
 
 | Setup | Quant | Fidelity | Reference |
 |---|---|---|---|
-| llama.cpp, Qwen4-35B-A3B | Unsloth UD-IQ3_XXS | not published (UD-IQ4_NL: KLD 0.0474 in a third-party test) | |
+| llama.cpp or strata, Qwen4-35B-A3B | Unsloth UD-IQ3_XXS | 96.4% same top token, KL 0.0337 | Strata's probe against BF16 (qwen4_family.py) |
 | strata, Flash-Next | ISTA IQ3_XXS | 99.4% of the BF16 task average (AIME25 100.0 = BF16, GPQA-D 91.4 against 91.9, LCB v6 86.3 against 87.4); Strata's next-token test: 84.5% same top token as Q8_0, KL 0.202 | ISTA-DASLab, against BF16 |
 | strata, Swift 1.5 | IQ3_XXS | KLD 0.119 code, 0.116 prose | UkisAI, against Swift BF16, 512-token context |
 | radiance, Qwen3.8-27B | IQ3R-S-V4 | KL 0.022, 94.8% same top token | radiance leaderboard, against BF16 |
@@ -264,7 +265,7 @@ Medians of 3 runs (llama.cpp: 1 run).
 
 MoE: 35B parameters, 3B active, 40 layers (3 Gated DeltaNet layers to 1 sparse attention layer),
 256 experts. Unsloth's GGUF has two files: the model with its MTP head, and the per-layer n-gram
-table (engram). `serve-llama-qwen4`, llama.cpp v1.1.1 (`server-vulkan`): the first image with Qwen
+table (engram). llama.cpp v1.1.1 (`server-vulkan`): the first image with Qwen
 4 support (llama.cpp #33626). `-ub 2048`, medians of 3 runs, 2026-12-04, 1.3 GiB of VRAM held by
 the desktop at the start:
 
@@ -296,11 +297,52 @@ the desktop at the start:
   `-ot` override.
 - Prefill is 58% above Swift 1.5 27B on llama.cpp, decode 10% below. The published 198 to 239 tok/s decode comes from an
   RTX 5090, which holds the whole UD-IQ4_NL model in VRAM.
-- The write-up reports no Qwen 4 support in Strata 0.2.25.
 - Results: `20261204-113048-llama-qwen4-iq3xxs-v1.1.1.jsonl` (512) and
   `20261204-1{65322,65939,70521}-llama-qwen4-iq3xxs-v1.1.1-ub{1024,2048,4096}.jsonl`.
 - When each server stops, the kernel logs one `VM memory stats ... is non-zero when fini` line.
   It is no reset or fault.
+
+### Qwen4-35B-A3B on Strata
+
+`serve-strata-qwen4`: Strata 0.2.27 (`rocm-gfx120x`), the strata-q4-lite engine 0.1.74, the same
+UD-IQ3_XXS files as llama.cpp. The first start writes a trunk view of the model
+(16.7 GB), a pack (0.8 GB) and the MTP drafter runtime (0.9 GB, built from the `mtp.*` tensors of
+Qwen's BF16 repo), and reaches `/health` after 161 s. Medians of 3 runs, 2026-12-04:
+
+| Prompt | TTFT | Prefill | Decode (min-max) | MTP acceptance |
+|---|---|---|---|---|
+| `big` (36.1K tokens) | 13.0 s | 2,789 tok/s | 85.4 (84.9-93.7) tok/s | 74 to 79% |
+| `write-fn` | 0.40 s | 220 tok/s | 120.8 (113.4-122.3) tok/s | 75 to 82% |
+| `explain` | 0.37 s | 227 tok/s | 108.1 (107.7-108.5) tok/s | 69 to 73% |
+| `refactor` | 0.54 s | 291 tok/s | 106.8 (101.2-121.4) tok/s | 78 to 81% |
+
+- Against llama.cpp with `-ub 2048`: 2.1 times the prefill on the long prompt, 1.7 times the
+  decode, and a higher MTP acceptance (Strata drafts 3 tokens, llama.cpp 2).
+- The dense part of the model is on the GPU. An expert cache of 10.68 GiB (8,287 experts) holds the
+  most used experts; 15 CPU workers compute the others from a 13 GiB arena in pinned RAM. The
+  n-gram table (10.7 GiB) is in RAM.
+- int8 KV: 32K tokens of each QSA layer in VRAM, the rest (1.29 GiB) in pinned RAM.
+- With Strata's default `--vram-reserve-mib 512`, 495 MiB of VRAM stays free. Strata warns that
+  below 512 MiB the driver can move GPU memory to system RAM. No slowdown happened in this run.
+- Prefill of the long prompt varies from 2,544 to 3,364 tok/s over the three runs.
+- Result: `20261204-172530-strata-qwen4-iq3xxs-0.2.27.jsonl`.
+
+### Strata with 1 GiB of VRAM kept free
+
+Both Strata recipes set `STRATA_SET: vram-reserve-mib=1024`: the engine keeps 1 GiB of VRAM free
+after the load, for the desktop and other programs. The expert cache gets smaller by the same
+amount. Medians of 3 runs, 2026-12-04, one after the other:
+
+| Setup | VRAM free after the load | Expert cache | Prefill, long prompt (TTFT) | Decode, long prompt | Decode, short prompts |
+|---|---|---|---|---|---|
+| Qwen 4, reserve 512 MiB | 495 MiB | 10.68 GiB (8,287 experts) | 2,789 tok/s (13.0 s) | 85.4 tok/s | 107 to 121 tok/s |
+| Qwen 4, reserve 1024 MiB | 1,196 MiB | 10.20 GiB (7,910 experts) | 3,633 tok/s (9.9 s) | 86.4 tok/s | 108 to 122 tok/s |
+| Swift 1.5 on 0.2.24, reserve 512 MiB | | | 3,308 tok/s (10.9 s) | 81.7 tok/s | 86 to 99 tok/s |
+| Swift 1.5 on 0.2.24, reserve 1024 MiB | 1,172 MiB | 9.22 GiB (5,691 experts) | 3,607 tok/s (10.0 s) | 83.2 tok/s | 83 to 95 tok/s |
+
+- The smaller cache costs no measurable speed: every difference is within the spread of the runs.
+- Results: `20261204-173539-strata-qwen4-reserve1024.jsonl` and
+  `20261204-173856-strata-swift-reserve1024.jsonl`.
 
 ### Swift fine-tunes against their base models
 

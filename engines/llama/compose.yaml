@@ -1,5 +1,5 @@
 # llama.cpp (Vulkan) on the RX 9070 XT, under rootless podman (`podman compose`).
-# Recipes in ../../justfile drive it: serve-llama-swift27b, serve-llama-bonsai, serve-llama-qwen4.
+# Recipes in ../../justfile drive it: serve-llama-swift27b, serve-llama-bonsai.
 name: clanker-llama
 
 x-llama: &llama
@@ -54,31 +54,6 @@ services:
       -dev Vulkan0
       -ngl 99 -fitt 1024 -ub 256
       --cache-type-k q4_0 --cache-type-v q4_0
-      -fa on --jinja --no-mmproj
-      -np 1
-      --spec-type draft-mtp --spec-draft-n-max 2
-      --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.00
-
-  # Qwen4-35B-A3B UD-IQ3_XXS (Unsloth): MoE, 35B parameters, 3B active, with its MTP head. Two
-  # files: the first holds the model and the MTP head (17.21 GB), the second the per-layer n-gram
-  # table (engram, 11.52 GB). llama.cpp keeps the table in RAM through mmap, as an input-layer
-  # tensor. The first file does not fit in VRAM next to the desktop, so -fitt moves experts to the
-  # CPU to keep 1 GiB free. -ub 2048 gives 86% more prefill than the default for 12% less decode.
-  # -fitt moves nothing when -ngl or -ot is set, so the service sets neither. Qwen 4 needs
-  # llama.cpp v1.1.1 or later.
-  qwen4:
-    <<: *llama
-    # server-vulkan, v1.1.1 (1579b0254).
-    image: ${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp@sha256:ad33cc91a3d9b43b2dcc15beeab85801dfcba30520bd4666133aad5bc0f1cea3}
-    container_name: clanker-llama-qwen4
-    volumes:
-      - ${CLANKER_STORAGE:?run through the justfile}/llama/huggingface:/root/.cache/huggingface
-    command: >-
-      -hf unsloth/Qwen4-35B-A3B-GGUF
-      -hff UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf
-      -dev Vulkan0
-      -fitt 1024 -c 131072 -ub 2048
-      --cache-type-k q8_0 --cache-type-v q8_0
       -fa on --jinja --no-mmproj
       -np 1
       --spec-type draft-mtp --spec-draft-n-max 2

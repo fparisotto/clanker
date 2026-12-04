@@ -26,10 +26,6 @@ serve-llama-bonsai: dirs
 serve-llama-swift27b: dirs
   podman compose -f engines/llama/compose.yaml run --rm --service-ports --name clanker-llama-swift27b swift27b
 
-# Serve Qwen4-35B-A3B UD-IQ3_XXS with its MTP head on llama.cpp (Vulkan).
-serve-llama-qwen4: dirs
-  podman compose -f engines/llama/compose.yaml run --rm --service-ports --name clanker-llama-qwen4 qwen4
-
 # Download Qwen3.8-27B IQ3R-S-V4 for radiance and validate radiance.yaml.
 setup-radiance-qwen: dirs
   @just fetch {{hf}}/StillDeadcode/qwen3.8-27b-iqr-v4/resolve/e5f1b3ef70741d705a64a28b852acf3fcefcead7/qwen3.8-27b-iq3r-s-v4.rad \
@@ -63,6 +59,21 @@ setup-strata-swift: dirs
 # Serve Swift 1.5 IQ3_XXS on Strata (ROCm).
 serve-strata-swift: setup-strata-swift
   podman compose -f engines/strata/compose.yaml run --rm --service-ports --name clanker-strata-swift swift
+
+# The names, revision and hashes are Strata's (qwen4_family.py): the n-gram table is the same file
+# in every quant, under the UD-Q4_K_XL name.
+# Download Qwen4-35B-A3B UD-IQ3_XXS for Strata.
+setup-strata-qwen4: dirs
+  #!/usr/bin/env bash
+  set -euo pipefail
+  src={{hf}}/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c
+  dst={{strata_models}}/qwen4-35b-a3b
+  just fetch "$src/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf" "$dst/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf" 5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb mark
+  just fetch "$src/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf" "$dst/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf" 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4 mark
+
+# Serve Qwen4-35B-A3B UD-IQ3_XXS on Strata (ROCm).
+serve-strata-qwen4: setup-strata-qwen4
+  podman compose -f engines/strata/compose.yaml run --rm --service-ports --name clanker-strata-qwen4 qwen4
 
 # Creates the host directories that the compose files mount.
 [private]
