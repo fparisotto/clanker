@@ -26,6 +26,10 @@ serve-llama-bonsai: dirs
 serve-llama-swift27b: dirs
   podman compose -f engines/llama/compose.yaml run --rm --service-ports --name clanker-llama-swift27b swift27b
 
+# Serve Qwen4-35B-A3B UD-IQ3_XXS with its MTP head on llama.cpp (Vulkan).
+serve-llama-qwen4: dirs
+  podman compose -f engines/llama/compose.yaml run --rm --service-ports --name clanker-llama-qwen4 qwen4
+
 # Download Qwen3.8-27B IQ3R-S-V4 for radiance and validate radiance.yaml.
 setup-radiance-qwen: dirs
   @just fetch {{hf}}/StillDeadcode/qwen3.8-27b-iqr-v4/resolve/e5f1b3ef70741d705a64a28b852acf3fcefcead7/qwen3.8-27b-iq3r-s-v4.rad \

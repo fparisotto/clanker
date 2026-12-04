@@ -1,9 +1,9 @@
 # Engine benchmarks
 
-Measured on 2026-11-24, 2026-11-25, 2026-11-29 and 2026-12-03: RX 9070 XT 16 GB (gfx1201), Ryzen 9
+Measured on 2026-11-24, 2026-11-25, 2026-11-29, 2026-12-03 and 2026-12-04: RX 9070 XT 16 GB (gfx1201), Ryzen 9
 9950X, 64 GB RAM, with the display on the RX 9070 XT. Each row names its engine version. The rows
 with a recipe use the versions that the compose files pin: Strata 0.2.24, radiance 2.4.1, llama.cpp
-build 12949. The raw results are in `~/.local/state/clanker-bench/*.jsonl`. No amdgpu reset or fault
+build 12949 (v1.1.1 for Qwen 4). The raw results are in `~/.local/state/clanker-bench/*.jsonl`. No amdgpu reset or fault
 in the kernel log during any run. When a container stops, amdgpu logs some `Freeing queue vital
 buffer ..., queue evicted` lines: they come from the release of the GPU queues.
 
@@ -31,6 +31,7 @@ have the method and the details.
 | llama.cpp 12679, Vulkan | Inkling-2-Mini | UD-IQ3_XXS (11.7 GB) | 253 tok/s | 37 tok/s | not measured | 131K | the other Inkling setups beat it |
 | llama.cpp 12679, Vulkan | Inkling-2-Mini | UD-Q4_K_XL (17.6 GB) | 263 tok/s | 19 tok/s | 19 to 21 tok/s | 131K | experts of 8 layers on the CPU |
 | llama.cpp 12949, Vulkan | Ternary Bonsai 2.5 27B (Qwen3.8-27B, ternary), dense | Q2_0 + MTP head (7.9 GB) | 1,080 tok/s | 77 tok/s | 75 to 91 tok/s | 170K | `serve-llama-bonsai`; `-fitt 1024`, all on the GPU |
+| llama.cpp v1.1.1, Vulkan | Qwen4-35B-A3B, MoE | UD-IQ3_XXS + MTP head (17.21 GB) + n-gram table (11.52 GB) | 709 tok/s | 58 tok/s | 53 to 57 tok/s | 131K | `serve-llama-qwen4`; `-fitt 1024` moves experts to the CPU; n-gram table in RAM; MTP drafter |
 | llama.cpp 12949, Vulkan | Swift 1.5 27B (Qwen3.8-27B fine-tune), dense | GSQ-RCO IQ3_S + MTP head (12.12 GB) | 834 tok/s | 56 tok/s | 64 to 66 tok/s | 116K | `serve-llama-swift27b`; `-fitt 1024`; MTP drafter |
 | llama.cpp 12949, Vulkan | DaisyRose 27B, dense | IQ3_XXS (12.2 GB) | 841 tok/s | 56 tok/s | 61 to 69 tok/s | 149K | recipe removed; `-fitt 1024`; MTP drafter |
 | llama.cpp 12359 (Nix), Vulkan | DaisyRose 27B, dense | IQ3_XXS | 790 tok/s | 49 tok/s | 55 to 61 tok/s | 119K | |
@@ -38,7 +39,7 @@ have the method and the details.
 
 The context of the llama.cpp rows comes from `-fitt`, which sizes it from the VRAM that is free at
 the start: DaisyRose got 149K in the morning and 123K in the afternoon of 2026-12-03, with the
-same flags.
+same flags. The Qwen 4 row sets `-c 131072`, so `-fitt` moves experts to the CPU instead.
 
 (1) Another benchmark script, with a 32.5K-token prompt. The other rows: `bench/` (its README has
 the prompts and formulas), long prompt 36.2K tokens (41.9K with the Inkling tokenizer).
@@ -54,6 +55,7 @@ Model level, full precision:
 |---|---|---|---|---|---|
 | Qwen3.8-Flash-Next | 29 (one source) | 58.7 | 62.5 | 91.9 | Qwen model card |
 | Swift 1.5 | - | - | - | - | UkisAI: "accuracy loss <1% vs base", 63.4% fewer thinking tokens |
+| Qwen4-35B-A3B | 25 (index v5.0.2) | 61.8 | - | - | Qwen's chart, through a third-party write-up |
 | Qwen3.8-27B | 20 (xhigh), 17 (medium) | 42.2 | 61.7 | 90.3 | Qwen model card |
 | Swift 1.5 27B | - | - | - | - | UkisAI: Terminal-Bench 2.1 72.1 against 69.2 for Qwen3.8-27B; 58.5% fewer thinking tokens |
 | DaisyRose 27B (Qwen3.8-27B + RL) | - | 46.2 | - | - | RadixArk's own runs |
@@ -65,6 +67,7 @@ Quant level, distance to the full model:
 
 | Setup | Quant | Fidelity | Reference |
 |---|---|---|---|
+| llama.cpp, Qwen4-35B-A3B | Unsloth UD-IQ3_XXS | not published (UD-IQ4_NL: KLD 0.0474 in a third-party test) | |
 | strata, Flash-Next | ISTA IQ3_XXS | 99.4% of the BF16 task average (AIME25 100.0 = BF16, GPQA-D 91.4 against 91.9, LCB v6 86.3 against 87.4); Strata's next-token test: 84.5% same top token as Q8_0, KL 0.202 | ISTA-DASLab, against BF16 |
 | strata, Swift 1.5 | IQ3_XXS | KLD 0.119 code, 0.116 prose | UkisAI, against Swift BF16, 512-token context |
 | radiance, Qwen3.8-27B | IQ3R-S-V4 | KL 0.022, 94.8% same top token | radiance leaderboard, against BF16 |
@@ -256,6 +259,32 @@ Medians of 3 runs (llama.cpp: 1 run).
 - Unsloth's mainline DSpark drafter does not load in llama.cpp build 12679 (`joint_proj` 5120x768
   against 2816x768), and Strata cannot read it either.
 - Results: `20261203-0807*`, `-0813*`, `-0819*` (Strata) and `20261203-082718-radiance-inkling-iq4r-2.4.1.jsonl`.
+
+### Qwen4-35B-A3B
+
+MoE: 35B parameters, 3B active, 40 layers (3 Gated DeltaNet layers to 1 sparse attention layer),
+256 experts. Unsloth's GGUF has two files: the model with its MTP head, and the per-layer n-gram
+table (engram). `serve-llama-qwen4`, llama.cpp v1.1.1 (`server-vulkan`): the first image with Qwen
+4 support (llama.cpp #33626). Medians of 3 runs, 2026-12-04, 1.3 GiB of VRAM held by the desktop at
+the start:
+
+| Prompt | TTFT | Prefill | Decode (min-max) | MTP acceptance |
+|---|---|---|---|---|
+| `big` (36.1K tokens) | 51.0 s | 709 tok/s | 57.5 (54.6-61.0) tok/s | 57 to 71% |
+| `write-fn` | 0.51 s | 172 tok/s | 55.2 (52.0-58.1) tok/s | 46 to 57% |
+| `explain` | 0.49 s | 171 tok/s | 53.4 (51.6-55.2) tok/s | 45 to 52% |
+| `refactor` | 0.56 s | 289 tok/s | 56.7 (55.9-57.2) tok/s | 53 to 56% |
+
+- The first file (17.21 GB) does not fit in VRAM. `-fitt 1024` moves experts to the CPU and keeps
+  1 GiB free: 15.2 GiB of VRAM in use.
+- `-fitt` moves nothing when the command sets `-ngl` or `-ot`. With `-ngl 99`, every layer went to
+  the GPU and 4.9 GiB spilled to system RAM through GTT.
+- The n-gram table is an input-layer tensor, so llama.cpp keeps it in RAM through mmap without an
+  `-ot` override.
+- The speed equals Swift 1.5 27B on llama.cpp. The published 198 to 239 tok/s decode comes from an
+  RTX 5090, which holds the whole UD-IQ4_NL model in VRAM.
+- The write-up reports no Qwen 4 support in Strata 0.2.25.
+- Result: `20261204-113048-llama-qwen4-iq3xxs-v1.1.1.jsonl`.
 
 ### Swift fine-tunes against their base models
 
