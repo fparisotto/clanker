@@ -31,7 +31,7 @@ have the method and the details.
 | llama.cpp 12679, Vulkan | Inkling-2-Mini | UD-IQ3_XXS (11.7 GB) | 253 tok/s | 37 tok/s | not measured | 131K | the other Inkling setups beat it |
 | llama.cpp 12679, Vulkan | Inkling-2-Mini | UD-Q4_K_XL (17.6 GB) | 263 tok/s | 19 tok/s | 19 to 21 tok/s | 131K | experts of 8 layers on the CPU |
 | llama.cpp 12949, Vulkan | Ternary Bonsai 2.5 27B (Qwen3.8-27B, ternary), dense | Q2_0 + MTP head (7.9 GB) | 1,080 tok/s | 77 tok/s | 75 to 91 tok/s | 170K | `serve-llama-bonsai`; `-fitt 1024`, all on the GPU |
-| llama.cpp v1.1.1, Vulkan | Qwen4-35B-A3B, MoE | UD-IQ3_XXS + MTP head (17.21 GB) + n-gram table (11.52 GB) | 709 tok/s | 58 tok/s | 53 to 57 tok/s | 131K | `serve-llama-qwen4`; `-fitt 1024` moves experts to the CPU; n-gram table in RAM; MTP drafter |
+| llama.cpp v1.1.1, Vulkan | Qwen4-35B-A3B, MoE | UD-IQ3_XXS + MTP head (17.21 GB) + n-gram table (11.52 GB) | 1,320 tok/s | 50 tok/s | 47 to 54 tok/s | 131K | `serve-llama-qwen4`; `-fitt 1024 -ub 2048` moves experts to the CPU; n-gram table in RAM; MTP drafter |
 | llama.cpp 12949, Vulkan | Swift 1.5 27B (Qwen3.8-27B fine-tune), dense | GSQ-RCO IQ3_S + MTP head (12.12 GB) | 834 tok/s | 56 tok/s | 64 to 66 tok/s | 116K | `serve-llama-swift27b`; `-fitt 1024`; MTP drafter |
 | llama.cpp 12949, Vulkan | DaisyRose 27B, dense | IQ3_XXS (12.2 GB) | 841 tok/s | 56 tok/s | 61 to 69 tok/s | 149K | recipe removed; `-fitt 1024`; MTP drafter |
 | llama.cpp 12359 (Nix), Vulkan | DaisyRose 27B, dense | IQ3_XXS | 790 tok/s | 49 tok/s | 55 to 61 tok/s | 119K | |
@@ -265,26 +265,42 @@ Medians of 3 runs (llama.cpp: 1 run).
 MoE: 35B parameters, 3B active, 40 layers (3 Gated DeltaNet layers to 1 sparse attention layer),
 256 experts. Unsloth's GGUF has two files: the model with its MTP head, and the per-layer n-gram
 table (engram). `serve-llama-qwen4`, llama.cpp v1.1.1 (`server-vulkan`): the first image with Qwen
-4 support (llama.cpp #33626). Medians of 3 runs, 2026-12-04, 1.3 GiB of VRAM held by the desktop at
-the start:
+4 support (llama.cpp #33626). `-ub 2048`, medians of 3 runs, 2026-12-04, 1.3 GiB of VRAM held by
+the desktop at the start:
 
 | Prompt | TTFT | Prefill | Decode (min-max) | MTP acceptance |
 |---|---|---|---|---|
-| `big` (36.1K tokens) | 51.0 s | 709 tok/s | 57.5 (54.6-61.0) tok/s | 57 to 71% |
-| `write-fn` | 0.51 s | 172 tok/s | 55.2 (52.0-58.1) tok/s | 46 to 57% |
-| `explain` | 0.49 s | 171 tok/s | 53.4 (51.6-55.2) tok/s | 45 to 52% |
-| `refactor` | 0.56 s | 289 tok/s | 56.7 (55.9-57.2) tok/s | 53 to 56% |
+| `big` (36.1K tokens) | 27.4 s | 1,320 tok/s | 50.4 (50.0-52.9) tok/s | 55 to 62% |
+| `write-fn` | 0.59 s | 146 tok/s | 52.0 (51.1-52.1) tok/s | 52 to 53% |
+| `explain` | 0.60 s | 145 tok/s | 47.1 (46.9-48.3) tok/s | 43 to 44% |
+| `refactor` | 0.66 s | 245 tok/s | 53.5 (53.4-54.8) tok/s | 55 to 59% |
 
 - The first file (17.21 GB) does not fit in VRAM. `-fitt 1024` moves experts to the CPU and keeps
-  1 GiB free: 15.2 GiB of VRAM in use.
+  1 GiB free.
+- `-ub` sets the size of a prefill batch. A larger batch needs a larger compute buffer, so `-fitt`
+  moves more experts to the CPU: prefill gets faster, decode slower. Runs one after the other,
+  except 512 (5 hours earlier):
+
+  | `-ub` | VRAM in use | Prefill, long prompt (TTFT) | Decode, long prompt | Decode, short prompts |
+  |---|---|---|---|---|
+  | 512 (default) | 15.2 GiB | 709 tok/s (51.0 s) | 57.5 tok/s | 53 to 57 tok/s |
+  | 1024 | 15.4 GiB | 975 tok/s (37.1 s) | 51.4 tok/s | 50 to 55 tok/s |
+  | 2048 | 14.8 GiB | 1,320 tok/s (27.4 s) | 50.4 tok/s | 47 to 54 tok/s |
+  | 4096, `-b 4096` | 13.8 GiB | 1,649 tok/s (21.9 s) | 45.0 tok/s | 43 to 46 tok/s |
+
+  The recipe uses 2048: 86% more prefill than 512 for 12% less decode. An agent prefills every
+  tool output, so prefill counts more. 4096 gives 25% more prefill for 11% less decode.
 - `-fitt` moves nothing when the command sets `-ngl` or `-ot`. With `-ngl 99`, every layer went to
   the GPU and 4.9 GiB spilled to system RAM through GTT.
 - The n-gram table is an input-layer tensor, so llama.cpp keeps it in RAM through mmap without an
   `-ot` override.
-- The speed equals Swift 1.5 27B on llama.cpp. The published 198 to 239 tok/s decode comes from an
+- Prefill is 58% above Swift 1.5 27B on llama.cpp, decode 10% below. The published 198 to 239 tok/s decode comes from an
   RTX 5090, which holds the whole UD-IQ4_NL model in VRAM.
 - The write-up reports no Qwen 4 support in Strata 0.2.25.
-- Result: `20261204-113048-llama-qwen4-iq3xxs-v1.1.1.jsonl`.
+- Results: `20261204-113048-llama-qwen4-iq3xxs-v1.1.1.jsonl` (512) and
+  `20261204-1{65322,65939,70521}-llama-qwen4-iq3xxs-v1.1.1-ub{1024,2048,4096}.jsonl`.
+- When each server stops, the kernel logs one `VM memory stats ... is non-zero when fini` line.
+  It is no reset or fault.
 
 ### Swift fine-tunes against their base models
 
