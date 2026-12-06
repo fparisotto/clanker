@@ -32,6 +32,16 @@ setup-radiance-swiftinkling: dirs
 serve-radiance-swiftinkling: setup-radiance-swiftinkling
   podman compose -f engines/radiance/compose.yaml run --rm --name clanker-radiance-swiftinkling swift-inkling
 
+# Download Qwen4-35B-A3B IQ3R-V4 for radiance and validate qwen4.yaml.
+setup-radiance-qwen4: dirs
+  @just fetch {{hf}}/StillDeadcode/qwen4-35b-a3b-iqr-v4/resolve/0eb178de4c0a6861f9889d183778761b321fdac6/qwen4-35b-a3b-iq3r-v4-df2.rad \
+    {{radiance_models}}/qwen4-35b-a3b-iq3r-v4-df2.rad b41ff656ed96a4bd632fe0369cc406582acd265f52e8f3a04c270fd93d62daad
+  podman compose -f engines/radiance/compose.yaml run --rm qwen4 --config /etc/radiance/qwen4.yaml --check
+
+# Serve Qwen4-35B-A3B IQ3R-V4 on radiance (ROCm).
+serve-radiance-qwen4: setup-radiance-qwen4
+  podman compose -f engines/radiance/compose.yaml run --rm --name clanker-radiance-qwen4 qwen4
+
 # Download Swift 1.5 IQ3_XXS for Strata.
 setup-strata-swift: dirs
   #!/usr/bin/env bash
@@ -45,21 +55,6 @@ setup-strata-swift: dirs
 # Serve Swift 1.5 IQ3_XXS on Strata (ROCm).
 serve-strata-swift: setup-strata-swift
   podman compose -f engines/strata/compose.yaml run --rm --service-ports --name clanker-strata-swift swift
-
-# The names, revision and hashes are Strata's (qwen4_family.py): the n-gram table is the same file
-# in every quant, under the UD-Q4_K_XL name.
-# Download Qwen4-35B-A3B UD-IQ3_XXS for Strata.
-setup-strata-qwen4: dirs
-  #!/usr/bin/env bash
-  set -euo pipefail
-  src={{hf}}/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c
-  dst={{strata_models}}/qwen4-35b-a3b
-  just fetch "$src/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf" "$dst/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf" 5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb mark
-  just fetch "$src/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf" "$dst/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf" 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4 mark
-
-# Serve Qwen4-35B-A3B UD-IQ3_XXS on Strata (ROCm).
-serve-strata-qwen4: setup-strata-qwen4
-  podman compose -f engines/strata/compose.yaml run --rm --service-ports --name clanker-strata-qwen4 qwen4
 
 # Creates the host directories that the compose files mount.
 [private]

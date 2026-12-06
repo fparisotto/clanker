@@ -16,7 +16,8 @@ have the method and the details.
 | Engine | Model | Quant (size) | Prefill, long prompt | Decode, long prompt | Decode, short prompts | Context | Notes |
 |---|---|---|---|---|---|---|---|
 | Strata 0.2.28, ROCm | Swift 1.5 (Qwen3.8-Flash-Next fine-tune, MoE) | IQ3_XXS (76 GB) | 3,033 tok/s | 85 tok/s | 83 to 99 tok/s | 131K | `serve-strata-swift`; experts in RAM, 15 CPU workers; MTP drafter; 1 GiB of VRAM kept free |
-| Strata 0.2.28, ROCm | Qwen4-35B-A3B, MoE | UD-IQ3_XXS (17.21 GB) + n-gram table (11.52 GB) | 3,662 tok/s | 88 tok/s | 112 to 125 tok/s | 131K | `serve-strata-qwen4`; strata-q4-lite engine; 10.18 GiB expert cache in VRAM, the rest in RAM; MTP drafter; 1 GiB of VRAM kept free |
+| radiance 2.6.0, ROCm | Qwen4-35B-A3B, MoE | IQ3R-V4 (37.95 GiB, 19.07 GiB of it the n-gram table) | 9,621 tok/s | 181 tok/s | 203 to 250 tok/s | 262K | `serve-radiance-qwen4`; DFlash2 drafter (3 tokens); experts in VRAM and in a 12.95 GiB pinned host pool; n-gram table read from disk |
+| Strata 0.2.28, ROCm | Qwen4-35B-A3B, MoE | UD-IQ3_XXS (17.21 GB) + n-gram table (11.52 GB) | 3,662 tok/s | 88 tok/s | 112 to 125 tok/s | 131K | recipe removed; strata-q4-lite engine; 10.18 GiB expert cache in VRAM, the rest in RAM; MTP drafter; 1 GiB of VRAM kept free |
 | Strata 0.2.21, ROCm | Qwen3.8-Flash-Next | IQ3_XXS (76 GB) | 3,121 tok/s | 87 tok/s | 90 to 104 tok/s | 131K | no recipe |
 | radiance 2.6.0, ROCm | Qwen3.8-27B, dense | IQ3R-S-V4 (13.2 GB) | 2,664 tok/s | 104 tok/s | 100 to 117 tok/s | 46K | recipe removed; DFlash2 drafter |
 | radiance 2.2.0, ROCm | Qwen3.8-27B, dense | IQ3R-S-V4 | 2,885 tok/s (1) | 45 to 49 tok/s (1) | 49 tok/s (1) | 96K | drafter off |
@@ -331,7 +332,7 @@ the desktop at the start:
 
 ### Qwen4-35B-A3B on Strata
 
-`serve-strata-qwen4`: Strata 0.2.27 (`rocm-gfx120x`), the strata-q4-lite engine 0.1.74, the same
+The recipe `serve-strata-qwen4` (removed): Strata 0.2.27 (`rocm-gfx120x`), the strata-q4-lite engine 0.1.74, the same
 UD-IQ3_XXS files as llama.cpp. The first start writes a trunk view of the model
 (16.7 GB), a pack (0.8 GB) and the MTP drafter runtime (0.9 GB, built from the `mtp.*` tensors of
 Qwen's BF16 repo), and reaches `/health` after 161 s. Medians of 3 runs, 2026-12-04:
@@ -370,6 +371,34 @@ amount. Medians of 3 runs, 2026-12-04, one after the other:
 - The smaller cache costs no measurable speed: every difference is within the spread of the runs.
 - Results: `20261204-173539-strata-qwen4-reserve1024.jsonl` and
   `20261204-173856-strata-swift-reserve1024.jsonl`.
+
+### Qwen4-35B-A3B on radiance
+
+`serve-radiance-qwen4`: radiance 2.6.0, the radiance author's IQ3R-V4 build
+(`StillDeadcode/qwen4-35b-a3b-iqr-v4`), with RadixArk's DFlash2 drafter at the model card's depth
+of 3 tokens. Medians of 3 runs, 2026-12-06:
+
+| Prompt | TTFT | Prefill | Decode (min-max) |
+|---|---|---|---|
+| `big` (36.1K tokens) | 3.77 s | 9,602 tok/s | 199.9 (173.8-207.7) tok/s |
+| `write-fn` | 0.05 s | 1,946 tok/s | 218.7 (211.2-227.8) tok/s |
+| `explain` | 0.04 s | 1,979 tok/s | 219.6 (193.6-224.3) tok/s |
+| `refactor` | 0.06 s | 2,781 tok/s | 230.5 (226.5-236.1) tok/s |
+
+- Against Strata 0.2.28 with UD-IQ3_XXS: 2.6 times the prefill on the long prompt, 2.3 times the
+  decode on the long prompt and 1.8 to 2.0 times on the short prompts. Start to `/health`: 40 s.
+- Quality of the quants, each against BF16 on its publisher's texts: IQ3R-V4 mean KL 0.034, 93.9%
+  same top token; UD-IQ3_XXS KL 0.034, 96.4%.
+- A check of the answers: a correct Python function, a correct sum, and the secret word found at
+  the start of a 46,863-token prompt.
+- `expert_tiered`: 10.88 GiB of weights and 1.47 GiB of KV cache in VRAM, a 12.95 GiB pinned host
+  pool, 32 linear-state checkpoints in pinned RAM (1.97 GiB). The n-gram table is read from disk.
+- Result: `20261206-190703-radiance-qwen4-iq3r-2.6.0.jsonl`.
+- With a 256K context (`max-model-len: 262144`, the recipe's value) the KV cache takes 2.81 GiB of
+  VRAM and the weights 9.30 GiB, against 1.47 and 10.88 GiB at 128K. Prefill 9,621 tok/s, decode
+  181.4 (146.4-221.0) tok/s on the long prompt and 203 to 250 tok/s on the short prompts: equal to
+  128K within the spread of the runs. The secret word at the start of a 203,737-token prompt was
+  found. Result: `20261206-191419-radiance-qwen4-iq3r-2.6.0-256k.jsonl`.
 
 ### Strata 0.2.28
 
