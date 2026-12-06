@@ -9,11 +9,12 @@ memory:
   # The display is on this card: leave room for the desktop.
   gpu-headroom-mib: 1024
 models:
-  # Qwen4-35B-A3B IQ3R-V4 (37.95 GiB file), the radiance author's build: IQR-V4 experts, RadixArk's
-  # DFlash2 drafter and the vision tower. Against BF16: mean KL 0.034, top-1 agreement 93.9% (its
-  # model card). The file holds the 19.07 GiB n-gram table, which is read from disk.
+  # Qwen4-35B-A3B IQ4R-V4 (40.52 GiB file), the radiance author's build: IQR-V4 experts, RadixArk's
+  # DFlash2 drafter and the vision tower. Against BF16: mean KL 0.022, top-1 agreement 95.1% (its
+  # model card). The IQ3R-V4 build (KL 0.034) runs at the same speed on this card. The file holds
+  # the 19.07 GiB n-gram table, which is read from disk.
   qwen4-35b-a3b:
-    model: /models/qwen4-35b-a3b-iq3r-v4-df2.rad
+    model: /models/qwen4-35b-a3b-iq4r-v4-df2.rad
     tp: 1
     max-num-seqs: 1
     # 256K tokens: 2.81 GiB of int8 KV cache in VRAM, taken from the experts; the speed equals 128K
@@ -24,7 +25,7 @@ models:
     # The model card's value; each slot holds a checkpoint of the linear-attention state in pinned
     # host memory.
     checkpoint-slots: 32
-    # About 18.9 GiB of weights for the GPU: the most used experts stay in VRAM, the others in a
+    # About 21.5 GiB of weights for the GPU: the most used experts stay in VRAM, the others in a
     # pinned host pool.
     placement: expert_tiered
     host-pool-mib: 12288

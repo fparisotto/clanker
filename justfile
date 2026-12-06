@@ -32,13 +32,13 @@ setup-radiance-swiftinkling: dirs
 serve-radiance-swiftinkling: setup-radiance-swiftinkling
   podman compose -f engines/radiance/compose.yaml run --rm --name clanker-radiance-swiftinkling swift-inkling
 
-# Download Qwen4-35B-A3B IQ3R-V4 for radiance and validate qwen4.yaml.
+# Download Qwen4-35B-A3B IQ4R-V4 for radiance and validate qwen4.yaml.
 setup-radiance-qwen4: dirs
-  @just fetch {{hf}}/StillDeadcode/qwen4-35b-a3b-iqr-v4/resolve/0eb178de4c0a6861f9889d183778761b321fdac6/qwen4-35b-a3b-iq3r-v4-df2.rad \
-    {{radiance_models}}/qwen4-35b-a3b-iq3r-v4-df2.rad b41ff656ed96a4bd632fe0369cc406582acd265f52e8f3a04c270fd93d62daad
+  @just fetch {{hf}}/StillDeadcode/qwen4-35b-a3b-iqr-v4/resolve/0eb178de4c0a6861f9889d183778761b321fdac6/qwen4-35b-a3b-iq4r-v4-df2.rad \
+    {{radiance_models}}/qwen4-35b-a3b-iq4r-v4-df2.rad 22a77600f3848e6697bef8ca68754bc30a5f8e51a539c4a38ae07a61c35d2c43
   podman compose -f engines/radiance/compose.yaml run --rm qwen4 --config /etc/radiance/qwen4.yaml --check
 
-# Serve Qwen4-35B-A3B IQ3R-V4 on radiance (ROCm).
+# Serve Qwen4-35B-A3B IQ4R-V4 on radiance (ROCm).
 serve-radiance-qwen4: setup-radiance-qwen4
   podman compose -f engines/radiance/compose.yaml run --rm --name clanker-radiance-qwen4 qwen4
 

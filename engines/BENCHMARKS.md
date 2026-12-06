@@ -16,7 +16,7 @@ have the method and the details.
 | Engine | Model | Quant (size) | Prefill, long prompt | Decode, long prompt | Decode, short prompts | Context | Notes |
 |---|---|---|---|---|---|---|---|
 | Strata 0.2.28, ROCm | Swift 1.5 (Qwen3.8-Flash-Next fine-tune, MoE) | IQ3_XXS (76 GB) | 3,033 tok/s | 85 tok/s | 83 to 99 tok/s | 131K | `serve-strata-swift`; experts in RAM, 15 CPU workers; MTP drafter; 1 GiB of VRAM kept free |
-| radiance 2.6.0, ROCm | Qwen4-35B-A3B, MoE | IQ3R-V4 (37.95 GiB, 19.07 GiB of it the n-gram table) | 9,621 tok/s | 181 tok/s | 203 to 250 tok/s | 262K | `serve-radiance-qwen4`; DFlash2 drafter (3 tokens); experts in VRAM and in a 12.95 GiB pinned host pool; n-gram table read from disk |
+| radiance 2.6.0, ROCm | Qwen4-35B-A3B, MoE | IQ4R-V4 (40.52 GiB, 19.07 GiB of it the n-gram table) | 9,414 tok/s | 208 tok/s | 197 to 219 tok/s | 262K | `serve-radiance-qwen4`; DFlash2 drafter (3 tokens); experts in VRAM and in a 12.95 GiB pinned host pool; n-gram table read from disk |
 | Strata 0.2.28, ROCm | Qwen4-35B-A3B, MoE | UD-IQ3_XXS (17.21 GB) + n-gram table (11.52 GB) | 3,662 tok/s | 88 tok/s | 112 to 125 tok/s | 131K | recipe removed; strata-q4-lite engine; 10.18 GiB expert cache in VRAM, the rest in RAM; MTP drafter; 1 GiB of VRAM kept free |
 | Strata 0.2.21, ROCm | Qwen3.8-Flash-Next | IQ3_XXS (76 GB) | 3,121 tok/s | 87 tok/s | 90 to 104 tok/s | 131K | no recipe |
 | radiance 2.6.0, ROCm | Qwen3.8-27B, dense | IQ3R-S-V4 (13.2 GB) | 2,664 tok/s | 104 tok/s | 100 to 117 tok/s | 46K | recipe removed; DFlash2 drafter |
@@ -399,6 +399,19 @@ of 3 tokens. Medians of 3 runs, 2026-12-06:
   181.4 (146.4-221.0) tok/s on the long prompt and 203 to 250 tok/s on the short prompts: equal to
   128K within the spread of the runs. The secret word at the start of a 203,737-token prompt was
   found. Result: `20261206-191419-radiance-qwen4-iq3r-2.6.0-256k.jsonl`.
+- The recipe uses the IQ4R-V4 build (40.52 GiB): mean KL 0.022 and 95.1% same top token against
+  BF16, against 0.034 and 93.9% for IQ3R-V4 (the model card). The same 256K settings, medians of 3
+  runs:
+
+  | Build | Prefill, long prompt (TTFT) | Decode, long prompt (min-max) | Decode, short prompts | VRAM: weights / KV |
+  |---|---|---|---|---|
+  | IQ3R-V4 | 9,621 tok/s (3.76 s) | 181.4 (146.4-221.0) tok/s | 203 to 250 tok/s | 9.30 / 2.81 GiB |
+  | IQ4R-V4 | 9,414 tok/s (3.84 s) | 207.6 (188.6-230.1) tok/s | 197 to 219 tok/s | 9.00 / 2.81 GiB |
+
+  The speeds are equal within the spread of the runs. On the short prompts IQ4R-V4 reads the prompt
+  more slowly (1,129 to 1,978 against 1,858 to 2,758 tok/s), which adds about 0.02 s to the first
+  token. The answer checks (code, a sum, the secret word in a 203,737-token prompt) passed. Result:
+  `20261206-193435-radiance-qwen4-iq4r-2.6.0-256k.jsonl`.
 
 ### Strata 0.2.28
 

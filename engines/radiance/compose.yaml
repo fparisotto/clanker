@@ -45,7 +45,7 @@ services:
       - ./swift-inkling.yaml:/etc/radiance/inkling.yaml:ro
     command: --config /etc/radiance/inkling.yaml
 
-  # Qwen4-35B-A3B IQ3R-V4: the most used experts in VRAM, the others in a pinned host pool.
+  # Qwen4-35B-A3B IQ4R-V4: the most used experts in VRAM, the others in a pinned host pool.
   qwen4:
     <<: *radiance
     container_name: clanker-radiance-qwen4
