@@ -1,10 +1,10 @@
 # llama.cpp (Vulkan) on the RX 9070 XT, under rootless podman (`podman compose`).
-# Recipes in ../../justfile drive it: serve-llama-swift27b, serve-llama-bonsai.
+# The serve-llama-swift27b recipe in ../../justfile drives it.
 name: clanker-llama
 
 x-llama: &llama
-  # server-vulkan, build 12949 (ee4671584).
-  image: ${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp@sha256:4ad0fff4a6e74ab240338a91b5b66f21043c82298845a4f3b79b55d614e9df80}
+  # server-vulkan, build 13024 (2ed8d0971).
+  image: ${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp@sha256:69f081ddb9be13f4ec918b40855ddc012e68f154efb094353d1cef0a5d3a274b}
   # The server listens on every address inside the container, so the port is bound to loopback here.
   ports:
     - "127.0.0.1:${LLAMA_PORT:-8100}:8080"
@@ -16,29 +16,6 @@ x-llama: &llama
   stop_grace_period: 30s
 
 services:
-  # Ternary Bonsai 2.5 27B: PrismML's ternary Qwen3.8-27B (1.76 bits a weight), tuned for agents,
-  # in llama.cpp's Q2_0 slot with its MTP head. Stock llama.cpp runs Q2_0 from b11556, which added
-  # the Hadamard activation transform the weights need (the Vulkan backend runs it as fwht).
-  # PrismML's smaller PTQ1_0 and PQ2_0 files need its fork, which has CUDA and Metal kernels only.
-  # -fitt sizes the context to keep 1 GiB of VRAM free, with a q8_0 KV cache next to the 7.9 GB
-  # file. Drafting: PrismML's preset for consumer GPUs (up to 3 drafts, no cut-off). Sampling: the
-  # Qwen3.8 card's thinking mode.
-  bonsai:
-    <<: *llama
-    container_name: clanker-llama-bonsai
-    volumes:
-      - ${CLANKER_STORAGE:?run through the justfile}/llama/huggingface:/root/.cache/huggingface
-    command: >-
-      -hf prism-ml/Ternary-Bonsai-2.5-27B-GGUF
-      -hff Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf
-      -dev Vulkan0
-      -ngl 99 -fitt 1024
-      --cache-type-k q8_0 --cache-type-v q8_0
-      -fa on --jinja --no-mmproj
-      -np 1
-      --spec-type draft-mtp --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-draft-p-min 0
-      --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.00
-
   # Swift 1.5 Qwen3.8-27B GSQ-RCO IQ3_S with its MTP head (12.12 GB): UkisAI's agentic fine-tune of
   # Qwen3.8-27B, which thinks less. MTP drafter, 2 tokens a step. -fitt sizes the context to keep
   # 1 GiB of VRAM free: 116K to 123K tokens with the desktop on this card. q4_0 KV. Vulkan0 is the

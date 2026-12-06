@@ -18,23 +18,9 @@ default:
 # One server at a time: each one takes most of the VRAM.
 # setup-<engine>-<model>: downloads the model once, without the GPU, and checks its SHA-256.
 
-# Serve Ternary Bonsai 2.5 27B Q2_0 on llama.cpp (Vulkan).
-serve-llama-bonsai: dirs
-  podman compose -f engines/llama/compose.yaml run --rm --service-ports --name clanker-llama-bonsai bonsai
-
 # Serve Swift 1.5 Qwen3.8-27B IQ3_S with its MTP head on llama.cpp (Vulkan).
 serve-llama-swift27b: dirs
   podman compose -f engines/llama/compose.yaml run --rm --service-ports --name clanker-llama-swift27b swift27b
-
-# Download Qwen3.8-27B IQ3R-S-V4 for radiance and validate radiance.yaml.
-setup-radiance-qwen: dirs
-  @just fetch {{hf}}/StillDeadcode/qwen3.8-27b-iqr-v4/resolve/e5f1b3ef70741d705a64a28b852acf3fcefcead7/qwen3.8-27b-iq3r-s-v4.rad \
-    {{radiance_models}}/qwen3.8-27b-iq3r-s-v4.rad cac179933e3f663ba2d60f104a451be327f3657643eb087d30fd8129112cf610
-  podman compose -f engines/radiance/compose.yaml run --rm qwen --config /etc/radiance/radiance.yaml --check
-
-# Serve Qwen3.8-27B IQ3R-S-V4 on radiance (ROCm).
-serve-radiance-qwen: setup-radiance-qwen
-  podman compose -f engines/radiance/compose.yaml run --rm --name clanker-radiance-qwen qwen
 
 # Download Swift Inkling 2 Mini IQ4R-V4 for radiance and validate swift-inkling.yaml.
 setup-radiance-swiftinkling: dirs

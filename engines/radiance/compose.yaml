@@ -1,12 +1,12 @@
 # radiance on the RX 9070 XT, under rootless podman (`podman compose`).
-# Recipes in ../../justfile drive it: serve-radiance-qwen, serve-radiance-swiftinkling; their setup
-# recipes download the model and validate its config. Each model's settings (drafter, KV type,
-# context, placement) are in its config file; diagnose.yaml runs the Qwen model as a benchmark.
+# The serve-radiance-swiftinkling recipe in ../../justfile drives it; its setup recipe downloads the
+# model and validates its config. The model's settings (drafter, KV type, context, placement) are in
+# its config file.
 name: clanker-radiance
 
 x-radiance: &radiance
-  # radiance 2.4.1.
-  image: ${RADIANCE_IMAGE:-docker.io/stilldeadcode/radiance@sha256:35eeee1966e4f6e04173922e0acbe277ec6f3dc63f123adf43943273b7247db7}
+  # radiance 2.6.0.
+  image: ${RADIANCE_IMAGE:-docker.io/stilldeadcode/radiance@sha256:b613c28243102b0f748582cd52a9bdac086789f50e0d5ff370016fd152a39c4e}
   init: true
   # The config files bind the server to 127.0.0.1:8100.
   network_mode: host
@@ -26,15 +26,6 @@ x-radiance: &radiance
   stop_grace_period: 60s
 
 services:
-  # Qwen3.8-27B IQR-V4 IQ3R-S, the whole model on the GPU.
-  qwen:
-    <<: *radiance
-    container_name: clanker-radiance-qwen
-    volumes:
-      - ${CLANKER_STORAGE:?run through the justfile}/radiance/models:/models:ro
-      - ./radiance.yaml:/etc/radiance/radiance.yaml:ro
-    command: --config /etc/radiance/radiance.yaml
-
   # Swift Inkling 2 Mini IQ4R-V4: the most used experts in VRAM, the others in a pinned host pool.
   swift-inkling:
     <<: *radiance

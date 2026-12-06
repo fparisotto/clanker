@@ -1,9 +1,9 @@
 # Engine benchmarks
 
-Measured on 2026-11-24, 2026-11-25, 2026-11-29, 2026-12-03 and 2026-12-04: RX 9070 XT 16 GB (gfx1201), Ryzen 9
+Measured on 2026-11-24, 2026-11-25, 2026-11-29, 2026-12-03, 2026-12-04 and 2026-12-06: RX 9070 XT 16 GB (gfx1201), Ryzen 9
 9950X, 64 GB RAM, with the display on the RX 9070 XT. Each row names its engine version. The rows
-with a recipe use the versions that the compose files pin: Strata 0.2.24 (0.2.27 for Qwen 4), radiance 2.4.1, llama.cpp
-build 12949. The raw results are in `~/.local/state/clanker-bench/*.jsonl`. No amdgpu reset or fault
+with a recipe use the versions that the compose files pin: Strata 0.2.28 and radiance 2.6.0. The
+llama.cpp recipes pin build 13024; their rows were measured on build 12949. The raw results are in `~/.local/state/clanker-bench/*.jsonl`. No amdgpu reset or fault
 in the kernel log during any run. When a container stops, amdgpu logs some `Freeing queue vital
 buffer ..., queue evicted` lines: they come from the release of the GPU queues.
 
@@ -15,12 +15,12 @@ have the method and the details.
 
 | Engine | Model | Quant (size) | Prefill, long prompt | Decode, long prompt | Decode, short prompts | Context | Notes |
 |---|---|---|---|---|---|---|---|
-| Strata 0.2.24, ROCm | Swift 1.5 (Qwen3.8-Flash-Next fine-tune, MoE) | IQ3_XXS (76 GB) | 3,607 tok/s | 83 tok/s | 83 to 95 tok/s | 131K | `serve-strata-swift`; experts in RAM, 15 CPU workers; MTP drafter; 1 GiB of VRAM kept free |
-| Strata 0.2.27, ROCm | Qwen4-35B-A3B, MoE | UD-IQ3_XXS (17.21 GB) + n-gram table (11.52 GB) | 3,633 tok/s | 86 tok/s | 108 to 122 tok/s | 131K | `serve-strata-qwen4`; strata-q4-lite engine; 10.20 GiB expert cache in VRAM, the rest in RAM; MTP drafter; 1 GiB of VRAM kept free |
+| Strata 0.2.28, ROCm | Swift 1.5 (Qwen3.8-Flash-Next fine-tune, MoE) | IQ3_XXS (76 GB) | 3,033 tok/s | 85 tok/s | 83 to 99 tok/s | 131K | `serve-strata-swift`; experts in RAM, 15 CPU workers; MTP drafter; 1 GiB of VRAM kept free |
+| Strata 0.2.28, ROCm | Qwen4-35B-A3B, MoE | UD-IQ3_XXS (17.21 GB) + n-gram table (11.52 GB) | 3,662 tok/s | 88 tok/s | 112 to 125 tok/s | 131K | `serve-strata-qwen4`; strata-q4-lite engine; 10.18 GiB expert cache in VRAM, the rest in RAM; MTP drafter; 1 GiB of VRAM kept free |
 | Strata 0.2.21, ROCm | Qwen3.8-Flash-Next | IQ3_XXS (76 GB) | 3,121 tok/s | 87 tok/s | 90 to 104 tok/s | 131K | no recipe |
-| radiance 2.4.1, ROCm | Qwen3.8-27B, dense | IQ3R-S-V4 (13.2 GB) | 2,744 tok/s | 96 tok/s | 107 to 117 tok/s | 46K | `serve-radiance-qwen`; DFlash2 drafter |
+| radiance 2.6.0, ROCm | Qwen3.8-27B, dense | IQ3R-S-V4 (13.2 GB) | 2,664 tok/s | 104 tok/s | 100 to 117 tok/s | 46K | recipe removed; DFlash2 drafter |
 | radiance 2.2.0, ROCm | Qwen3.8-27B, dense | IQ3R-S-V4 | 2,885 tok/s (1) | 45 to 49 tok/s (1) | 49 tok/s (1) | 96K | drafter off |
-| radiance 2.4.1, ROCm | Swift Inkling 2 Mini (Inkling-2-Mini fine-tune, MoE) | IQ4R-V4 (14.43 GiB) | 5,045 tok/s | 83 tok/s | 75 to 117 tok/s | 131K | `serve-radiance-swiftinkling`; DFlash 2 drafter; `RADIANCE_REL_COMPACT_MIN=1 RADIANCE_REL_VARIANT=2`; 9.76 GiB in VRAM, 3.69 GiB pinned in RAM |
+| radiance 2.6.0, ROCm | Swift Inkling 2 Mini (Inkling-2-Mini fine-tune, MoE) | IQ4R-V4 (14.43 GiB) | 5,302 tok/s | 140 tok/s | 118 to 169 tok/s | 131K | `serve-radiance-swiftinkling`; DFlash 2 drafter; `RADIANCE_REL_COMPACT_MIN=1 RADIANCE_REL_VARIANT=2`; experts in VRAM and in a 12.44 GiB pinned host pool |
 | radiance 2.4.1, ROCm | Inkling-2-Mini | IQ4R-V4 (14.43 GiB) | 5,032 tok/s | 82 tok/s | 78 to 98 tok/s | 131K | recipe removed; DFlash 2 drafter; `RADIANCE_REL_COMPACT_MIN=1 RADIANCE_REL_VARIANT=2`; 9.76 GiB in VRAM, 3.69 GiB pinned in RAM |
 | Strata 0.2.24, ROCm | Inkling-2-Mini | SQ-10 (10.5 GB) | 1,715 tok/s | 71 tok/s | 82 to 111 tok/s | 131K | recipe removed; DFlash 2 drafter; every expert in VRAM |
 | Strata 0.2.24, ROCm | Inkling-2-Mini | SQ-10 | 1,734 tok/s | 57 tok/s | 75 to 76 tok/s | 131K | recipe removed; drafter off |
@@ -31,7 +31,7 @@ have the method and the details.
 | Strata 0.2.21, ROCm | Inkling-2-Mini | UD-Q4_K_XL (17.6 GB) | 483 tok/s | 22 tok/s | 27 to 32 tok/s | 131K | `vram-experts-gb=9.5`; Strata's plan: 447 / 15 / 17 to 18 |
 | llama.cpp 12679, Vulkan | Inkling-2-Mini | UD-IQ3_XXS (11.7 GB) | 253 tok/s | 37 tok/s | not measured | 131K | the other Inkling setups beat it |
 | llama.cpp 12679, Vulkan | Inkling-2-Mini | UD-Q4_K_XL (17.6 GB) | 263 tok/s | 19 tok/s | 19 to 21 tok/s | 131K | experts of 8 layers on the CPU |
-| llama.cpp 12949, Vulkan | Ternary Bonsai 2.5 27B (Qwen3.8-27B, ternary), dense | Q2_0 + MTP head (7.9 GB) | 1,080 tok/s | 77 tok/s | 75 to 91 tok/s | 170K | `serve-llama-bonsai`; `-fitt 1024`, all on the GPU |
+| llama.cpp 12949, Vulkan | Ternary Bonsai 2.5 27B (Qwen3.8-27B, ternary), dense | Q2_0 + MTP head (7.9 GB) | 1,080 tok/s | 77 tok/s | 75 to 91 tok/s | 170K | recipe removed; `-fitt 1024`, all on the GPU |
 | llama.cpp v1.1.1, Vulkan | Qwen4-35B-A3B, MoE | UD-IQ3_XXS + MTP head (17.21 GB) + n-gram table (11.52 GB) | 1,320 tok/s | 50 tok/s | 47 to 54 tok/s | 131K | recipe removed; `-fitt 1024 -ub 2048` moves experts to the CPU; n-gram table in RAM; MTP drafter |
 | llama.cpp 12949, Vulkan | Swift 1.5 27B (Qwen3.8-27B fine-tune), dense | GSQ-RCO IQ3_S + MTP head (12.12 GB) | 834 tok/s | 56 tok/s | 64 to 66 tok/s | 116K | `serve-llama-swift27b`; `-fitt 1024`; MTP drafter |
 | llama.cpp 12949, Vulkan | DaisyRose 27B, dense | IQ3_XXS (12.2 GB) | 841 tok/s | 56 tok/s | 61 to 69 tok/s | 149K | recipe removed; `-fitt 1024`; MTP drafter |
@@ -186,13 +186,36 @@ The llama.cpp recipes use `server-vulkan`, for the decode speed and the context.
 
 ### radiance 2.4.1: Qwen3.8-27B
 
-`serve-radiance-qwen`, `bench/` prompts (long prompt 36.2K tokens). Medians of 3 runs: prefill
+The recipe `serve-radiance-qwen` (removed), `bench/` prompts (long prompt 36.2K tokens). Medians of 3 runs: prefill
 2,744 tok/s (TTFT 13.2 s), decode 96 tok/s on the long prompt and 107 to 117 tok/s on the short
 prompts. The KV cache holds 46,096 tokens, so `max-model-len` stays at 46,080. Start to `/health`:
 25 s. Result: `20261203-083235-radiance-qwen-2.4.1.jsonl`.
 
 radiance 2.2.0 was measured with another script (32.5K-token prompt, table above): 77 to 109 tok/s
 decode. The two scripts are not the same, but 2.4.1 decodes the long prompt about 25% faster.
+
+### radiance 2.6.0
+
+Both radiance recipes moved from 2.4.1 to 2.6.0 with no change in their config files (`--check`
+passes). Medians of 3 runs, 2026-12-06, against the 2.4.1 runs of 2026-12-03:
+
+| Setup | Prefill, long prompt (TTFT) | Decode, long prompt (min-max) | Decode, short prompts |
+|---|---|---|---|
+| Qwen3.8-27B, 2.4.1 | 2,744 tok/s (13.2 s) | 96 tok/s | 107 to 117 tok/s |
+| Qwen3.8-27B, 2.6.0 | 2,664 tok/s (13.6 s) | 103.7 (72.5-108.7) tok/s | 100 to 117 tok/s |
+| Swift Inkling 2 Mini, 2.4.1 | 5,045 tok/s | 82.6 tok/s | 75 to 117 tok/s |
+| Swift Inkling 2 Mini, 2.6.0 | 5,302 tok/s (7.9 s) | 139.5 (119.8-155.4) tok/s | 118 to 169 tok/s |
+
+- Swift Inkling decodes the long prompt 69% faster and the short prompts 15 to 57% faster.
+  Prefill is 5% faster. It stopped before the 1,024-token cap on two short prompts (898 and 924
+  tokens).
+- Qwen3.8-27B is equal within the spread of the runs (one long-prompt run decoded 72.5 tok/s).
+- 2.6.0 keeps the token embedding in pinned host RAM by default (313 MiB for Qwen3.8-27B, 449 MiB
+  for Swift Inkling), so its VRAM goes to the KV cache and the experts. For Qwen3.8-27B, the 46,080
+  tokens of `max-model-len` use 65% of the 1.74 GiB KV cache.
+- Start to `/health`: 25 s for Qwen3.8-27B, 30 s for Swift Inkling.
+- Results: `20261206-183209-radiance-qwen-2.6.0.jsonl` and
+  `20261206-183515-radiance-swiftinkling-2.6.0.jsonl`.
 
 ### Swift 1.5 against Flash-Next: tokens written
 
@@ -301,6 +324,10 @@ the desktop at the start:
   `20261204-1{65322,65939,70521}-llama-qwen4-iq3xxs-v1.1.1-ub{1024,2048,4096}.jsonl`.
 - When each server stops, the kernel logs one `VM memory stats ... is non-zero when fini` line.
   It is no reset or fault.
+- Build 13024 (2026-12-06), the same flags with `-ub 2048`, without a recipe: prefill 1,436 tok/s
+  (TTFT 25.2 s), decode 53.6 tok/s on the long prompt and 53 to 57 tok/s on the short prompts, MTP
+  acceptance 49 to 62%. Against v1.1.1: 9% more prefill, 6% more decode. Strata 0.2.28 has 2.6
+  times the prefill and 1.6 times the decode. Result: `20261206-184230-llama-qwen4-iq3xxs-13024.jsonl`.
 
 ### Qwen4-35B-A3B on Strata
 
@@ -343,6 +370,27 @@ amount. Medians of 3 runs, 2026-12-04, one after the other:
 - The smaller cache costs no measurable speed: every difference is within the spread of the runs.
 - Results: `20261204-173539-strata-qwen4-reserve1024.jsonl` and
   `20261204-173856-strata-swift-reserve1024.jsonl`.
+
+### Strata 0.2.28
+
+Both Strata recipes use one image, 0.2.28 (`rocm-gfx120x`): the Qwen engine 0.1.73 (Swift) and the
+Qwen4 engine 0.1.75.1. The model file pins of Strata 0.2.28 are the same as the recipes'. Medians of
+3 runs, 2026-12-06, 1 GiB of VRAM kept free, against the runs of 2026-12-04:
+
+| Setup | Prefill, long prompt (TTFT) | Decode, long prompt | Decode, short prompts |
+|---|---|---|---|
+| Qwen 4, 0.2.27 (engine 0.1.74) | 3,633 tok/s (9.9 s) | 86.4 tok/s | 108 to 122 tok/s |
+| Qwen 4, 0.2.28 (engine 0.1.75.1) | 3,662 tok/s (9.9 s) | 87.9 tok/s | 112 to 125 tok/s |
+| Swift 1.5, 0.2.24 (engine 0.1.72) | 3,607 tok/s (10.0 s) | 83.2 tok/s | 83 to 95 tok/s |
+| Swift 1.5, 0.2.28 (engine 0.1.73) | 3,033 tok/s (11.9 s) | 85.3 tok/s | 83 to 99 tok/s |
+
+- Qwen 4: equal or a little faster. The Qwen4 engine 0.1.74.1 and later fix a crash in long chats on
+  Radeon cards (Strata #7884).
+- Swift: prefill of the long prompt is 16% slower in all three runs (2,930 to 3,052 tok/s, against
+  3,180 to 3,610 on 0.2.24); decode is 2 to 4% faster. Strata's 0.2.25 notes report no change of
+  the Qwen engine's speed on an R9700.
+- Start to `/health`: 68 s for Qwen 4, 104 s for Swift. No amdgpu message in the kernel log.
+- Results: `20261206-182310-strata-qwen4-0.2.28.jsonl` and `20261206-182645-strata-swift-0.2.28.jsonl`.
 
 ### Swift fine-tunes against their base models
 
