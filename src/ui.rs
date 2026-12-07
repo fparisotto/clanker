@@ -86,9 +86,6 @@ impl Ui {
             50..80 => YELLOW,
             _ => RED,
         };
-        // The badges of the session: what it may write, and whether it asks
-        // before it runs a command. `yolo` is the visible check on `--yolo` and
-        // on `CLANKER_YOLO`.
         let mut badge = String::new();
         if self.read_only {
             badge.push_str(&format!("{} ", self.paint(DIM, "read-only")));
@@ -519,14 +516,10 @@ impl Renderer<'_> {
         self.write(&format!("{}\n", self.ui.approval_decision(decision)))?;
         self.out.flush()?;
         if self.interrupted {
-            // No spinner to restart, and a closed reply channel is no error: the
-            // turn is over, nobody is waiting for the answer any more.
             let _ = reply.send(decision);
             return Ok(());
         }
         self.set_wait("waiting for model")?;
-        // A closed reply channel is not an error here: the turn is over, nobody
-        // is waiting for the answer any more.
         let _ = reply.send(decision);
         Ok(())
     }
@@ -640,8 +633,8 @@ pub async fn render(
             });
         }
         renderer.handle(output).await?;
-        // Ctrl-C answered an approval question: the loop above is blocked on
-        // `handle` while the question waits, so the interrupt surfaces here.
+        // The loop above blocks on `handle` while an approval question waits, so
+        // a Ctrl-C that answered it surfaces here.
         if renderer.interrupted {
             interrupted = true;
             break;
@@ -653,8 +646,6 @@ pub async fn render(
     }
     let last = renderer.last.take();
     if interrupted {
-        // The tty echoed `^C`, so start on a clean line. No footer: a cut turn
-        // has no completed call to summarize.
         let line = ui.interrupted();
         renderer.write(&format!("{line}\n"))?;
         renderer.out.flush()?;

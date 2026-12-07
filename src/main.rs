@@ -6,20 +6,15 @@
 
 use anyhow::Context;
 use chrono::Local;
-use clanker::agent::{self, AgentState, Interrupt, build_system_prompt};
-use clanker::cli::{Options, Slash, parse_slash_command, pick_model, resolve_settings};
-use clanker::compaction::CompactionSettings;
-use clanker::llamacpp_client::{
-    ChatMessage, DEFAULT_READ_TIMEOUT_SECS, LlamaCppClient, Model, RequestOptions,
-};
-use clanker::tools::{
-    ApprovalGate, ApprovalMode, INTERRUPTED, NO_BASH, SchemaMode, ToolPolicy, bash_program,
-};
+use clanker::agent::{self, AgentState, Interrupt};
+use clanker::cli::{Options, Slash, compaction_settings, parse_slash_command, pick_model};
+use clanker::llamacpp_client::{ChatMessage, DEFAULT_READ_TIMEOUT_SECS, LlamaCppClient, Model};
+use clanker::tools::{ApprovalGate, ApprovalMode, INTERRUPTED, NO_BASH, bash_program};
 use clanker::ui::{Terminal, Ui, render};
 use clap::{Parser, Subcommand};
 use reqwest::Url;
 use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -127,28 +122,9 @@ async fn props(client: LlamaCppClient) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn compaction_settings(
-    client: &LlamaCppClient,
-    options: &Options,
-) -> anyhow::Result<CompactionSettings> {
-    let context_window = match options.context_window {
-        Some(tokens) => tokens,
-        None => {
-            let props = client
-                .props()
-                .await
-                .context("Fail to read the context window from /props, use --context-window")?;
-            usize::try_from(props.default_generation_settings.n_ctx)?
-        }
-    };
-    let settings = resolve_settings(context_window, options);
-    debug!("Compaction settings: {settings:?}");
-    Ok(settings)
-}
-
 async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow::Result<()> {
-    let approval = approval_mode(&options);
-    let state = new_state(
+    let approval = ApprovalMode::from_yolo(options.yolo);
+    let state = AgentState::boot(
         model,
         options.request.clone(),
         compaction_settings(&client, &options).await?,
@@ -175,8 +151,6 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
     // The terminal input, shared with the renderer: the chat loop reads it while
     // no turn runs, the renderer reads it while the agent waits for an answer.
     let mut term = Terminal::new();
-    // "allow all this session" is decided once and holds for every later turn, so
-    // the flag lives here, above the loop, in the `Arc` every gate clone shares.
     let session = Arc::new(AtomicBool::new(false));
 
     loop {
@@ -259,8 +233,8 @@ async fn prompt(
     model: Model,
     text: String,
 ) -> anyhow::Result<()> {
-    let approval = approval_mode(&options);
-    let state = new_state(
+    let approval = ApprovalMode::from_yolo(options.yolo);
+    let state = AgentState::boot(
         model,
         options.request.clone(),
         compaction_settings(&client, &options).await?,
@@ -281,21 +255,8 @@ async fn prompt(
         .await
         .push_message(ChatMessage::user_message(text));
     let session = Arc::new(AtomicBool::new(false));
-    // The same terminal the renderer asks through: in ask mode a `prompt` run on a
-    // terminal answers its own questions, the renderer being the only reader while
-    // the turn runs. A `prompt` with no terminal is refused in `main`.
     let mut term = Terminal::new();
     run_turn(&client, &state, ui, approval, &session, &mut term).await
-}
-
-/// Who decides that a `bash` command runs: `--yolo` / `CLANKER_YOLO`, otherwise
-/// the user, one command at a time.
-fn approval_mode(options: &Options) -> ApprovalMode {
-    if options.yolo {
-        ApprovalMode::Yolo
-    } else {
-        ApprovalMode::Ask
-    }
 }
 
 /// The startup line naming the program that will run the commands, and the
@@ -315,8 +276,6 @@ async fn run_turn(
     term: &mut Terminal,
 ) -> anyhow::Result<()> {
     let (tx, rx) = mpsc::channel(100);
-    // The gate of one turn: in ask mode it sends its questions to the renderer on
-    // the event channel, and shares the session flag with every other turn.
     let gate = match approval {
         ApprovalMode::Yolo => ApprovalGate::yolo(),
         ApprovalMode::Ask => ApprovalGate::ask(tx.clone(), session.clone()),
@@ -329,19 +288,14 @@ async fn run_turn(
         async move { agent::execute(state, &client, tx, gate).await }
     });
     let turn = render(rx, ui, term, interrupt.clone()).await;
-    // The watcher goes first, on every exit of the turn: while it is registered,
-    // Ctrl-C stops a turn; at the prompt, with no watcher, Ctrl-C is its usual
-    // job, which is to kill the process.
     watcher.abort();
     let turn = turn?;
     if turn.is_interrupted() {
-        // Cut the task loose. Dropping the future closes the response stream and
-        // kills the command that was running (`kill_on_drop`), and the event
-        // channel is already closed, so every send of the agent fails.
+        // Dropping the future closes the response stream and kills the running
+        // command (`kill_on_drop`).
         response.abort();
-        // The assistant message of a cut turn is already in the history with its
-        // tool calls. The ones that never ran need an answer, or the chat
-        // template of the next request rejects the whole history.
+        // A cut turn leaves tool calls without an answer in the history, which
+        // the chat template of the next request would reject.
         let filled = state.lock().await.fill_unanswered_tool_calls(INTERRUPTED);
         debug!("turn interrupted by Ctrl-C, {filled} tool calls answered as interrupted");
         return Ok(());
@@ -350,7 +304,6 @@ async fn run_turn(
         Ok(result) => result.context("Fail to execute agent call")?,
         Err(err) => anyhow::bail!("Join error: {err:?}"),
     }
-    // The ledger is complete here: the channel closed when execute returned.
     if ui.show_summary()
         && let Some(call) = turn.last()
     {
@@ -360,13 +313,9 @@ async fn run_turn(
     Ok(())
 }
 
-/// Hear Ctrl-C for the duration of one turn: every press sets the interrupt flag
-/// the renderer stops at. The handler is the signal handler of the process, so
-/// the watcher must live exactly as long as the turn: drop it and Ctrl-C returns
-/// to killing the process.
-///
-/// Ctrl-C reaches the whole foreground process group, so a command the tool is
-/// running takes the same signal and dies with the turn.
+/// Hear Ctrl-C for the duration of one turn; when the watcher is dropped,
+/// Ctrl-C returns to killing the process. Ctrl-C reaches the whole foreground
+/// process group, so a running command dies with the turn.
 async fn watch_ctrl_c(interrupt: Interrupt) {
     match signal(SignalKind::interrupt()) {
         Ok(mut ctrl_c) => loop {
@@ -377,42 +326,4 @@ async fn watch_ctrl_c(interrupt: Interrupt) {
         },
         Err(err) => debug!("Ctrl-C cannot be watched, a turn cannot be stopped: {err}"),
     }
-}
-
-async fn new_state(
-    model: Model,
-    request: RequestOptions,
-    compaction: CompactionSettings,
-    read_only: bool,
-    tool_strict: bool,
-    approval: ApprovalMode,
-) -> anyhow::Result<Arc<Mutex<AgentState>>> {
-    let policy = if read_only {
-        ToolPolicy::ReadOnly
-    } else {
-        ToolPolicy::ReadWrite
-    };
-    let mode = if tool_strict {
-        SchemaMode::Strict
-    } else {
-        SchemaMode::Standard
-    };
-    let root_dir = tokio::fs::canonicalize(Path::new(".")).await?;
-    let context_files = if tokio::fs::try_exists("AGENTS.md").await? {
-        vec![tokio::fs::canonicalize("AGENTS.md").await?]
-    } else {
-        vec![]
-    };
-    let system_prompt = build_system_prompt(&root_dir, &context_files, policy, approval).await?;
-    debug!("SYSTEM_PROMPT:\n{system_prompt}");
-    let state = AgentState::new(
-        model,
-        root_dir,
-        policy,
-        mode,
-        system_prompt,
-        request,
-        compaction,
-    );
-    Ok(Arc::new(Mutex::new(state)))
 }

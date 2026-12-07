@@ -2,7 +2,7 @@
 //! their tool calls, feed the results back, and keep the session state
 //! (history, compaction, token ledger).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -93,8 +93,6 @@ impl Interrupt {
 
     /// The user pressed Ctrl-C.
     pub fn trigger(&self) {
-        // Every receiver of this channel is a clone made here, and the turn
-        // keeps one of its own, so a send cannot fail while the turn runs.
         let _ = self.fire.send(true);
     }
 
@@ -205,7 +203,6 @@ impl TokenLedger {
         row.cached_tokens += usage.cached_tokens().unwrap_or_default();
         row.reasoning_tokens = match (row.reasoning_tokens, usage.reasoning_tokens()) {
             (Some(sum), Some(tokens)) => Some(sum + tokens),
-            // The first call of the row decides whether the row has a split.
             (None, tokens) if row.calls == 1 => tokens,
             _ => None,
         };
@@ -303,6 +300,48 @@ impl AgentState {
             summary: None,
             file_ops: FileOps::default(),
         }
+    }
+
+    /// Build the session for a binary start: derive the tool policy and schema
+    /// mode from the flags, read the working directory and `AGENTS.md` of the
+    /// current directory, fill the system prompt, and wrap the state for the
+    /// agent tasks.
+    pub async fn boot(
+        model: Model,
+        request: RequestOptions,
+        compaction: CompactionSettings,
+        read_only: bool,
+        tool_strict: bool,
+        approval: ApprovalMode,
+    ) -> anyhow::Result<Arc<Mutex<Self>>> {
+        let policy = if read_only {
+            ToolPolicy::ReadOnly
+        } else {
+            ToolPolicy::ReadWrite
+        };
+        let schema_mode = if tool_strict {
+            SchemaMode::Strict
+        } else {
+            SchemaMode::Standard
+        };
+        let root_dir = tokio::fs::canonicalize(Path::new(".")).await?;
+        let context_files = if tokio::fs::try_exists("AGENTS.md").await? {
+            vec![tokio::fs::canonicalize("AGENTS.md").await?]
+        } else {
+            vec![]
+        };
+        let system_prompt =
+            build_system_prompt(&root_dir, &context_files, policy, approval).await?;
+        debug!("SYSTEM_PROMPT:\n{system_prompt}");
+        Ok(Arc::new(Mutex::new(Self::new(
+            model,
+            root_dir,
+            policy,
+            schema_mode,
+            system_prompt,
+            request,
+            compaction,
+        ))))
     }
 
     /// Current context size: the last server-reported prompt size plus the
@@ -459,8 +498,6 @@ pub async fn build_system_prompt(
     approval: ApprovalMode,
 ) -> anyhow::Result<String> {
     let mut tools = String::new();
-    // The tool list is the same in every schema mode: names and descriptions do
-    // not change, only the shape of `parameters`.
     for tool in policy.schemas(SchemaMode::Standard).iter() {
         if let ChatCompletionTool::Function { function } = tool {
             tools.push_str(&format!("- {}: {}\n", function.name, function.description));
@@ -484,9 +521,6 @@ pub async fn build_system_prompt(
     } else {
         "".to_owned()
     };
-    // The ask-mode note goes in the guidelines, not in the tool description: the
-    // description is the same in every approval mode, so the schema index stays
-    // two-dimensional.
     let write_guidelines = match approval {
         ApprovalMode::Ask => format!("{BASE_GUIDELINES}\n{WRITE_GUIDELINES}\n{BASH_ASK_NOTE}"),
         ApprovalMode::Yolo => format!("{BASE_GUIDELINES}\n{WRITE_GUIDELINES}"),
@@ -573,8 +607,7 @@ pub async fn execute(
             .await
             .context("Response error")?;
 
-        // Record before the bail below: a turn cut off by the token limit
-        // still spent the tokens it is charged for.
+        // Record before the bail below: a cut-off turn still spent the tokens.
         if let Some(usage) = &response.usage {
             state.lock().await.record_tokens(TokenReason::Agent, usage);
         }
@@ -653,9 +686,9 @@ async fn inner_execute(
         Err(err) => anyhow::bail!("Fail to call chat api, error: {err}"),
     };
 
-    let mut accumulated_tool_ids: HashMap<u32, String> = HashMap::new();
-    let mut accumulated_tool_names: HashMap<u32, String> = HashMap::new();
-    let mut accumulated_tool_args: HashMap<u32, String> = HashMap::new();
+    // Tool calls arrive as fragments keyed by index: id and name in one
+    // chunk, arguments spread over many. A `BTreeMap` keeps index order.
+    let mut fragments: BTreeMap<u32, (Option<String>, Option<String>, String)> = BTreeMap::new();
     let mut accumulated_message = String::new();
     let mut accumulated_reasoning = String::new();
     let mut finish_reason = None;
@@ -690,17 +723,15 @@ async fn inner_execute(
                         let Some(index) = call.index else {
                             continue;
                         };
+                        let entry = fragments.entry(index).or_default();
                         if let Some(id) = &call.id {
-                            accumulated_tool_ids.insert(index, id.to_owned());
+                            entry.0 = Some(id.to_owned());
                         }
                         if let Some(name) = &call.function.name {
-                            accumulated_tool_names.insert(index, name.to_owned());
+                            entry.1 = Some(name.to_owned());
                         }
                         if let Some(args_fragment) = &call.function.arguments {
-                            accumulated_tool_args
-                                .entry(index)
-                                .or_default()
-                                .push_str(args_fragment);
+                            entry.2.push_str(args_fragment);
                         }
                     }
                 }
@@ -717,21 +748,15 @@ async fn inner_execute(
         }
     }
 
-    let mut indexed_calls: Vec<_> = accumulated_tool_names.into_iter().collect();
-    indexed_calls.sort_by_key(|(index, _)| *index);
-    let tool_calls = indexed_calls
+    // A nameless fragment cannot become a call; a call without an id gets a
+    // synthetic one.
+    let tool_calls = fragments
         .into_iter()
-        .map(|(index, name)| {
-            let id = accumulated_tool_ids
-                .remove(&index)
-                .unwrap_or_else(|| format!("call_{index}"));
-            let args = accumulated_tool_args.remove(&index).unwrap_or_default();
-            (id, name, args)
+        .filter_map(|(index, (id, name, args))| {
+            Some((id.unwrap_or_else(|| format!("call_{index}")), name?, args))
         })
         .collect();
 
-    // One report per call, sent after the stream ends so it carries the final
-    // usage, timings and finish reason.
     if let Some(usage) = &usage {
         event_sender
             .send(Output::Summary(LastCall {

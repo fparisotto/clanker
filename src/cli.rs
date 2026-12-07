@@ -2,9 +2,13 @@
 //! chat inputs the loop intercepts, and the choices the flags resolve into
 //! provider settings.
 
-use crate::compaction::CompactionSettings;
-use crate::llamacpp_client::{Model, ModelsResponse, RequestOptions};
+use crate::llamacpp_client::LlamaCppClient;
+use crate::{
+    compaction::CompactionSettings,
+    llamacpp_client::{Model, ModelsResponse, RequestOptions},
+};
 use anyhow::Context;
+use tracing::debug;
 
 // No doc comment here: clap applies a flattened `Args` struct's doc comment as
 // the parent command's about.
@@ -64,8 +68,8 @@ pub enum Slash {
     Dump,
 }
 
-/// `/compactor` is not a command: the remainder `or` is neither empty nor
-/// whitespace-prefixed, so it goes to the model as text.
+/// The remainder of `/compact` must be empty or whitespace-prefixed, so
+/// `/compactor` goes to the model as text.
 pub fn parse_slash_command(input: &str) -> Option<Slash> {
     if input == "/dump" {
         return Some(Slash::Dump);
@@ -99,4 +103,23 @@ pub fn resolve_settings(context_window: usize, options: &Options) -> CompactionS
         settings.keep_recent_tokens = tokens;
     }
     settings
+}
+
+pub async fn compaction_settings(
+    client: &LlamaCppClient,
+    options: &Options,
+) -> anyhow::Result<CompactionSettings> {
+    let context_window = match options.context_window {
+        Some(tokens) => tokens,
+        None => {
+            let props = client
+                .props()
+                .await
+                .context("Fail to read the context window from /props, use --context-window")?;
+            usize::try_from(props.default_generation_settings.n_ctx)?
+        }
+    };
+    let settings = resolve_settings(context_window, options);
+    debug!("Compaction settings: {settings:?}");
+    Ok(settings)
 }
