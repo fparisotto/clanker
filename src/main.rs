@@ -7,8 +7,11 @@
 use anyhow::Context;
 use chrono::Local;
 use clanker::agent::{self, AgentState, Interrupt};
-use clanker::cli::{Options, Slash, compaction_settings, parse_slash_command, pick_model};
+use clanker::cli::{
+    Options, Slash, compaction_settings, expand_skill_command, parse_slash_command, pick_model,
+};
 use clanker::llamacpp_client::{ChatMessage, DEFAULT_READ_TIMEOUT_SECS, LlamaCppClient, Model};
+use clanker::skills::SkillScope;
 use clanker::tools::{ApprovalGate, ApprovalMode, INTERRUPTED, NO_BASH, bash_program};
 use clanker::ui::{Terminal, Ui, render};
 use clap::{Parser, Subcommand};
@@ -126,10 +129,8 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
     let approval = ApprovalMode::from_yolo(options.yolo);
     let state = AgentState::boot(
         model,
-        options.request.clone(),
+        &options,
         compaction_settings(&client, &options).await?,
-        options.read_only,
-        options.tool_strict,
         approval,
     )
     .await?;
@@ -147,6 +148,7 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
     // The bash program of the whole session, named once, before the first
     // approval question. The tool resolves it the same way, once per process.
     println!("{}", ui.notice(&bash_line()?));
+    print_skills(&state, &ui).await;
 
     // The terminal input, shared with the renderer: the chat loop reads it while
     // no turn runs, the renderer reads it while the agent waits for an answer.
@@ -199,6 +201,33 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
                 }
                 continue;
             }
+            Some(Slash::Skill { name, args }) => {
+                let expanded = match expand_input(&state, &name, args.as_deref(), &ui).await {
+                    Some(Ok(expanded)) => expanded,
+                    Some(Err(err)) => {
+                        eprintln!("{}", ui.error(&err));
+                        input.to_owned()
+                    }
+                    None => {
+                        println!("{}", ui.notice(&unknown_skill_notice(&state, &name).await));
+                        input.to_owned()
+                    }
+                };
+                state
+                    .lock()
+                    .await
+                    .push_message(ChatMessage::user_message(expanded));
+                if let Err(err) = run_turn(&client, &state, ui, approval, &session, &mut term).await
+                {
+                    eprintln!("{}", ui.error(&err));
+                }
+                println!();
+                continue;
+            }
+            Some(Slash::Skills) => {
+                println!("{}", skills_listing(&state, &ui).await);
+                continue;
+            }
             None => {}
         }
 
@@ -236,10 +265,8 @@ async fn prompt(
     let approval = ApprovalMode::from_yolo(options.yolo);
     let state = AgentState::boot(
         model,
-        options.request.clone(),
+        &options,
         compaction_settings(&client, &options).await?,
-        options.read_only,
-        options.tool_strict,
         approval,
     )
     .await?;
@@ -250,6 +277,8 @@ async fn prompt(
     )
     .with_approval(approval);
     println!("{}", ui.notice(&bash_line()?));
+    print_skills(&state, &ui).await;
+    let text = expand_prompt_text(&state, text, &ui).await;
     state
         .lock()
         .await
@@ -265,6 +294,131 @@ async fn prompt(
 fn bash_line() -> anyhow::Result<String> {
     let bash = bash_program().context(NO_BASH)?;
     Ok(format!("bash · {}", bash.display()))
+}
+
+/// The startup skills lines: the summary, and when project-scoped skills
+/// loaded, the untrusted-sources line. Printed whenever the session scanned
+/// any root, so a fully gitignored skills tree shows `0 loaded` rather than
+/// silence; a session with no roots prints nothing.
+async fn print_skills(state: &Arc<Mutex<AgentState>>, ui: &Ui) {
+    let (loaded, warnings, roots, project) = {
+        let state = state.lock().await;
+        let registry = state.skills();
+        (
+            registry.skills.len(),
+            registry.diagnostics.len(),
+            registry.roots_scanned,
+            registry
+                .skills
+                .iter()
+                .filter(|skill| skill.scope == SkillScope::Project)
+                .count(),
+        )
+    };
+    if roots == 0 {
+        return;
+    }
+    println!("{}", ui.skills_summary(loaded, warnings));
+    if project > 0 {
+        println!("{}", ui.skills_untrusted(project));
+    }
+}
+
+/// `/skills`: the loaded skills, the scope and the location of each (a
+/// shadowed skill is findable only through the `Collision` diagnostic unless
+/// the listing names the path), then the diagnostics.
+async fn skills_listing(state: &Mutex<AgentState>, ui: &Ui) -> String {
+    let listing = {
+        let state = state.lock().await;
+        let registry = state.skills();
+        let mut lines: Vec<String> = Vec::new();
+        for skill in &registry.skills {
+            let invocation = if skill.disable_model_invocation {
+                "manual"
+            } else {
+                "model"
+            };
+            lines.push(format!(
+                "{} · {} · {} · {} · {invocation}\n  {}",
+                skill.name,
+                skill.scope,
+                skill.file_path.display(),
+                skill.description,
+                skill.base_dir.display()
+            ));
+        }
+        for diagnostic in &registry.diagnostics {
+            lines.push(format!(
+                "warning: {}: {}",
+                diagnostic.path.display(),
+                diagnostic.kind
+            ));
+        }
+        if lines.is_empty() {
+            lines = vec!["no skills loaded".to_owned()];
+        }
+        lines.join("\n")
+    };
+    ui.notice(&listing)
+}
+
+/// The expanded input of `/skill:name args`: `Some(Ok(_))` is the expanded
+/// text, `Some(Err(_))` a failed read of the skill file, `None` an unknown
+/// name. The session lock is dropped before the file read: the read is
+/// awaited, and holding the lock across it buys nothing.
+async fn expand_input(
+    state: &Mutex<AgentState>,
+    name: &str,
+    args: Option<&str>,
+    ui: &Ui,
+) -> Option<anyhow::Result<String>> {
+    let skill = state.lock().await.skill_by_name(name)?;
+    let expanded = expand_skill_command(&skill, name, args).await;
+    if expanded.is_ok() {
+        let args_len = args.map_or(0, |args| args.chars().count());
+        println!("{}", ui.skill_invocation(name, args_len));
+    }
+    Some(expanded)
+}
+
+/// The notice for an unknown skill name: the input passes through unchanged,
+/// and the names that do exist are named.
+async fn unknown_skill_notice(state: &Mutex<AgentState>, name: &str) -> String {
+    let names: Vec<String> = state
+        .lock()
+        .await
+        .skills()
+        .skills
+        .iter()
+        .map(|skill| skill.name.clone())
+        .collect();
+    if names.is_empty() {
+        format!("no skill named '{name}', and no skills are loaded")
+    } else {
+        format!(
+            "no skill named '{name}', loaded skills: {}",
+            names.join(", ")
+        )
+    }
+}
+
+/// `/skill:name args` in the `prompt` text expands the same way it does in
+/// chat. Unknown names and failed reads pass the text through unchanged.
+async fn expand_prompt_text(state: &Mutex<AgentState>, text: String, ui: &Ui) -> String {
+    let Some(Slash::Skill { name, args }) = parse_slash_command(text.trim()) else {
+        return text;
+    };
+    match expand_input(state, &name, args.as_deref(), ui).await {
+        Some(Ok(expanded)) => expanded,
+        Some(Err(err)) => {
+            eprintln!("{}", ui.error(&err));
+            text
+        }
+        None => {
+            eprintln!("{}", ui.notice(&unknown_skill_notice(state, &name).await));
+            text
+        }
+    }
 }
 
 async fn run_turn(

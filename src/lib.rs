@@ -10,5 +10,6 @@ pub mod agent;
 pub mod cli;
 pub mod compaction;
 pub mod llamacpp_client;
+pub mod skills;
 pub mod tools;
 pub mod ui;

@@ -1,18 +1,19 @@
 mod common;
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clanker::agent::{
-    AgentState, Interrupt, Output, TokenLedger, TokenReason, TokenRow, build_system_prompt,
-    compact, execute,
+    AgentState, Interrupt, Output, Startup, TokenLedger, TokenReason, TokenRow,
+    build_system_prompt, compact, execute,
 };
 use clanker::compaction::CompactionSettings;
 use clanker::llamacpp_client::{
     ChatMessage, LlamaCppClient, Model, Object, ReasoningEffort, RequestOptions, Usage,
 };
+use clanker::skills::{Skill, SkillRegistry, SkillScope};
 use clanker::tools::test_support::gate_answering;
 use clanker::tools::{
     ApprovalGate, ApprovalMode, BLOCKED, Decision, INTERRUPTED, SchemaMode, ToolPolicy,
@@ -66,12 +67,15 @@ fn new_state_in(root_dir: &Path, policy: ToolPolicy, mode: SchemaMode) -> Arc<Mu
     };
     let mut state = AgentState::new(
         model,
-        root_dir.to_path_buf(),
+        Startup {
+            root_dir: root_dir.to_path_buf(),
+            system_prompt: "system".to_owned(),
+        },
         policy,
         mode,
-        "system".to_owned(),
         RequestOptions::default(),
         CompactionSettings::for_context_window(65536),
+        SkillRegistry::default(),
     );
     state.push_message(ChatMessage::user_message("read both files"));
     Arc::new(Mutex::new(state))
@@ -485,12 +489,15 @@ fn small_state(root_dir: &Path, policy: ToolPolicy) -> AgentState {
     };
     AgentState::new(
         model,
-        root_dir.to_path_buf(),
+        Startup {
+            root_dir: root_dir.to_path_buf(),
+            system_prompt: "system".to_owned(),
+        },
         policy,
         SchemaMode::Standard,
-        "system".to_owned(),
         options,
         settings,
+        SkillRegistry::default(),
     )
 }
 
@@ -957,6 +964,7 @@ async fn test_build_system_prompt_per_policy() -> anyhow::Result<()> {
         &[],
         ToolPolicy::ReadOnly,
         ApprovalMode::Ask,
+        &[],
     )
     .await?;
     assert!(read_only.contains("You do not modify files or run commands"));
@@ -971,6 +979,7 @@ async fn test_build_system_prompt_per_policy() -> anyhow::Result<()> {
         &[],
         ToolPolicy::ReadWrite,
         ApprovalMode::Ask,
+        &[],
     )
     .await?;
     assert!(read_write.contains("executing commands, editing code"));
@@ -1350,6 +1359,7 @@ async fn test_build_system_prompt_ask_mode_carries_the_approval_note() -> anyhow
         &[],
         ToolPolicy::ReadWrite,
         ApprovalMode::Ask,
+        &[],
     )
     .await?;
     assert!(
@@ -1362,12 +1372,205 @@ async fn test_build_system_prompt_ask_mode_carries_the_approval_note() -> anyhow
         &[],
         ToolPolicy::ReadWrite,
         ApprovalMode::Yolo,
+        &[],
     )
     .await?;
     assert!(
         !yolo.contains("approval"),
         "yolo mode has no such line: {yolo}"
     );
+    Ok(())
+}
+
+/// A skill fixture for the system prompt tests.
+fn prompt_skill(name: &str, description: &str, path: &str, manual: bool) -> Skill {
+    Skill {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        file_path: PathBuf::from(path),
+        base_dir: PathBuf::from(path).parent().expect("parent").to_owned(),
+        scope: SkillScope::Project,
+        disable_model_invocation: manual,
+    }
+}
+
+#[tokio::test]
+async fn test_skills_block_is_advertised() -> anyhow::Result<()> {
+    let skills = vec![prompt_skill(
+        "pdf-tools",
+        "Extract text and tables from PDF files.",
+        "/repo/.clanker/skills/pdf-tools/SKILL.md",
+        false,
+    )];
+    let prompt = build_system_prompt(
+        Path::new("/repo"),
+        &[],
+        ToolPolicy::ReadWrite,
+        ApprovalMode::Ask,
+        &skills,
+    )
+    .await?;
+    assert!(prompt.contains("<available_skills>"), "{prompt}");
+    assert!(
+        prompt.contains("<name>pdf-tools</name>"),
+        "the name is advertised: {prompt}"
+    );
+    assert!(
+        prompt.contains("<description>Extract text and tables from PDF files.</description>"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("<location>/repo/.clanker/skills/pdf-tools/SKILL.md</location>"),
+        "{prompt}"
+    );
+    // Name, description and location only: never the instructions.
+    assert!(!prompt.contains("Do the thing."), "{prompt}");
+    // The block sits after the guidelines and before the working directory.
+    let guidelines = prompt.find("Guidelines:").expect("guidelines");
+    let skills_at = prompt.find("<available_skills>").expect("skills");
+    let cwd_at = prompt
+        .find("Current working directory: /repo")
+        .expect("cwd");
+    assert!(guidelines < skills_at && skills_at < cwd_at, "{prompt}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_manual_skill_is_not_advertised() -> anyhow::Result<()> {
+    let skills = vec![
+        prompt_skill("visible", "d", "/repo/a/SKILL.md", false),
+        prompt_skill("hidden", "d", "/repo/b/SKILL.md", true),
+    ];
+    let prompt = build_system_prompt(
+        Path::new("/repo"),
+        &[],
+        ToolPolicy::ReadWrite,
+        ApprovalMode::Ask,
+        &skills,
+    )
+    .await?;
+    assert!(prompt.contains("<name>visible</name>"), "{prompt}");
+    assert!(
+        !prompt.contains("hidden"),
+        "a manual skill is absent: {prompt}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_skills_block_escaped() -> anyhow::Result<()> {
+    let skills = vec![prompt_skill(
+        "a<b&c",
+        "5 < 6 && 7 > 3",
+        "/repo/<weird>&/SKILL.md",
+        false,
+    )];
+    let prompt = build_system_prompt(
+        Path::new("/repo"),
+        &[],
+        ToolPolicy::ReadWrite,
+        ApprovalMode::Ask,
+        &skills,
+    )
+    .await?;
+    assert!(
+        prompt.contains("<description>5 &lt; 6 &amp;&amp; 7 &gt; 3</description>"),
+        "the markup is escaped: {prompt}"
+    );
+    // A description with `<` cannot close the block it sits in.
+    assert!(!prompt.contains("5 < 6"), "{prompt}");
+    Ok(())
+}
+
+/// Decision 4, pinned: inserted text is never rescanned for placeholders.
+/// A skill description containing `{{cwd}}` stays verbatim, and an
+/// `AGENTS.md` containing `{{skills}}` and `{{cwd}}` stays verbatim.
+#[tokio::test]
+async fn test_inserted_text_is_never_rescanned() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let agents = tempdir.path().join("AGENTS.md");
+    std::fs::write(
+        &agents,
+        "Project rules: {{cwd}} and {{skills}} stay verbatim.",
+    )?;
+    let skills = vec![prompt_skill(
+        "placeholder",
+        "Use {{cwd}} and {{instructions}} literally.",
+        "/repo/p/SKILL.md",
+        false,
+    )];
+    let prompt = build_system_prompt(
+        Path::new("/repo"),
+        &[agents],
+        ToolPolicy::ReadWrite,
+        ApprovalMode::Ask,
+        &skills,
+    )
+    .await?;
+    assert!(
+        prompt.contains("Use {{cwd}} and {{instructions}} literally."),
+        "a skill description is verbatim: {prompt}"
+    );
+    assert!(
+        prompt.contains("Project rules: {{cwd}} and {{skills}} stay verbatim."),
+        "the AGENTS.md content is verbatim: {prompt}"
+    );
+    Ok(())
+}
+
+/// Decision 5, pinned: the exact rendering of all four combinations of
+/// instructions present/absent x skills present/absent. One blank line
+/// between adjacent segments, no stray blank line when either block is empty.
+#[tokio::test]
+async fn test_prompt_rendering_combinations() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let agents = tempdir.path().join("AGENTS.md");
+    std::fs::write(&agents, "# Rules\nBe exact.")?;
+    let skills = vec![prompt_skill("s", "d", "/repo/s/SKILL.md", false)];
+
+    for (with_agents, with_skills) in [(false, false), (true, false), (false, true), (true, true)] {
+        let context: Vec<PathBuf> = if with_agents {
+            vec![agents.clone()]
+        } else {
+            vec![]
+        };
+        let skills_slice: &[Skill] = if with_skills { skills.as_slice() } else { &[] };
+        let prompt = build_system_prompt(
+            Path::new("/repo"),
+            &context,
+            ToolPolicy::ReadWrite,
+            ApprovalMode::Ask,
+            skills_slice,
+        )
+        .await?;
+        // No stray blank line anywhere: every blank line separates two
+        // segments, and the three blank lines of the template shape are gone.
+        assert!(
+            !prompt.contains("\n\n\n"),
+            "no stray blank line, agents={with_agents} skills={with_skills}: {prompt}"
+        );
+        assert!(
+            !prompt.starts_with('\n') && !prompt.ends_with('\n'),
+            "no leading or trailing newline: {prompt:?}"
+        );
+        assert_eq!(
+            prompt.contains("<available_skills>"),
+            with_skills,
+            "agents={with_agents} skills={with_skills}"
+        );
+        assert_eq!(
+            prompt.contains("<project_context>"),
+            with_agents,
+            "agents={with_agents} skills={with_skills}"
+        );
+        // The segments are joined with exactly one blank line: the line
+        // before the working-directory line is blank, and so is the line
+        // after it when it is not the last segment.
+        assert!(
+            prompt.contains("\n\nCurrent working directory: /repo"),
+            "agents={with_agents} skills={with_skills}: {prompt}"
+        );
+    }
     Ok(())
 }
 

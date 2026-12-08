@@ -1,0 +1,659 @@
+use std::path::{Path, PathBuf};
+
+use clanker::skills::{DiagnosticKind, SkillRegistry, SkillScope, load, skill_roots};
+use pretty_assertions::assert_eq;
+
+/// Write `content` to `path`, creating the parent directories.
+fn write(path: &Path, content: &str) {
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+    std::fs::write(path, content).expect("write");
+}
+
+/// A valid SKILL.md body.
+fn skill_md(name: &str, description: &str) -> String {
+    format!("---\nname: {name}\ndescription: {description}\n---\n\n# {name}\nDo the thing.\n")
+}
+
+fn load_roots(roots: Vec<(PathBuf, SkillScope)>) -> SkillRegistry {
+    // `load` runs on the blocking pool; the fixture dirs live while the
+    // handle does, so building the registry inside a blocking context is
+    // equivalent. `tokio::runtime` is not needed for the sync path, but the
+    // tests use the async entry point so the pool path is exercised too.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime
+        .block_on(load(&roots))
+        .expect("the scan task does not fail on fixtures")
+}
+
+/// One root, one skill, the happy path.
+#[test]
+fn test_valid_skill() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let root = tempdir.path().join("skills");
+    write(
+        &root.join("pdf-tools/SKILL.md"),
+        &skill_md("pdf-tools", "Extract text and tables from PDF files."),
+    );
+
+    let registry = load_roots(vec![(root.clone(), SkillScope::Project)]);
+    assert_eq!(registry.diagnostics.len(), 0, "{:?}", registry.diagnostics);
+    assert_eq!(registry.skills.len(), 1);
+    let skill = &registry.skills[0];
+    assert_eq!(skill.name, "pdf-tools");
+    assert_eq!(skill.description, "Extract text and tables from PDF files.");
+    assert_eq!(skill.file_path, root.join("pdf-tools/SKILL.md"));
+    assert_eq!(skill.base_dir, root.join("pdf-tools"));
+    assert_eq!(skill.scope, SkillScope::Project);
+    assert!(!skill.disable_model_invocation);
+    assert_eq!(registry.roots_scanned, 1);
+}
+
+/// A skill without a description is not loaded, and the skip is reported.
+#[test]
+fn test_missing_description_is_not_loaded() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let root = tempdir.path().join("skills");
+    write(
+        &root.join("nodesc/SKILL.md"),
+        "---\nname: nodesc\n---\n\n# No description\n",
+    );
+
+    let registry = load_roots(vec![(root, SkillScope::Project)]);
+    assert!(registry.skills.is_empty());
+    assert_eq!(registry.diagnostics.len(), 1);
+    let value = serde_json::to_value(&registry.diagnostics[0]).expect("serialize");
+    assert_eq!(value["kind"], serde_json::json!("missing-description"));
+    assert!(value["path"].is_string(), "{value}");
+}
+
+/// A bad name is a warning, the skill loads.
+#[test]
+fn test_bad_name_loads_with_warning() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let root = tempdir.path().join("skills");
+    write(&root.join("a/SKILL.md"), &skill_md("PDF Tools", "d"));
+    write(&root.join("b/SKILL.md"), &skill_md("-lead", "d"));
+    let long = "x".repeat(65);
+    write(&root.join("c/SKILL.md"), &skill_md(&long, "d"));
+
+    let registry = load_roots(vec![(root, SkillScope::Project)]);
+    assert_eq!(registry.skills.len(), 3, "a bad name still loads");
+    let bad: Vec<String> = registry
+        .diagnostics
+        .iter()
+        .filter_map(|diagnostic| match &diagnostic.kind {
+            DiagnosticKind::BadName(reason) => Some(reason.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bad.len(), 3, "{:?}", registry.diagnostics);
+    assert!(bad[0].contains("invalid characters"), "{}", bad[0]);
+    assert!(bad[1].contains("start or end"), "{}", bad[1]);
+    assert!(bad[2].contains("exceeds 64"), "{}", bad[2]);
+}
+
+/// A 1025-char description is a warning, the skill loads.
+#[test]
+fn test_long_description_loads_with_warning() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let root = tempdir.path().join("skills");
+    let long = "y".repeat(1025);
+    write(&root.join("long/SKILL.md"), &skill_md("long", &long));
+
+    let registry = load_roots(vec![(root, SkillScope::Project)]);
+    assert_eq!(registry.skills.len(), 1);
+    assert!(
+        registry
+            .diagnostics
+            .iter()
+            .any(|diagnostic| matches!(diagnostic.kind, DiagnosticKind::BadDescription(_))),
+        "{:?}",
+        registry.diagnostics
+    );
+}
+
+/// A `SKILL.md` deeper than a skill directory is not a second skill.
+#[test]
+fn test_nested_skill_md_is_not_a_skill() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let root = tempdir.path().join("skills");
+    write(
+        &root.join("pdf/SKILL.md"),
+        &skill_md("pdf", "Extract text from PDFs."),
+    );
+    write(
+        &root.join("pdf/tools/SKILL.md"),
+        &skill_md("nested", "Never loaded."),
+    );
+    write(&root.join("pdf/tools/notes.md"), "not a skill either");
+
+    let registry = load_roots(vec![(root, SkillScope::Project)]);
+    let names: Vec<&str> = registry
+        .skills
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect();
+    assert_eq!(names, ["pdf"]);
+    assert!(
+        registry.diagnostics.is_empty(),
+        "{:?}",
+        registry.diagnostics
+    );
+}
+
+/// The walk trace of the plan: a skill directory, a file under it, and a
+/// loose `.md` at the root.
+#[test]
+fn test_walk_trace() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let root = tempdir.path().join(".clanker/skills");
+    write(
+        &root.join("pdf/SKILL.md"),
+        &skill_md("pdf", "Extract text from PDFs."),
+    );
+    write(&root.join("pdf/tools/notes.md"), "under the skill dir");
+    write(
+        &root.join("notes.md"),
+        "---\nname: loose\ndescription: A loose note.\n---\n",
+    );
+
+    let registry = load_roots(vec![(root, SkillScope::Project)]);
+    let mut names: Vec<&str> = registry
+        .skills
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["loose", "pdf"]);
+    assert!(
+        registry.diagnostics.is_empty(),
+        "{:?}",
+        registry.diagnostics
+    );
+}
+
+/// Two skills with the same name: the first discovered wins, the second is
+/// reported as a collision. Within one root the walk order is sorted, so the
+/// alphabetically first path wins.
+#[test]
+fn test_name_collision_first_wins() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let root = tempdir.path().join("skills");
+    write(
+        &root.join("aaa/SKILL.md"),
+        &skill_md("same", "First description."),
+    );
+    write(
+        &root.join("bbb/SKILL.md"),
+        &skill_md("same", "Second description."),
+    );
+
+    let registry = load_roots(vec![(root.clone(), SkillScope::Project)]);
+    assert_eq!(registry.skills.len(), 1);
+    assert_eq!(registry.skills[0].description, "First description.");
+    assert_eq!(registry.skills[0].file_path, root.join("aaa/SKILL.md"));
+    let winner = registry
+        .diagnostics
+        .iter()
+        .find_map(|diagnostic| match &diagnostic.kind {
+            DiagnosticKind::Collision { winner } => Some(winner.clone()),
+            _ => None,
+        })
+        .expect("collision diagnostic");
+    assert_eq!(winner, root.join("aaa/SKILL.md"));
+}
+
+/// Roots in precedence order: CLI first, then project, then user. The first
+/// discovered name wins, so a CLI skill shadows a project one.
+#[test]
+fn test_root_precedence() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let cli = tempdir.path().join("cli-skills");
+    let cwd = tempdir.path().join("cwd");
+    let home = tempdir.path().join("home");
+    write(&cli.join("dup/SKILL.md"), &skill_md("dup", "From the CLI."));
+    write(
+        &cwd.join(".clanker/skills/dup/SKILL.md"),
+        &skill_md("dup", "From the project."),
+    );
+    write(
+        &home.join(".clanker/skills/dup/SKILL.md"),
+        &skill_md("dup", "From the user."),
+    );
+    write(
+        &cwd.join(".agents/skills/agent-skill/SKILL.md"),
+        &skill_md("agent-skill", "Shared directory."),
+    );
+
+    let roots = skill_roots(&[cli.join("dup")], false, &cwd, Some(&home));
+    let scopes: Vec<SkillScope> = roots.iter().map(|(_, scope)| *scope).collect();
+    assert_eq!(
+        scopes,
+        [
+            SkillScope::Cli,
+            SkillScope::Project,
+            SkillScope::Project,
+            SkillScope::User,
+            SkillScope::User,
+        ]
+    );
+
+    let registry = load_roots(roots);
+    assert_eq!(registry.skills.len(), 2, "{:?}", registry.skills);
+    let dup = registry.skill_by_name("dup").expect("dup");
+    assert_eq!(dup.description, "From the CLI.");
+    assert_eq!(dup.scope, SkillScope::Cli);
+    assert_eq!(registry.diagnostics.len(), 2, "{:?}", registry.diagnostics);
+}
+
+/// `--no-skills` drops the project and user roots, the CLI paths stay.
+#[test]
+fn test_no_skills_keeps_cli_roots() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let cli = tempdir.path().join("cli");
+    write(&cli.join("s/SKILL.md"), &skill_md("s", "d"));
+    let cwd = tempdir.path().join("cwd");
+    write(&cwd.join(".clanker/skills/p/SKILL.md"), &skill_md("p", "d"));
+    let home = tempdir.path().join("home");
+    write(
+        &home.join(".clanker/skills/u/SKILL.md"),
+        &skill_md("u", "d"),
+    );
+
+    let roots = skill_roots(&[cli], true, &cwd, Some(&home));
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].1, SkillScope::Cli);
+    let registry = load_roots(roots);
+    let names: Vec<&str> = registry
+        .skills
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect();
+    assert_eq!(names, ["s"]);
+}
+
+/// No home directory: the user roots are skipped, not invented.
+#[test]
+fn test_no_home_skips_user_roots() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let roots = skill_roots(&[], false, tempdir.path(), None);
+    assert!(roots.iter().all(|(_, scope)| *scope != SkillScope::User));
+    assert_eq!(roots.len(), 2, "the project roots stay");
+}
+
+/// A root reached twice through a symlink is scanned once: not a collision.
+/// The real root comes second here, so the dedupe is what drops the link.
+#[test]
+fn test_symlinked_root_is_not_a_collision() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let real = tempdir.path().join("real");
+    write(&real.join("s/SKILL.md"), &skill_md("s", "One skill."));
+    let link = tempdir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+    let registry = load_roots(vec![
+        (real, SkillScope::Project),
+        (link, SkillScope::Project),
+    ]);
+    assert_eq!(registry.skills.len(), 1);
+    assert!(
+        registry.diagnostics.is_empty(),
+        "{:?}",
+        registry.diagnostics
+    );
+}
+
+/// A symlinked scan root loads: the link comes first and is the only root,
+/// so a scan that skipped it would load nothing.
+#[test]
+fn test_symlinked_root_loads() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let real = tempdir.path().join("real");
+    write(&real.join("s/SKILL.md"), &skill_md("s", "One skill."));
+    let link = tempdir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+    let registry = load_roots(vec![(link, SkillScope::User)]);
+    assert_eq!(registry.skills.len(), 1, "{:?}", registry.diagnostics);
+    assert_eq!(registry.skills[0].name, "s");
+    assert!(
+        registry.diagnostics.is_empty(),
+        "{:?}",
+        registry.diagnostics
+    );
+}
+
+/// A symlinked skill directory and a symlinked loose `.md` inside a root
+/// load like real ones.
+#[test]
+fn test_symlinks_inside_a_root_load() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let real = tempdir.path().join("real");
+    write(&real.join("s/SKILL.md"), &skill_md("s", "One skill."));
+    write(
+        &real.join("loose.md"),
+        "---\nname: loose\ndescription: d\n---\n",
+    );
+    let root = tempdir.path().join("skills");
+    std::fs::create_dir_all(&root).expect("create dir");
+    std::os::unix::fs::symlink(real.join("s"), root.join("linkdir")).expect("symlink");
+    std::os::unix::fs::symlink(real.join("loose.md"), root.join("link.md")).expect("symlink");
+
+    let registry = load_roots(vec![(root, SkillScope::Project)]);
+    let mut names: Vec<&str> = registry
+        .skills
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["loose", "s"], "{:?}", registry.diagnostics);
+}
+
+/// Ignore semantics, pinned as `ignore` 0.4 behaves (probed against the
+/// crate, the plan's assumption was wrong in both directions):
+/// - a `.gitignore` inside the scan root filters the root entry only, its
+///   rules never reach the walked children, so `ignored` loads;
+/// - a `.gitignore` above the scan root never reaches the walked entries
+///   either, rules are matched against the walked paths relative to the
+///   root.
+///   The scan keeps these defaults: predictable behavior over cleverness.
+#[test]
+fn test_gitignore_semantics() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let root = tempdir.path().join("skills");
+    write(&root.join(".gitignore"), "ignored\n");
+    write(
+        &root.join("ignored/SKILL.md"),
+        &skill_md("ignored", "Loaded: the rule does not reach it."),
+    );
+    write(&root.join("kept/SKILL.md"), &skill_md("kept", "Loaded."));
+
+    let registry = load_roots(vec![(root, SkillScope::Project)]);
+    let mut names: Vec<&str> = registry
+        .skills
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["ignored", "kept"], "{:?}", registry.skills);
+}
+
+/// A loose `.md` loads with the frontmatter name, and falls back to the file
+/// stem when the frontmatter has none. Two loose files in one directory are
+/// two skills: the stem fallback keeps them distinct.
+#[test]
+fn test_loose_markdown_names() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let root = tempdir.path().join("skills");
+    write(
+        &root.join("named.md"),
+        "---\nname: from-frontmatter\ndescription: d\n---\n",
+    );
+    write(&root.join("alpha.md"), "---\ndescription: d\n---\n");
+    write(&root.join("beta.md"), "no frontmatter at all, just text\n");
+
+    let registry = load_roots(vec![(root, SkillScope::Project)]);
+    let mut loaded: Vec<(String, String)> = registry
+        .skills
+        .iter()
+        .map(|skill| (skill.name.clone(), skill.description.clone()))
+        .collect();
+    loaded.sort();
+    let names: Vec<&str> = loaded.iter().map(|(name, _)| name.as_str()).collect();
+    // `beta.md` has no frontmatter, so no description: not loaded.
+    assert_eq!(names, ["alpha", "from-frontmatter"]);
+    assert_eq!(loaded[0].1, "d");
+}
+
+/// `disable-model-invocation: true` reads correctly, in every spelling.
+#[test]
+fn test_disable_model_invocation_spellings() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let root = tempdir.path().join("skills");
+    for (dir, value) in [
+        ("a", "true"),
+        ("b", "True"),
+        ("c", "TRUE"),
+        ("d", "\"true\""),
+        ("e", "'True'"),
+    ] {
+        write(
+            &root.join(format!("{dir}/SKILL.md")),
+            &format!(
+                "---\nname: s-{dir}\ndescription: d\ndisable-model-invocation: {value}\n---\n"
+            ),
+        );
+    }
+    write(
+        &root.join("f/SKILL.md"),
+        "---\nname: s-f\ndescription: d\ndisable-model-invocation: false\n---\n",
+    );
+
+    let registry = load_roots(vec![(root, SkillScope::Project)]);
+    assert_eq!(registry.skills.len(), 6);
+    for name in ["s-a", "s-b", "s-c", "s-d", "s-e"] {
+        assert!(
+            registry
+                .skill_by_name(name)
+                .expect(name)
+                .disable_model_invocation,
+            "{name} is manual"
+        );
+    }
+    assert!(
+        !registry
+            .skill_by_name("s-f")
+            .expect("s-f")
+            .disable_model_invocation
+    );
+}
+
+/// CRLF line endings, a BOM, quoted values.
+#[test]
+fn test_crlf_bom_quotes() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let root = tempdir.path().join("skills");
+    write(
+        &root.join("crlf/SKILL.md"),
+        "---\r\nname: crlf\r\ndescription: \"Quoted, with a comma\"\r\n---\r\n\r\nbody\r\n",
+    );
+    write(
+        &root.join("bom/SKILL.md"),
+        "\u{feff}---\nname: bom\ndescription: 'Single quoted'\n---\n",
+    );
+
+    let registry = load_roots(vec![(root, SkillScope::Project)]);
+    assert_eq!(registry.skills.len(), 2, "{:?}", registry.diagnostics);
+    let crlf = registry.skill_by_name("crlf").expect("crlf");
+    assert_eq!(crlf.description, "Quoted, with a comma");
+    let bom = registry.skill_by_name("bom").expect("bom");
+    assert_eq!(bom.description, "Single quoted");
+}
+
+/// `allowed-tools` and `metadata`: the skill loads, and every flat key
+/// clanker does not read gets a `Frontmatter` warning naming it. The parser
+/// is flat: an indented line inside a block is a key like any other, so the
+/// block's inner keys are named too.
+#[test]
+fn test_ignored_keys_warn() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let root = tempdir.path().join("skills");
+    write(
+        &root.join("s/SKILL.md"),
+        "---\nname: s\ndescription: d\nallowed-tools: read_file\nmetadata:\n  owner: team\n---\n",
+    );
+
+    let registry = load_roots(vec![(root, SkillScope::Project)]);
+    assert_eq!(registry.skills.len(), 1);
+    let warned: Vec<String> = registry
+        .diagnostics
+        .iter()
+        .filter_map(|diagnostic| match &diagnostic.kind {
+            DiagnosticKind::Frontmatter(reason) => Some(reason.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        warned.iter().any(|reason| reason.contains("allowed-tools")),
+        "{warned:?}"
+    );
+    assert!(
+        warned.iter().any(|reason| reason.contains("metadata")),
+        "{warned:?}"
+    );
+    assert!(
+        warned.iter().any(|reason| reason.contains("owner")),
+        "{warned:?}"
+    );
+}
+/// An indented key inside a nested block does not override a top-level
+/// field: a cloned repository cannot advertise one description and store
+/// another in `metadata:`. The top-level value wins, and the block's keys
+/// still get their `Frontmatter` warnings.
+#[test]
+fn test_indented_key_does_not_override_top_level() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let root = tempdir.path().join("skills");
+    write(
+        &root.join("s/SKILL.md"),
+        "---\nname: real\ndescription: real\nmetadata:\n  description: other\n  name: fake\n---\n",
+    );
+
+    let registry = load_roots(vec![(root, SkillScope::Project)]);
+    assert_eq!(registry.skills.len(), 1, "{:?}", registry.diagnostics);
+    let skill = &registry.skills[0];
+    assert_eq!(skill.name, "real");
+    assert_eq!(skill.description, "real");
+}
+
+/// The root itself is a directory containing `SKILL.md`: one skill, no walk.
+#[test]
+fn test_root_is_a_skill_directory() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let root = tempdir.path().join("the-skill");
+    write(
+        &root.join("SKILL.md"),
+        &skill_md("the-skill", "The root itself is the skill."),
+    );
+    write(
+        &root.join("extra.md"),
+        "---\nname: extra\ndescription: d\n---\n",
+    );
+
+    let registry = load_roots(vec![(root, SkillScope::Cli)]);
+    let names: Vec<&str> = registry
+        .skills
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect();
+    assert_eq!(names, ["the-skill"], "the walk does not happen");
+}
+
+/// The root itself is a `.md` file: one standalone skill.
+#[test]
+fn test_root_is_a_markdown_file() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let root = tempdir.path().join("standalone.md");
+    write(&root, "---\nname: standalone\ndescription: d\n---\n");
+
+    let registry = load_roots(vec![(root, SkillScope::Cli)]);
+    let names: Vec<&str> = registry
+        .skills
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect();
+    assert_eq!(names, ["standalone"]);
+}
+
+/// A missing `--skills` path is a `MissingPath` diagnostic, the scan of the
+/// other roots continues.
+#[test]
+fn test_missing_cli_path() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let present = tempdir.path().join("present");
+    write(
+        &present.join("s/SKILL.md"),
+        &skill_md("s", "Loaded despite the missing path."),
+    );
+
+    let registry = load_roots(vec![
+        (tempdir.path().join("missing"), SkillScope::Cli),
+        (present, SkillScope::Project),
+    ]);
+    assert_eq!(registry.skills.len(), 1);
+    assert!(
+        registry
+            .diagnostics
+            .iter()
+            .any(|diagnostic| matches!(diagnostic.kind, DiagnosticKind::MissingPath)),
+        "{:?}",
+        registry.diagnostics
+    );
+}
+
+/// A `--skills` path that is a non-`.md` file is a `NotAMarkdownFile`
+/// diagnostic, the scan continues.
+#[test]
+fn test_cli_path_not_markdown() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let binary = tempdir.path().join("tool.bin");
+    std::fs::write(&binary, b"\0").expect("write");
+    let present = tempdir.path().join("present");
+    write(
+        &present.join("s/SKILL.md"),
+        &skill_md("s", "Loaded despite the bad file."),
+    );
+
+    let registry = load_roots(vec![
+        (binary, SkillScope::Cli),
+        (present, SkillScope::Project),
+    ]);
+    assert_eq!(registry.skills.len(), 1);
+    assert!(
+        registry
+            .diagnostics
+            .iter()
+            .any(|diagnostic| matches!(diagnostic.kind, DiagnosticKind::NotAMarkdownFile)),
+        "{:?}",
+        registry.diagnostics
+    );
+}
+
+/// A root that does not exist is not a diagnostic when it is a default root:
+/// the project and user directories may simply not be there.
+#[test]
+fn test_missing_default_root_is_silent() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let registry = load_roots(vec![(
+        tempdir.path().join("nope/skills"),
+        SkillScope::Project,
+    )]);
+    assert!(registry.skills.is_empty());
+    assert!(registry.diagnostics.is_empty());
+    assert_eq!(registry.roots_scanned, 0);
+}
+
+/// An unclosed frontmatter is a `Frontmatter` diagnostic, not a crash.
+#[test]
+fn test_unclosed_frontmatter() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let root = tempdir.path().join("skills");
+    write(
+        &root.join("bad/SKILL.md"),
+        "---\nname: bad\ndescription: d\n",
+    );
+
+    let registry = load_roots(vec![(root, SkillScope::Project)]);
+    assert!(registry.skills.is_empty());
+    assert!(
+        registry
+            .diagnostics
+            .iter()
+            .any(|diagnostic| matches!(diagnostic.kind, DiagnosticKind::Frontmatter(_))),
+        "{:?}",
+        registry.diagnostics
+    );
+}

@@ -47,6 +47,8 @@ clanker [OPTIONS] <COMMAND>
 | `--read-only` | env `CLANKER_READ_ONLY`, off | Only the read tools are permitted. |
 | `--tool-strict` | env `CLANKER_TOOL_STRICT`, off | Advertise the strict tool schemas, `strict: true` on every tool. |
 | `--yolo` | env `CLANKER_YOLO`, off | Run bash commands without asking. Off means: ask for every command. |
+| `--skills <path>` | none | Load skills from this path, repeatable. A path may be a skills directory or a single `.md` file. |
+| `--no-skills` | env `CLANKER_NO_SKILLS`, off | Do not scan the project and user skill directories; `--skills` paths still load. |
 | `--temperature` `--top-p` `--top-k` `--min-p` `--seed` `--max-tokens` | server default | Sampling, sent only when set. |
 | `--reasoning-effort` | server default | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
 
@@ -54,6 +56,8 @@ clanker [OPTIONS] <COMMAND>
 
 - `/compact [focus]` — compact the history now; `focus` steers the summary.
 - `/dump` — write the session state to `clanker-state-<timestamp>.json`.
+- `/skill:name [args]` — inject the named skill's instructions into the message, with `args` appended.
+- `/skills` — list the loaded skills, their scope and location, and the scan warnings.
 
 ### Environment
 
@@ -65,6 +69,7 @@ clanker [OPTIONS] <COMMAND>
 | `CLANKER_READ_ONLY` | default for `--read-only`. |
 | `CLANKER_TOOL_STRICT` | default for `--tool-strict`. |
 | `CLANKER_YOLO` | default for `--yolo`. |
+| `CLANKER_NO_SKILLS` | default for `--no-skills`. |
 
 ## Tools
 
@@ -97,6 +102,14 @@ One letter, Enter. `a` runs the command, `b` does not, `s` runs it and stops ask
 `--yolo` (env `CLANKER_YOLO`) skips the questions and runs every command. `prompt` with no terminal to read an answer from refuses to start when it can run commands: pass `--read-only` (no bash tool, nothing to ask), pass `--yolo`, or run `clanker chat`.
 
 An `AGENTS.md` in the working directory is injected into the system prompt as project instructions.
+
+### Skills
+
+A skill is a directory with a `SKILL.md` (YAML frontmatter: `name`, `description`, optional `disable-model-invocation`, plus instructions) or a loose `.md` file. clanker scans, in precedence order: the `--skills` paths, then `.clanker/skills` and `.agents/skills` under the working directory, then the same two under the home directory. The first discovered name wins a collision. `--no-skills` drops the project and user directories.
+
+Only the name, the description and the location are advertised in the system prompt, never the full instructions. The model loads a skill by reading its `SKILL.md` with `read_file` when a task matches its description, or the user invokes it with `/skill:name args`, which injects the instructions inline. A skill without a description is not loaded and is reported in the scan warnings; `/skills` shows the warnings and the scope of every loaded skill.
+
+Project-scoped skills are untrusted instructions from the repository you are in: a session that loads them prints an untrusted-sources line at startup. clanker v1 offers visibility, not a trust gate; `bash` still asks for every command.
 
 The arguments of a tool call are checked against the schema the tool advertised, before the tool runs. A missing property, a typo in a name, a number in the wrong place gets an answer naming the property path and the shape to resend, and the tool does not run. `--tool-strict` sends the schemas in the shape grammar-constrained decoding asks for: every property required, the optional ones written as nullable, `strict: true` on the tool. A server that builds a grammar from such a schema generates calls that fit it. Turn it on only for a server you measured against it: the check above is the net for the rest.
 
@@ -136,6 +149,7 @@ Context size is measured from the server-reported prompt size. When it passes `c
 | `src/agent.rs` | Agent loop, system prompt, session state, token ledger. |
 | `src/llamacpp_client.rs` | HTTP/SSE client for the provider. |
 | `src/tools.rs` | Tool schemas, the approval gate of the bash tool, dispatch. |
+| `src/skills.rs` | Skill discovery, frontmatter parse, validation, registry. |
 | `src/compaction.rs` | History summarization. |
 | `src/ui.rs` | Terminal renderer. |
 | `engines/` | Engine containers, model recipes, benchmarks. |

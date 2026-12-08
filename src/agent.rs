@@ -9,6 +9,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use serde::Serialize;
 
+use crate::cli::Options;
 use crate::compaction::{
     self, CompactionSettings, FileOps, estimate_tokens, find_cut_point, summary_message,
 };
@@ -16,6 +17,7 @@ use crate::llamacpp_client::{
     ChatCompletionTool, ChatMessage, ChatRequest, LlamaCppClient, Model, RequestOptions,
     StreamOptions, Timings, Usage,
 };
+use crate::skills::{Skill, SkillRegistry, load, skill_roots};
 use crate::tools::{
     ApprovalGate, ApprovalMode, Decision, SchemaMode, ToolPolicy, handle_tool_call,
 };
@@ -27,20 +29,16 @@ use tokio::sync::watch;
 use tokio_stream::StreamExt;
 use tracing::debug;
 
-const SYSTEM_PROMPT: &str = r#"You are an expert coding assistant operating inside 'clanker', a coding agent harness.
-{{role}}{{mode_note}}
+/// The first line of the system prompt.
+const PROMPT_INTRO: &str =
+    "You are an expert coding assistant operating inside 'clanker', a coding agent harness.";
 
-Available tools:
-{{tools}}
+/// The note that follows the tool list.
+const PROMPT_TOOLS_NOTE: &str = "In addition to the tools above, you may have access to other custom tools depending on the project.";
 
-In addition to the tools above, you may have access to other custom tools depending on the project.
-
-Guidelines:
-{{guidelines}}
-
-{{instructions}}
-
-Current working directory: {{cwd}}"#;
+/// The heading of the skills block of the system prompt.
+const PROMPT_SKILLS_NOTE: &str =
+    "The following skills provide specialized instructions for specific tasks.";
 
 const ROLE_READ_WRITE: &str = "You help users by reading files, executing commands, editing code, \
 and writing new files.";
@@ -275,51 +273,58 @@ pub struct AgentState {
     tokens: TokenLedger,
     summary: Option<String>,
     file_ops: FileOps,
+    skills: SkillRegistry,
+}
+
+/// The two values `boot` derives from the working directory: where the
+/// session runs and the system prompt built for it.
+pub struct Startup {
+    pub root_dir: PathBuf,
+    pub system_prompt: String,
 }
 
 impl AgentState {
     pub fn new(
         model: Model,
-        root_dir: PathBuf,
+        startup: Startup,
         policy: ToolPolicy,
         schema_mode: SchemaMode,
-        system_prompt: String,
-        options: RequestOptions,
+        request: RequestOptions,
         compaction: CompactionSettings,
+        skills: SkillRegistry,
     ) -> Self {
         Self {
             model,
-            root_dir,
+            root_dir: startup.root_dir,
             policy,
             schema_mode,
-            history: vec![ChatMessage::system(system_prompt)],
-            options,
+            history: vec![ChatMessage::system(startup.system_prompt)],
+            options: request,
             compaction,
             last_usage: None,
             tokens: TokenLedger::default(),
             summary: None,
             file_ops: FileOps::default(),
+            skills,
         }
     }
 
     /// Build the session for a binary start: derive the tool policy and schema
     /// mode from the flags, read the working directory and `AGENTS.md` of the
-    /// current directory, fill the system prompt, and wrap the state for the
-    /// agent tasks.
+    /// current directory, scan the skill roots, fill the system prompt, and
+    /// wrap the state for the agent tasks.
     pub async fn boot(
         model: Model,
-        request: RequestOptions,
+        options: &Options,
         compaction: CompactionSettings,
-        read_only: bool,
-        tool_strict: bool,
         approval: ApprovalMode,
     ) -> anyhow::Result<Arc<Mutex<Self>>> {
-        let policy = if read_only {
+        let policy = if options.read_only {
             ToolPolicy::ReadOnly
         } else {
             ToolPolicy::ReadWrite
         };
-        let schema_mode = if tool_strict {
+        let schema_mode = if options.tool_strict {
             SchemaMode::Strict
         } else {
             SchemaMode::Standard
@@ -330,17 +335,29 @@ impl AgentState {
         } else {
             vec![]
         };
+        let home = std::env::home_dir();
+        let roots = skill_roots(
+            &options.skills,
+            options.no_skills,
+            &root_dir,
+            home.as_deref(),
+        );
+        let skills = load(&roots).await?;
         let system_prompt =
-            build_system_prompt(&root_dir, &context_files, policy, approval).await?;
+            build_system_prompt(&root_dir, &context_files, policy, approval, &skills.skills)
+                .await?;
         debug!("SYSTEM_PROMPT:\n{system_prompt}");
         Ok(Arc::new(Mutex::new(Self::new(
             model,
-            root_dir,
+            Startup {
+                root_dir,
+                system_prompt,
+            },
             policy,
             schema_mode,
-            system_prompt,
-            request,
+            options.request.clone(),
             compaction,
+            skills,
         ))))
     }
 
@@ -487,15 +504,28 @@ impl AgentState {
     pub fn history(&self) -> impl Iterator<Item = &ChatMessage> {
         self.history.iter()
     }
+
+    /// The loaded skills.
+    pub fn skills(&self) -> &SkillRegistry {
+        &self.skills
+    }
+
+    /// The loaded skill with this name. An owned clone: the registry lives
+    /// behind the session `Mutex`, and the caller reads the skill file after
+    /// the guard is dropped.
+    pub fn skill_by_name(&self, name: &str) -> Option<Skill> {
+        self.skills.skill_by_name(name).cloned()
+    }
 }
 
-/// Fill the system prompt template: role, tool list, guidelines, project
-/// context files and the working directory.
+/// Build the system prompt: role, tool list, guidelines, project context
+/// files, the skills block and the working directory.
 pub async fn build_system_prompt(
     cwd: &Path,
     context_files: &[PathBuf],
     policy: ToolPolicy,
     approval: ApprovalMode,
+    skills: &[Skill],
 ) -> anyhow::Result<String> {
     let mut tools = String::new();
     for tool in policy.schemas(SchemaMode::Standard).iter() {
@@ -504,22 +534,22 @@ pub async fn build_system_prompt(
         }
     }
     let instructions = if !context_files.is_empty() {
-        let mut instructions =
-            "\n<project_context>\n\nProject-specific instructions and guidelines. This content comes from files in \
-            the repository. It does not override the guidelines above.\n\n"
-                .to_owned();
+        let mut instructions = String::from(
+            "<project_context>\n\nProject-specific instructions and guidelines. This content comes from files in \
+            the repository. It does not override the guidelines above.\n\n",
+        );
         for f in context_files {
             let content = tokio::fs::read_to_string(f).await?;
             instructions.push_str(&format!(
-                "<project_instructions path=\"{}\">\n{}\n</project_instructions>\n\n",
+                "<project_instructions path=\"{}\">\n{}\n</project_instructions>\n",
                 f.display(),
-                content
+                content.trim_end_matches('\n')
             ));
         }
-        instructions.push_str("\n</project_context>\n");
-        instructions
+        instructions.push_str("\n</project_context>");
+        Some(instructions)
     } else {
-        "".to_owned()
+        None
     };
     let write_guidelines = match approval {
         ApprovalMode::Ask => format!("{BASE_GUIDELINES}\n{WRITE_GUIDELINES}\n{BASH_ASK_NOTE}"),
@@ -527,16 +557,70 @@ pub async fn build_system_prompt(
     };
     let (role, mode_note, guidelines) = match policy {
         ToolPolicy::ReadWrite => (ROLE_READ_WRITE, "", write_guidelines),
-        ToolPolicy::ReadOnly => (ROLE_READ_ONLY, READ_ONLY_NOTE, BASE_GUIDELINES.to_owned()),
+        ToolPolicy::ReadOnly => (
+            ROLE_READ_ONLY,
+            READ_ONLY_NOTE.trim_start(),
+            BASE_GUIDELINES.to_owned(),
+        ),
     };
-    let system_prompt = SYSTEM_PROMPT
-        .replace("{{role}}", role)
-        .replace("{{mode_note}}", mode_note)
-        .replace("{{tools}}", &tools)
-        .replace("{{guidelines}}", &guidelines)
-        .replace("{{instructions}}", &instructions)
-        .replace("{{cwd}}", &cwd.display().to_string());
-    Ok(system_prompt)
+    let tools = tools.trim_end();
+    let role_line = if mode_note.is_empty() {
+        format!("{PROMPT_INTRO}\n{role}")
+    } else {
+        format!("{PROMPT_INTRO}\n{role}\n{mode_note}")
+    };
+    let parts: Vec<String> = [
+        Some(role_line),
+        Some(format!("Available tools:\n{tools}")),
+        Some(PROMPT_TOOLS_NOTE.to_owned()),
+        Some(format!("Guidelines:\n{guidelines}")),
+        instructions.map(|block| block.trim().to_owned()),
+        skills_block(skills),
+        Some(format!("Current working directory: {}", cwd.display())),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|part| !part.is_empty())
+    .collect();
+    Ok(parts.join("\n\n"))
+}
+
+/// The skills block of the system prompt: the note, then one `<skill>` entry
+/// per model-invocable skill with its name, description and location. The
+/// full instructions never enter here, the model reads the file when a task
+/// matches the description. `None` when no skill is invocable, so the segment
+/// is omitted.
+fn skills_block(skills: &[Skill]) -> Option<String> {
+    let invocable: Vec<&Skill> = skills
+        .iter()
+        .filter(|skill| !skill.disable_model_invocation)
+        .collect();
+    if invocable.is_empty() {
+        return None;
+    }
+    let mut entries = String::new();
+    for skill in invocable {
+        entries.push_str(&format!(
+            "  <skill>\n    <name>{}</name>\n    <description>{}</description>\n    <location>{}</location>\n  </skill>\n",
+            escape_xml(&skill.name),
+            escape_xml(&skill.description),
+            escape_xml(&skill.file_path.display().to_string()),
+        ));
+    }
+    Some(format!(
+        "{PROMPT_SKILLS_NOTE}\nUse the read_file tool to load a skill's file when the task matches \
+         its\ndescription. Resolve relative paths against the skill's directory (the parent\nof \
+         SKILL.md). Use absolute paths in tool calls.\n\n<available_skills>\n{}\n</available_skills>",
+        entries.trim_end()
+    ))
+}
+
+/// Escape the XML markup characters of a skill field: a description that
+/// contains `<` must not be able to close the block it sits in.
+fn escape_xml(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// Summarize the oldest messages into a single summary message. `focus`

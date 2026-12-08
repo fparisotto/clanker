@@ -3,11 +3,13 @@
 //! provider settings.
 
 use crate::llamacpp_client::LlamaCppClient;
+use crate::skills::Skill;
 use crate::{
     compaction::CompactionSettings,
     llamacpp_client::{Model, ModelsResponse, RequestOptions},
 };
 use anyhow::Context;
+use std::path::PathBuf;
 use tracing::debug;
 
 // No doc comment here: clap applies a flattened `Args` struct's doc comment as
@@ -56,6 +58,16 @@ pub struct Options {
     #[arg(long, default_value = "false", env = "CLANKER_YOLO")]
     pub yolo: bool,
 
+    /// Load skills from this path, repeatable. A path may be a skills
+    /// directory or a single .md file.
+    #[arg(long = "skills", value_name = "PATH")]
+    pub skills: Vec<PathBuf>,
+
+    /// Do not scan the project and user skill directories; --skills paths
+    /// still load.
+    #[arg(long, default_value = "false", env = "CLANKER_NO_SKILLS")]
+    pub no_skills: bool,
+
     #[command(flatten)]
     pub request: RequestOptions,
 }
@@ -66,6 +78,14 @@ pub enum Slash {
     /// Optional focus text: `/compact` or `/compact focus`.
     Compact(Option<String>),
     Dump,
+    /// A skill invocation: `/skill:name args`. An empty name (`/skill:`)
+    /// passes through as text, like `/compactor`.
+    Skill {
+        name: String,
+        args: Option<String>,
+    },
+    /// The loaded skills and the warnings.
+    Skills,
 }
 
 /// The remainder of `/compact` must be empty or whitespace-prefixed, so
@@ -74,12 +94,103 @@ pub fn parse_slash_command(input: &str) -> Option<Slash> {
     if input == "/dump" {
         return Some(Slash::Dump);
     }
+    if input == "/skills" {
+        return Some(Slash::Skills);
+    }
     match input.strip_prefix("/compact") {
         Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => Some(
             Slash::Compact((!rest.trim().is_empty()).then(|| rest.trim().to_owned())),
         ),
         _ => None,
     }
+    .or_else(|| parse_skill_command(input))
+}
+
+/// `/skill:name args`: the name is the text up to the first space after
+/// `/skill:`, the rest is `args`. `/skill:` alone has an empty name and is
+/// not a command, it passes through as text.
+fn parse_skill_command(input: &str) -> Option<Slash> {
+    let rest = input.strip_prefix("/skill:")?;
+    let (name, args) = match rest.find(char::is_whitespace) {
+        Some(index) => (&rest[..index], rest[index..].trim()),
+        None => (rest, ""),
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some(Slash::Skill {
+        name: name.to_owned(),
+        args: (!args.is_empty()).then(|| args.to_owned()),
+    })
+}
+
+/// Expand `/skill:name args` into the skill block and the args. The caller
+/// has already resolved the name with `skill_by_name`, so the expander only
+/// builds: it reads the skill file, strips its frontmatter, and wraps the
+/// body in the `<skill>` block whose `location` attribute names the file.
+/// The attribute values are escaped: a path containing `"` must not be able
+/// to close the attribute.
+pub async fn expand_skill_command(
+    skill: &Skill,
+    name: &str,
+    args: Option<&str>,
+) -> anyhow::Result<String> {
+    let content = tokio::fs::read_to_string(&skill.file_path)
+        .await
+        .map_err(|err| anyhow::anyhow!("{}: {err}", skill.file_path.display()))?;
+    let body = strip_frontmatter(&content).trim();
+    let location = escape_attr(&skill.file_path.display().to_string());
+    let name = escape_attr(name);
+    let block = format!(
+        "<skill name=\"{name}\" location=\"{location}\">\nReferences are relative to {}.\n\n{body}\n</skill>",
+        skill.base_dir.display()
+    );
+    Ok(match args {
+        Some(args) => format!("{block}\n\n{args}"),
+        None => block,
+    })
+}
+
+/// The text after the closing `---` of the frontmatter. A file without one
+/// keeps its whole text.
+fn strip_frontmatter(content: &str) -> &str {
+    // Byte offsets into the original string: `str::lines()` drops `\r` and
+    // counts one byte short per CRLF line, which would leak the fence into
+    // the body.
+    let is_fence = |line: &str| line.trim_end_matches(['\n', '\r']).trim_end() == "---";
+    let mut lines = content.split_inclusive('\n');
+    let open = lines.next().unwrap_or("");
+    if !is_fence(open) {
+        return content.strip_prefix('\u{feff}').unwrap_or(content);
+    }
+    let mut offset = open.len();
+    let mut end = None;
+    for line in lines.by_ref() {
+        offset += line.len();
+        if is_fence(line) {
+            end = Some(offset);
+            break;
+        }
+    }
+    let Some(end) = end else {
+        // No closing fence: the frontmatter never ended, keep the whole file.
+        return content;
+    };
+    // The body starts after the closing fence line and keeps its inner shape;
+    // `trim()` at the call site cuts the blank line the fence leaves behind,
+    // not the structure of the instructions.
+    content[end..]
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&content[end..])
+}
+
+/// Escape the attribute value of the `<skill>` block: `&` first, then `"`
+/// and `<`, so an injected entity cannot smuggle a quote through.
+fn escape_attr(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// The model to run: the requested id, or the provider's first model.

@@ -218,6 +218,35 @@ impl Ui {
         self.show_summary
     }
 
+    /// One line naming the skills the scan loaded and the warnings it
+    /// recorded.
+    pub fn skills_summary(&self, loaded: usize, warnings: usize) -> String {
+        self.paint(
+            DIM,
+            &format!("◆ skills: {loaded} loaded · {warnings} warnings"),
+        )
+    }
+
+    /// The line that tells the user project-scoped skills come from
+    /// directories they did not write: visibility is the only mitigation v1
+    /// offers for untrusted skill instructions.
+    pub fn skills_untrusted(&self, count: usize) -> String {
+        let skills = if count == 1 { "skill" } else { "skills" };
+        self.paint(
+            DIM,
+            &format!("◆ {count} project {skills} from untrusted directories; review with /skills"),
+        )
+    }
+
+    /// One line for an expanded `/skill:name args`: the transcript keeps the
+    /// full instructions in the history, this names what was injected.
+    pub fn skill_invocation(&self, name: &str, args_len: usize) -> String {
+        self.paint(
+            DIM,
+            &format!("◆ skill {name} · {args_len} chars of instructions"),
+        )
+    }
+
     /// Dim informational line.
     pub fn notice(&self, text: &str) -> String {
         self.paint(DIM, text)
