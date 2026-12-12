@@ -1,8 +1,8 @@
 # Engine benchmarks
 
-Measured on 2026-11-24, 2026-11-25, 2026-11-29, 2026-12-03, 2026-12-04 and 2026-12-06: RX 9070 XT 16 GB (gfx1201), Ryzen 9
+Measured on 2026-11-24, 2026-11-25, 2026-11-29, 2026-12-03, 2026-12-04, 2026-12-06 and 2026-12-12: RX 9070 XT 16 GB (gfx1201), Ryzen 9
 9950X, 64 GB RAM, with the display on the RX 9070 XT. Each row names its engine version. The rows
-with a recipe use the versions that the compose files pin: Strata 0.2.28 and radiance 2.6.0. The
+with a recipe use the versions that the compose files pin: Strata 0.2.29 and radiance 2.9.0. The
 llama.cpp recipes pin build 13024; their rows were measured on build 12949. The raw results are in `~/.local/state/clanker-bench/*.jsonl`. No amdgpu reset or fault
 in the kernel log during any run. When a container stops, amdgpu logs some `Freeing queue vital
 buffer ..., queue evicted` lines: they come from the release of the GPU queues.
@@ -15,13 +15,13 @@ have the method and the details.
 
 | Engine | Model | Quant (size) | Prefill, long prompt | Decode, long prompt | Decode, short prompts | Context | Notes |
 |---|---|---|---|---|---|---|---|
-| Strata 0.2.28, ROCm | Swift 1.5 (Qwen3.8-Flash-Next fine-tune, MoE) | IQ3_XXS (76 GB) | 3,033 tok/s | 85 tok/s | 83 to 99 tok/s | 131K | `serve-strata-swift`; experts in RAM, 15 CPU workers; MTP drafter; 1 GiB of VRAM kept free |
-| radiance 2.6.0, ROCm | Qwen4-35B-A3B, MoE | IQ4R-V4 (40.52 GiB, 19.07 GiB of it the n-gram table) | 9,414 tok/s | 208 tok/s | 197 to 219 tok/s | 262K | `serve-radiance-qwen4`; DFlash2 drafter (3 tokens); experts in VRAM and in a 12.95 GiB pinned host pool; n-gram table read from disk |
+| Strata 0.2.29, ROCm | Swift 1.5 (Qwen3.8-Flash-Next fine-tune, MoE) | IQ3_XXS (76 GB) | 3,582 tok/s | 84 tok/s | 83 to 102 tok/s | 131K | `serve-strata-swift`; experts in RAM, 15 CPU workers; MTP drafter; 1 GiB of VRAM kept free |
+| radiance 2.9.0, ROCm | Qwen4-35B-A3B, MoE | IQ4R-V4 (40.52 GiB, 19.07 GiB of it the n-gram table) | 9,093 tok/s | 170 to 182 tok/s | 186 to 229 tok/s | 262K | `serve-radiance-qwen4`; DFlash2 drafter (3 tokens); experts in VRAM and in a 12.95 GiB pinned host pool; n-gram table read from disk |
 | Strata 0.2.28, ROCm | Qwen4-35B-A3B, MoE | UD-IQ3_XXS (17.21 GB) + n-gram table (11.52 GB) | 3,662 tok/s | 88 tok/s | 112 to 125 tok/s | 131K | recipe removed; strata-q4-lite engine; 10.18 GiB expert cache in VRAM, the rest in RAM; MTP drafter; 1 GiB of VRAM kept free |
 | Strata 0.2.21, ROCm | Qwen3.8-Flash-Next | IQ3_XXS (76 GB) | 3,121 tok/s | 87 tok/s | 90 to 104 tok/s | 131K | no recipe |
 | radiance 2.6.0, ROCm | Qwen3.8-27B, dense | IQ3R-S-V4 (13.2 GB) | 2,664 tok/s | 104 tok/s | 100 to 117 tok/s | 46K | recipe removed; DFlash2 drafter |
 | radiance 2.2.0, ROCm | Qwen3.8-27B, dense | IQ3R-S-V4 | 2,885 tok/s (1) | 45 to 49 tok/s (1) | 49 tok/s (1) | 96K | drafter off |
-| radiance 2.6.0, ROCm | Swift Inkling 2 Mini (Inkling-2-Mini fine-tune, MoE) | IQ4R-V4 (14.43 GiB) | 5,302 tok/s | 140 tok/s | 118 to 169 tok/s | 131K | `serve-radiance-swiftinkling`; DFlash 2 drafter; `RADIANCE_REL_COMPACT_MIN=1 RADIANCE_REL_VARIANT=2`; experts in VRAM and in a 12.44 GiB pinned host pool |
+| radiance 2.9.0, ROCm | Swift Inkling 2 Mini (Inkling-2-Mini fine-tune, MoE) | IQ4R-V4 (14.43 GiB) | 5,527 tok/s | 129 tok/s | 144 to 172 tok/s | 131K | `serve-radiance-swiftinkling`; DFlash 2 drafter; `RADIANCE_REL_COMPACT_MIN=1 RADIANCE_REL_VARIANT=2`; experts in VRAM and in a 12.44 GiB pinned host pool |
 | radiance 2.4.1, ROCm | Inkling-2-Mini | IQ4R-V4 (14.43 GiB) | 5,032 tok/s | 82 tok/s | 78 to 98 tok/s | 131K | recipe removed; DFlash 2 drafter; `RADIANCE_REL_COMPACT_MIN=1 RADIANCE_REL_VARIANT=2`; 9.76 GiB in VRAM, 3.69 GiB pinned in RAM |
 | Strata 0.2.24, ROCm | Inkling-2-Mini | SQ-10 (10.5 GB) | 1,715 tok/s | 71 tok/s | 82 to 111 tok/s | 131K | recipe removed; DFlash 2 drafter; every expert in VRAM |
 | Strata 0.2.24, ROCm | Inkling-2-Mini | SQ-10 | 1,734 tok/s | 57 tok/s | 75 to 76 tok/s | 131K | recipe removed; drafter off |
@@ -412,6 +412,56 @@ of 3 tokens. Medians of 3 runs, 2026-12-06:
   more slowly (1,129 to 1,978 against 1,858 to 2,758 tok/s), which adds about 0.02 s to the first
   token. The answer checks (code, a sum, the secret word in a 203,737-token prompt) passed. Result:
   `20261206-193435-radiance-qwen4-iq4r-2.6.0-256k.jsonl`.
+
+### radiance 2.9.0
+
+Both radiance recipes moved from 2.6.0 to 2.9.0 with no change in their config files (`--check`
+passes). The 2.7.0, 2.8.0 and 2.9.0 tags carry no release notes. Medians of 3 runs, 2026-12-12;
+the 2.6.0 rerun uses the same model and config, between the 2.9.0 runs:
+
+| Setup | Prefill, long prompt (TTFT) | Decode, long prompt (min-max) | Decode, short prompts | Drafter acceptance, long prompt |
+|---|---|---|---|---|
+| Qwen 4 IQ4R-V4, 2.6.0 (2026-12-06) | 9,414 tok/s (3.84 s) | 207.6 (188.6-230.1) tok/s | 197 to 219 tok/s | 54 to 76% |
+| Qwen 4 IQ4R-V4, 2.6.0 rerun | 9,379 tok/s (3.85 s) | 197.9 (174.7-215.9) tok/s | 168 to 207 tok/s | 46 to 64% |
+| Qwen 4 IQ4R-V4, 2.9.0 | 9,093 tok/s (3.98 s) | 181.8 (146.5-184.9) tok/s | 195 to 207 tok/s | 46 to 50% |
+| Qwen 4 IQ4R-V4, 2.9.0, second set | 9,136 tok/s (3.96 s) | 170.3 (142.4-177.8) tok/s | 186 to 229 tok/s | 40 to 44% |
+| Qwen 4 IQ4R-V4, 2.9.0, `RADIANCE_HC_WRITE_READ=0` | 9,089 tok/s (3.98 s) | 182.8 (159.2-183.2) tok/s | 198 to 213 tok/s | 47 to 53% |
+| Swift Inkling 2 Mini, 2.6.0 (2026-12-06) | 5,302 tok/s (7.9 s) | 139.5 (119.8-155.4) tok/s | 118 to 169 tok/s | |
+| Swift Inkling 2 Mini, 2.9.0 | 5,527 tok/s (7.6 s) | 128.7 (124.6-134.6) tok/s | 144 to 172 tok/s | 41 to 46% |
+
+- Qwen 4: on the long prompt 2.9.0 decodes about 12% slower and reads the prompt 3% slower. The
+  DFlash2 drafter accepts fewer tokens on the long prompt in all 9 runs of 2.9.0; decode follows the
+  acceptance. On the short prompts the two versions are equal.
+- `RADIANCE_HC_WRITE_READ=0` turns off the fused hyper-connection op that 2.9.0 adds to Qwen 4. It
+  does not change the speed or the acceptance.
+- The VRAM plan is the same on both versions (weights 8.93 against 9.00 GiB, KV cache 2.81 GiB).
+  2.9.0 copies the experts on the DMA queue.
+- Swift Inkling: prefill 4% faster, decode equal within the spread of the runs. One `refactor`
+  answer stopped at 852 tokens, one at 920.
+- The `RADIANCE_REL_COMPACT_MIN` and `RADIANCE_REL_VARIANT` switches of the Swift Inkling recipe
+  still exist in 2.9.0.
+- gostar77's IQ5R and IQ6R builds of Qwen 4 for radiance (63.31 and 67.19 GiB) do not fit next to
+  64 GB of RAM.
+- Start to `/health`: 45 s for Qwen 4, 30 s for Swift Inkling. No amdgpu reset or fault.
+- Results: `20261212-081653-radiance-qwen4-iq4r-2.9.0.jsonl`, `20261212-081913-radiance-qwen4-iq4r-2.9.0-b.jsonl`,
+  `20261212-082121-radiance-qwen4-iq4r-2.6.0-rerun.jsonl`,
+  `20261212-082344-radiance-qwen4-iq4r-2.9.0-nohcwr.jsonl` and
+  `20261212-082917-radiance-swiftinkling-2.9.0.jsonl`.
+
+### Strata 0.2.29
+
+Swift 1.5, `serve-strata-swift`. The 0.2.29 image (`rocm-gfx120x`) carries the same Qwen engine,
+0.1.73, as 0.2.28; the new Qwen4 engines 0.1.77 of 0.2.29 are for NVIDIA. The Swift file pins of
+Strata 0.2.29 are the same as the recipe's. Medians of 3 runs, 2026-12-12:
+
+| Version | Prefill, long prompt (TTFT) | Decode, long prompt (min-max) | Decode, short prompts | MTP acceptance |
+|---|---|---|---|---|
+| 0.2.28 (2026-12-06) | 3,033 tok/s (11.9 s) | 85.3 tok/s | 83 to 99 tok/s | |
+| 0.2.29 | 3,582 tok/s (10.1 s) | 84.4 (79.7-84.5) tok/s | 83 to 102 tok/s | 58 to 78% |
+
+- Prefill of the long prompt is back at the speed of 0.2.24; decode is equal.
+- Start to `/health`: 98 s. No amdgpu reset or fault.
+- Result: `20261212-083233-strata-swift-0.2.29.jsonl`.
 
 ### Strata 0.2.28
 

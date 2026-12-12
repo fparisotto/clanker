@@ -5,8 +5,8 @@
 name: clanker-radiance
 
 x-radiance: &radiance
-  # radiance 2.6.0.
-  image: ${RADIANCE_IMAGE:-docker.io/stilldeadcode/radiance@sha256:b613c28243102b0f748582cd52a9bdac086789f50e0d5ff370016fd152a39c4e}
+  # radiance 2.9.0.
+  image: ${RADIANCE_IMAGE:-docker.io/stilldeadcode/radiance@sha256:cd312e7a25a0b4f2d1e7a56c3a456d9eab5ba96baf088077af081227213c58ca}
   init: true
   # The config files bind the server to 127.0.0.1:8100.
   network_mode: host

@@ -8,8 +8,8 @@
 name: clanker-strata
 
 x-strata: &strata
-  # 0.2.28-rocm-gfx120x: the Qwen engine 0.1.73.
-  image: ${STRATA_IMAGE:-ghcr.io/niko1221/strata@sha256:2d352b058cb72e28ea1421dd843edc5d9816b52d1d66fca37815cadfb0ec181e}
+  # 0.2.29-rocm-gfx120x: the Qwen engine 0.1.73.
+  image: ${STRATA_IMAGE:-ghcr.io/niko1221/strata@sha256:489338ffb89259109651d17ba78b6221994b4db1f4dac366460fc92f3636c151}
   # The server listens on every address inside the container, so the port is bound to loopback here.
   ports:
     - "127.0.0.1:${STRATA_PORT:-8100}:8080"
