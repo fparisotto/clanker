@@ -34,6 +34,7 @@ use tokio::time::timeout;
 
 use crate::agent::Output;
 use crate::codemode;
+use crate::codemode::CodemodeStore;
 use crate::llamacpp_client::{ChatCompletionTool, FunctionTool};
 
 pub const TOOL_READ_FILE: &str = "read_file";
@@ -324,7 +325,8 @@ pub const INTERRUPTED: &str = "Interrupted by the user. This call did not run. \
 
 /// Execute one tool call: refuse tools outside the policy, check the JSON
 /// arguments against the schema advertised for the tool, ask the approval
-/// question a `bash` call carries, dispatch.
+/// question a `bash` call carries, dispatch. The `store` reaches only the
+/// codemode arm: nested tool calls never see it.
 ///
 /// A schema failure is an error the model reads as the tool result, so it can
 /// resend a well shaped call in the same turn. The tool never runs on a
@@ -337,6 +339,7 @@ pub async fn handle_tool_call(
     name: &str,
     raw_args: &str,
     gate: &ApprovalGate,
+    store: &CodemodeStore,
 ) -> Result<ToolOutput, String> {
     let schemas = mode.schemas_for(policy);
     let Some(schema) = schemas.get(name) else {
@@ -366,6 +369,7 @@ pub async fn handle_tool_call(
                 mode,
                 root_dir,
                 gate,
+                store,
                 &codemode::RunLimits::default(),
             ))
             .await
@@ -1260,7 +1264,7 @@ fn codemode_tool(mode: SchemaMode, policy: ToolPolicy) -> FunctionTool {
             "Available in the script: read_file(path, offset=None, limit=None), ",
             "list_dir(path), grep(root, glob, regex), write_file(path, content), ",
             "edit_file(path, edits) with edits a list of (oldText, newText) tuples, and ",
-            "bash(command) whose commands go through the same approval question as a direct ",
+            "bash(command) whose commands pass the same checks as a direct ",
             "bash call. They are async: await them, or batch with asyncio.gather."
         ),
     };
@@ -1272,6 +1276,10 @@ Batch independent calls in one script instead of many tool round-trips; only wha
 or return comes back, so filter, join and count in the script.
 
 {surface} ALL_TOOLS lists name and description of every tool.
+
+store(key, value) keeps a small JSON value across codemode calls, load(key) reads one back \
+(None when missing) and store(key, None) deletes it; writes commit only when the script \
+succeeds. 256 KiB per value, 1 MiB total.
 
 print() collects your output. No filesystem, network, or imports beyond the sandbox modules \
 (json, re, math, collections, itertools, datetime, ...). Limits: 60s, 200 tool calls."

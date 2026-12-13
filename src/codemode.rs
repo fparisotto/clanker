@@ -10,8 +10,10 @@
 //! return structured data to scripts, and the remaining v1 gaps: no crash
 //! isolation, soft memory limit, sequential settling.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
@@ -142,6 +144,63 @@ enum HostTarget {
     Tool(&'static str),
     /// Refuse with this message, without dispatching.
     Refuse(&'static str),
+    /// `store(key, value)` of the session store: a write, committed only
+    /// when the script succeeds.
+    Store,
+    /// `load(key)` of the session store: a read, pending writes included.
+    Load,
+}
+
+/// The name the script writes and reads the session store under.
+const STORE_NAME: &str = "store";
+const LOAD_NAME: &str = "load";
+
+/// The most characters of JSON one stored value carries (Pi's cap).
+const MAX_STORE_VALUE_CHARS: usize = 256 * 1024;
+
+/// The most characters of JSON the whole store carries (Pi's cap).
+const MAX_STORE_TOTAL_CHARS: usize = 1024 * 1024;
+
+/// The advice the cap errors carry: the store is for small state.
+const STORE_CAP_ADVICE: &str = "store() is for small state such as IDs or summaries. Keep large data \n\
+     in variables, or write it to a file with a tool.";
+
+/// The JSON key-value store codemode scripts share across calls of one
+/// session. In-memory for the session lifetime, like `ApprovalGate`: not
+/// part of the chat history, so it survives compaction; `/dump` records a
+/// snapshot for debugging.
+///
+/// Writes are transactional: `run` applies them only when the script
+/// completes. The mutex is short-lived — no lock is held across an await —
+/// and a poisoned lock recovers its data, which is still a consistent store.
+/// `Clone` shares the same entries: a session creates one store and hands
+/// clones to its turns, the way the gate shares its `AllowSession` flag.
+#[derive(Debug, Clone, Default)]
+pub struct CodemodeStore {
+    entries: Arc<std::sync::Mutex<BTreeMap<String, Value>>>,
+}
+
+impl CodemodeStore {
+    /// The committed value of `key`, if any.
+    pub fn get(&self, key: &str) -> Option<Value> {
+        self.locked().get(key).cloned()
+    }
+
+    /// Apply committed writes: `Some(value)` stores, `None` deletes.
+    pub fn apply(&self, writes: &BTreeMap<String, Option<Value>>) {
+        apply_writes(&mut self.locked(), writes.iter());
+    }
+
+    /// The committed entries, for the session dump.
+    pub fn snapshot(&self) -> BTreeMap<String, Value> {
+        self.locked().clone()
+    }
+
+    fn locked(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Value>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 /// One pending nested call: a settled value, or the error text to raise.
@@ -200,6 +259,16 @@ fn host_functions(policy: ToolPolicy) -> Vec<HostFn> {
             params: &[],
             target: HostTarget::Refuse(NO_NESTED_CODEMODE),
         },
+        HostFn {
+            name: STORE_NAME,
+            params: &["key", "value"],
+            target: HostTarget::Store,
+        },
+        HostFn {
+            name: LOAD_NAME,
+            params: &["key"],
+            target: HostTarget::Load,
+        },
     ]
 }
 
@@ -231,6 +300,7 @@ struct Dispatch<'a> {
     mode: SchemaMode,
     root_dir: &'a Path,
     gate: &'a ApprovalGate,
+    store: &'a CodemodeStore,
 }
 
 /// The state one run carries between suspensions.
@@ -245,6 +315,10 @@ struct RunState {
     suspensions: usize,
     /// Everything the script printed.
     streams: CollectedStreams,
+    /// The `store()` writes of this script, `None` deleting. Applied to the
+    /// session store only when the script completes; a failed script's
+    /// writes die with the run.
+    writes: BTreeMap<String, Option<Value>>,
 }
 
 impl RunState {
@@ -296,6 +370,7 @@ pub async fn run(
     mode: SchemaMode,
     root_dir: &Path,
     gate: &ApprovalGate,
+    store: &CodemodeStore,
     limits: &RunLimits,
 ) -> Result<ToolOutput, String> {
     let functions = host_functions(policy);
@@ -304,9 +379,14 @@ pub async fn run(
         .map(|function| function.name.to_owned())
         .chain([ALL_TOOLS_NAME.to_owned()])
         .collect();
+    // `store` and `load` bind as plain functions (the script calls them
+    // without `await`); everything else is async so `asyncio.gather` works.
     let inputs: Vec<MontyObject> = functions
         .iter()
-        .map(|function| MontyObject::async_function(function.name, None))
+        .map(|function| match function.target {
+            HostTarget::Store | HostTarget::Load => MontyObject::function(function.name, None),
+            _ => MontyObject::async_function(function.name, None),
+        })
         .chain([all_tools(policy)])
         .collect();
 
@@ -333,6 +413,7 @@ pub async fn run(
         pending: HashMap::new(),
         suspensions: 0,
         streams: CollectedStreams::default(),
+        writes: BTreeMap::new(),
     };
     let started = Instant::now();
     let progress = runner
@@ -353,6 +434,7 @@ pub async fn run(
                 mode,
                 root_dir,
                 gate,
+                store,
             },
             limits,
             &mut state,
@@ -371,10 +453,13 @@ pub async fn run(
     };
 
     match outcome {
-        Ok(value) => Ok(ToolOutput {
-            text: shape_success(&value, &state, started.elapsed()),
-            data: None,
-        }),
+        Ok(value) => {
+            store.apply(&state.writes);
+            Ok(ToolOutput {
+                text: shape_success(&value, &state, started.elapsed()),
+                data: None,
+            })
+        }
         Err(err) => Err(shape_failure(err, &state)),
     }
 }
@@ -482,6 +567,8 @@ async fn drive_function_call(
     let tool_name = match &function.target {
         HostTarget::Refuse(message) => return answer(call, state, Err((*message).to_owned())),
         HostTarget::Tool(tool_name) => *tool_name,
+        HostTarget::Store => return drive_store(call, function, dispatch, state),
+        HostTarget::Load => return drive_load(call, function, dispatch, state),
     };
 
     let args = call_args_to_json(tool_name, function.params, &call.args).and_then(|args| {
@@ -524,9 +611,175 @@ async fn drive_function_call(
         tool_name,
         &raw_args,
         dispatch.gate,
+        dispatch.store,
     )
     .await;
     answer(call, state, result)
+}
+
+/// `store(key, value)`: record the write (or the delete, for `None`) in the
+/// run's pending writes; `run` commits them only on success. Settles with
+/// `None`, synchronously: the call has no `await`, so it settles with
+/// `resume`, not the eager/pending split of [`answer`].
+fn drive_store(
+    call: FunctionCall,
+    function: &HostFn,
+    dispatch: &Dispatch<'_>,
+    state: &mut RunState,
+) -> Result<RunProgress, MontyException> {
+    let args = match call_args_to_json(STORE_NAME, function.params, &call.args) {
+        Ok(args) => args,
+        Err(err) => {
+            return answer_exception(
+                call,
+                state,
+                MontyException::new(ExcType::TypeError, Some(err)),
+            );
+        }
+    };
+    let Some(key) = args.get("key").and_then(Value::as_str) else {
+        return answer_exception(
+            call,
+            state,
+            MontyException::new(
+                ExcType::TypeError,
+                Some("store() key must be a string".into()),
+            ),
+        );
+    };
+    let key = key.to_owned();
+    let Some(value) = args.get("value").cloned() else {
+        return answer_exception(
+            call,
+            state,
+            MontyException::new(
+                ExcType::TypeError,
+                Some("store() takes a key and a value".into()),
+            ),
+        );
+    };
+
+    if value != Value::Null {
+        let json = value.to_string();
+        if json.chars().count() > MAX_STORE_VALUE_CHARS {
+            return settle_error(
+                call,
+                state,
+                ExcType::ValueError,
+                format!(
+                    "store('{key}') value has {} characters of JSON, more than the limit of \
+                     {MAX_STORE_VALUE_CHARS}. {STORE_CAP_ADVICE}",
+                    json.chars().count()
+                ),
+            );
+        }
+        let mut prospective = dispatch.store.snapshot();
+        apply_writes(&mut prospective, state.writes.iter());
+        apply_writes(
+            &mut prospective,
+            [(key.clone(), Some(value.clone()))]
+                .iter()
+                .map(|(k, v)| (k, v)),
+        );
+        let total: usize = prospective
+            .iter()
+            .map(|(k, v)| k.chars().count() + v.to_string().chars().count())
+            .sum();
+        if total > MAX_STORE_TOTAL_CHARS {
+            return settle_error(
+                call,
+                state,
+                ExcType::ValueError,
+                format!(
+                    "the store would hold {total} characters of JSON, more than the limit of \
+                     {MAX_STORE_TOTAL_CHARS}. {STORE_CAP_ADVICE}"
+                ),
+            );
+        }
+    }
+
+    state.writes.insert(
+        key,
+        if value == Value::Null {
+            None
+        } else {
+            Some(value)
+        },
+    );
+    call.resume(
+        ExtFunctionResult::Return(MontyObject::none()),
+        state.writer(),
+    )
+}
+
+/// `load(key)`: the pending writes of this script first (read your own
+/// writes, deletes included), then the committed store. A missing key is
+/// `None`, not an exception.
+fn drive_load(
+    call: FunctionCall,
+    function: &HostFn,
+    dispatch: &Dispatch<'_>,
+    state: &mut RunState,
+) -> Result<RunProgress, MontyException> {
+    let args = match call_args_to_json(LOAD_NAME, function.params, &call.args) {
+        Ok(args) => args,
+        Err(err) => {
+            return answer_exception(
+                call,
+                state,
+                MontyException::new(ExcType::TypeError, Some(err)),
+            );
+        }
+    };
+    let Some(key) = args.get("key").and_then(Value::as_str) else {
+        return answer_exception(
+            call,
+            state,
+            MontyException::new(
+                ExcType::TypeError,
+                Some("load() key must be a string".into()),
+            ),
+        );
+    };
+    let value = match state.writes.get(key) {
+        Some(Some(value)) => Some(value.clone()),
+        Some(None) => None,
+        None => dispatch.store.get(key),
+    };
+    let result = match value {
+        Some(value) => value_to_monty(&value, 0),
+        None => MontyObject::none(),
+    };
+    call.resume(ExtFunctionResult::Return(result), state.writer())
+}
+
+/// Apply writes to a prospective store: `Some(value)` stores, `None`
+/// deletes. Used by the cap checks; the commit reuses it on the real store.
+fn apply_writes<'a>(
+    entries: &mut BTreeMap<String, Value>,
+    writes: impl Iterator<Item = (&'a String, &'a Option<Value>)>,
+) {
+    for (key, value) in writes {
+        match value {
+            Some(value) => {
+                entries.insert(key.clone(), value.clone());
+            }
+            None => {
+                entries.remove(key);
+            }
+        }
+    }
+}
+
+/// Settle a synchronous call with a catchable exception.
+fn settle_error(
+    call: FunctionCall,
+    state: &mut RunState,
+    exc_type: ExcType,
+    message: String,
+) -> Result<RunProgress, MontyException> {
+    let exc = MontyException::new(exc_type, Some(message));
+    call.resume(ExtFunctionResult::Error(exc), state.writer())
 }
 
 /// Settle a call eagerly when the script awaits it at once, otherwise record

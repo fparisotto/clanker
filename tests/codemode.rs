@@ -6,6 +6,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use clanker::codemode::CodemodeStore;
 use clanker::codemode::RunLimits;
 use clanker::codemode::run;
 use clanker::tools::ApprovalGate;
@@ -18,14 +19,22 @@ use monty::MontyRun;
 use monty::RunProgress;
 use monty_types::CollectedStreams;
 use monty_types::CompileOptions;
+use monty_types::ExcType;
 use monty_types::ExtFunctionResult;
+use monty_types::MontyException;
 use monty_types::MontyObject;
 use monty_types::PrintWriter;
 use monty_types::ResourceTracker;
 use serde_json::json;
 
-/// One codemode call through the public dispatch, yolo gate, standard mode.
-async fn codemode(policy: ToolPolicy, root: &Path, code: &str) -> Result<String, String> {
+/// One codemode call through the public dispatch, yolo gate, standard mode,
+/// with the session store the caller owns (cross-script tests share one).
+async fn codemode(
+    policy: ToolPolicy,
+    root: &Path,
+    code: &str,
+    store: &CodemodeStore,
+) -> Result<String, String> {
     handle_tool_call(
         policy,
         SchemaMode::Standard,
@@ -33,9 +42,15 @@ async fn codemode(policy: ToolPolicy, root: &Path, code: &str) -> Result<String,
         TOOL_CODEMODE,
         &json!({ "code": code }).to_string(),
         &ApprovalGate::yolo(),
+        store,
     )
     .await
     .map(|output| output.text)
+}
+
+/// A fresh session store for the tests that do not share one.
+fn store() -> CodemodeStore {
+    CodemodeStore::default()
 }
 
 /// A fixture file in the root directory.
@@ -108,6 +123,95 @@ fn input_bound_function_suspends_and_eager_resume_completes() {
         RunProgress::Complete(value) => {
             assert_eq!(value.as_ref().as_str(), Some("HELLO"));
         }
+        other => panic!("expected Complete, got {other:?}"),
+    }
+}
+
+/// The v3 spike: a plain `function` binding (not `async_function`) suspends
+/// as a `FunctionCall` without `await`, and `resume` settles it — the
+/// synchronous shape `store`/`load` need. `resume_eager` is wrong here: it
+/// registers a future for a call that has no `await`, and the value is lost.
+#[test]
+fn plain_function_binding_calls_without_await_and_settles_eagerly() {
+    let (progress, _buf) = start(
+        "store('k', 'v')\nload('k')",
+        vec!["store", "load"],
+        vec![
+            MontyObject::function("store", None),
+            MontyObject::function("load", None),
+        ],
+    );
+
+    // The first suspension is the un-awaited `store(...)` call itself.
+    let call = match progress {
+        RunProgress::FunctionCall(call) => {
+            assert_eq!(call.function_name, "store");
+            call
+        }
+        other => panic!("expected FunctionCall, got {other:?}"),
+    };
+    let args: Vec<String> = call
+        .args
+        .args()
+        .map(|a| a.as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(args, ["k", "v"]);
+
+    let progress = call
+        .resume(
+            ExtFunctionResult::Return(MontyObject::none()),
+            PrintWriter::Disabled,
+        )
+        .expect("resume");
+
+    // The second suspension is `load('k')`, also un-awaited.
+    let call = match progress {
+        RunProgress::FunctionCall(call) => {
+            assert_eq!(call.function_name, "load");
+            call
+        }
+        other => panic!("expected FunctionCall, got {other:?}"),
+    };
+    let progress = call
+        .resume(
+            ExtFunctionResult::Return(MontyObject::string("v")),
+            PrintWriter::Disabled,
+        )
+        .expect("resume");
+
+    match progress {
+        RunProgress::Complete(value) => {
+            assert_eq!(value.as_ref().as_str(), Some("v"));
+        }
+        other => panic!("expected Complete, got {other:?}"),
+    }
+}
+
+/// The v3 spike, failure path: a plain function call settles with an
+/// exception WITHOUT `await`, and the script catches it — the shape
+/// `store`'s cap errors need.
+#[test]
+fn plain_function_error_resumes_as_a_catchable_exception_without_await() {
+    let (progress, _buf) = start(
+        "try:\n    store('k', 'v')\nexcept ValueError as e:\n    print(str(e))",
+        vec!["store"],
+        vec![MontyObject::function("store", None)],
+    );
+    let call = match progress {
+        RunProgress::FunctionCall(call) => call,
+        other => panic!("expected FunctionCall, got {other:?}"),
+    };
+    let progress = call
+        .resume(
+            ExtFunctionResult::Error(MontyException::new(
+                ExcType::ValueError,
+                Some("too big".to_owned()),
+            )),
+            PrintWriter::Disabled,
+        )
+        .expect("resume");
+    match progress {
+        RunProgress::Complete(_) => {}
         other => panic!("expected Complete, got {other:?}"),
     }
 }
@@ -186,7 +290,7 @@ async fn script_calls_read_file_and_prints_a_slice() {
         "text = await read_file(path={}, limit=2)\nprint(text)",
         py_path(&root.path().join("fixture.txt"))
     );
-    let result = codemode(ToolPolicy::ReadWrite, root.path(), &code)
+    let result = codemode(ToolPolicy::ReadWrite, root.path(), &code, &store())
         .await
         .expect("script must complete");
     assert!(result.contains("Script completed"), "{result}");
@@ -207,6 +311,7 @@ async fn script_batches_two_list_dir_calls() {
             "import asyncio\na, b = await asyncio.gather(list_dir({dir}), list_dir({dir}))\n\
              print(len(a['entries']), len(b['entries']))"
         ),
+        &store(),
     )
     .await
     .expect("script must complete");
@@ -230,6 +335,7 @@ async fn gathered_read_file_calls_settle_and_return_both_results() {
             "import asyncio\na, b = await asyncio.gather(read_file({one}), read_file({two}))\n\
              print(a['lines'][0]['text'], b['lines'][0]['text'])"
         ),
+        &store(),
     )
     .await
     .expect("script must complete");
@@ -248,6 +354,7 @@ async fn read_file_returns_a_structured_dict() {
             "r = await read_file({file})\nprint(r['total_lines'], len(r['lines']), \
              r['lines'][1]['text'], r['at_eof'], r['total_exact'])"
         ),
+        &store(),
     )
     .await
     .expect("script must complete");
@@ -264,6 +371,7 @@ async fn list_dir_returns_a_structured_dict() {
         ToolPolicy::ReadWrite,
         root.path(),
         &format!("r = await list_dir({dir})\nprint(sorted(e['name'] for e in r['entries']))"),
+        &store(),
     )
     .await
     .expect("script must complete");
@@ -277,6 +385,7 @@ async fn bash_inside_a_read_only_script_is_refused() {
         ToolPolicy::ReadOnly,
         root.path(),
         "try:\n    await bash('ls')\nexcept RuntimeError as e:\n    print(str(e))",
+        &store(),
     )
     .await
     .expect("script must complete");
@@ -293,6 +402,7 @@ async fn nested_bash_runs_and_returns_a_structured_dict() {
         ToolPolicy::ReadWrite,
         root.path(),
         "r = await bash('echo hi')\nprint(r['exit_code'], r['stdout'].strip())",
+        &store(),
     )
     .await
     .expect("script must complete");
@@ -306,6 +416,7 @@ async fn nested_bash_failure_is_a_value_not_an_exception() {
         ToolPolicy::ReadWrite,
         root.path(),
         "r = await bash('echo out; exit 3')\nprint(r['exit_code'], r['stdout'].strip())",
+        &store(),
     )
     .await
     .expect("a failed command is a result, not an exception");
@@ -325,6 +436,7 @@ async fn nested_bash_blocked_by_the_gate_is_a_catchable_error() {
         TOOL_CODEMODE,
         &json!({ "code": "try:\n    await bash('touch blocked')\nexcept RuntimeError as e:\n    print(str(e))" }).to_string(),
         &gate,
+        &store(),
     )
     .await
     .expect("script must complete");
@@ -348,6 +460,7 @@ async fn write_file_nested_call_returns_a_structured_dict() {
         ToolPolicy::ReadWrite,
         root.path(),
         &format!("r = await write_file({target}, 'hello')\nprint(r['bytes_written'])"),
+        &store(),
     )
     .await
     .expect("script must complete");
@@ -375,6 +488,7 @@ async fn codemode_cannot_nest_itself() {
         ToolPolicy::ReadWrite,
         root.path(),
         "try:\n    await codemode('x = 1')\nexcept RuntimeError as e:\n    print(str(e))",
+        &store(),
     )
     .await
     .expect("script must complete");
@@ -384,7 +498,7 @@ async fn codemode_cannot_nest_itself() {
 #[tokio::test]
 async fn unknown_module_import_raises_inside_the_sandbox() {
     let root = tempfile::tempdir().unwrap();
-    let result = codemode(ToolPolicy::ReadWrite, root.path(), "import numpy").await;
+    let result = codemode(ToolPolicy::ReadWrite, root.path(), "import numpy", &store()).await;
     let err = result.expect_err("import must fail");
     assert!(err.contains("Script failed"), "{err}");
     assert!(err.contains("ModuleNotFoundError"), "{err}");
@@ -397,6 +511,7 @@ async fn filesystem_access_inside_the_sandbox_is_refused() {
         ToolPolicy::ReadWrite,
         root.path(),
         "open('/etc/passwd').read()",
+        &store(),
     )
     .await;
     let err = result.expect_err("open must fail");
@@ -422,6 +537,7 @@ async fn infinite_loop_hits_the_feed_duration_limit() {
         SchemaMode::Standard,
         root.path(),
         &ApprovalGate::yolo(),
+        &store(),
         &limits,
     )
     .await;
@@ -435,7 +551,13 @@ async fn runaway_allocation_raises_memory_error_not_a_crash() {
     let root = tempfile::tempdir().unwrap();
     // A terabyte of characters: the soft limit pre-checks the repeat and
     // raises `MemoryError`; the run fails, the process lives.
-    let result = codemode(ToolPolicy::ReadWrite, root.path(), "x = 'a' * (10**12)").await;
+    let result = codemode(
+        ToolPolicy::ReadWrite,
+        root.path(),
+        "x = 'a' * (10**12)",
+        &store(),
+    )
+    .await;
     let err = result.expect_err("the allocation must fail");
     assert!(err.contains("Script failed"), "{err}");
     assert!(err.contains("MemoryError"), "{err}");
@@ -453,6 +575,7 @@ async fn suspension_cap_aborts_the_script() {
         &format!(
             "total = 0\nfor i in range(250):\n    total += len(await read_file({file}))\nprint(total)"
         ),
+    &store(),
     )
     .await;
     let err = result.expect_err("the script must abort at the cap");
@@ -466,9 +589,14 @@ async fn suspension_cap_aborts_the_script() {
 #[tokio::test]
 async fn output_overflow_spills_to_a_temp_file() {
     let root = tempfile::tempdir().unwrap();
-    let result = codemode(ToolPolicy::ReadWrite, root.path(), "print('x' * 2_000_000)")
-        .await
-        .expect("script must complete");
+    let result = codemode(
+        ToolPolicy::ReadWrite,
+        root.path(),
+        "print('x' * 2_000_000)",
+        &store(),
+    )
+    .await
+    .expect("script must complete");
     assert!(result.contains("[output truncated,"), "{result}");
     // The inline text stays at the output cap, not the full 2 MB: the tool
     // result enters the chat history, so an oversized one overflows the next
@@ -500,6 +628,7 @@ async fn failed_script_keeps_partial_output_and_the_call_summary() {
         ToolPolicy::ReadWrite,
         root.path(),
         &format!("print('before')\nawait list_dir({dir})\nraise ValueError('boom')"),
+        &store(),
     )
     .await;
     let err = result.expect_err("the script must fail");
@@ -519,6 +648,7 @@ async fn write_file_nested_call_is_refused_under_read_only() {
         ToolPolicy::ReadOnly,
         root.path(),
         "try:\n    await write_file('out.txt', 'x')\nexcept RuntimeError as e:\n    print(str(e))",
+        &store(),
     )
     .await
     .expect("script must complete");
@@ -540,6 +670,7 @@ async fn schema_errors_from_nested_calls_are_catchable_exceptions() {
         ToolPolicy::ReadWrite,
         root.path(),
         "try:\n    await read_file()\nexcept RuntimeError as e:\n    print(str(e))",
+        &store(),
     )
     .await
     .expect("script must complete");
@@ -561,6 +692,7 @@ async fn edit_file_accepts_tuples_and_converts_them() {
             "r = await edit_file({file}, [('hello', 'hello there')])\nprint(r['blocks_replaced'])\n\
              print(await read_file({file}))"
         ),
+        &store(),
     )
     .await
     .expect("script must complete");
@@ -579,6 +711,7 @@ async fn edit_file_rejects_non_tuple_edits_before_dispatch() {
         &format!(
             "try:\n    await edit_file({file}, ['nope'])\nexcept TypeError as e:\n    print(str(e))"
         ),
+        &store(),
     )
     .await
     .expect("script must complete");
@@ -595,6 +728,7 @@ async fn all_tools_lists_the_advertised_tools() {
         ToolPolicy::ReadWrite,
         root.path(),
         "print(len(ALL_TOOLS))\nprint([t['name'] for t in ALL_TOOLS])",
+        &store(),
     )
     .await
     .expect("script must complete");
@@ -615,12 +749,140 @@ async fn all_tools_lists_the_advertised_tools() {
 #[tokio::test]
 async fn final_value_comes_back_when_the_script_returns_one() {
     let root = tempfile::tempdir().unwrap();
-    let result = codemode(ToolPolicy::ReadWrite, root.path(), "40 + 2").await;
+    let result = codemode(ToolPolicy::ReadWrite, root.path(), "40 + 2", &store()).await;
     let output = result.expect("script must complete");
     assert!(output.contains("42"), "{output}");
 
     // A script that ends without a value has no result section.
-    let result = codemode(ToolPolicy::ReadWrite, root.path(), "x = 1").await;
+    let result = codemode(ToolPolicy::ReadWrite, root.path(), "x = 1", &store()).await;
     let output = result.expect("script must complete");
     assert!(output.ends_with("Output:\n"), "{output:?}");
+}
+
+// ---------------------------------------------------------------------------
+// store / load: cross-call state (CODEMODE_V3_PLAN).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn store_in_one_script_loads_in_the_next() {
+    let root = tempfile::tempdir().unwrap();
+    let store = CodemodeStore::default();
+    let first = codemode(
+        ToolPolicy::ReadWrite,
+        root.path(),
+        "store('id', {'n': 7, 'tags': ['a', 'b']})\nstore('count', 3)\nprint('saved')",
+        &store,
+    )
+    .await
+    .expect("first script");
+    assert!(first.contains("saved"), "{first}");
+
+    let second = codemode(
+        ToolPolicy::ReadWrite,
+        root.path(),
+        "d = load('id')\nprint(d['n'], d['tags'], load('count'))",
+        &store,
+    )
+    .await
+    .expect("second script");
+    // The JSON shape round-trips: a dict stays a dict, an int stays an int.
+    assert!(second.contains("7 ['a', 'b'] 3"), "{second}");
+}
+
+#[tokio::test]
+async fn a_failed_scripts_writes_are_discarded() {
+    let root = tempfile::tempdir().unwrap();
+    let store = CodemodeStore::default();
+    let first = codemode(
+        ToolPolicy::ReadWrite,
+        root.path(),
+        "store('doomed', 1)\nraise ValueError('boom')",
+        &store,
+    )
+    .await;
+    assert!(first.is_err(), "the script must fail");
+
+    let second = codemode(
+        ToolPolicy::ReadWrite,
+        root.path(),
+        "print(load('doomed'))",
+        &store,
+    )
+    .await
+    .expect("second script");
+    assert!(second.contains("None"), "{second}");
+}
+
+#[tokio::test]
+async fn store_none_deletes_and_load_of_a_missing_key_is_none() {
+    let root = tempfile::tempdir().unwrap();
+    let store = CodemodeStore::default();
+    codemode(ToolPolicy::ReadWrite, root.path(), "store('k', 1)", &store)
+        .await
+        .expect("store");
+    let deleted = codemode(
+        ToolPolicy::ReadWrite,
+        root.path(),
+        "store('k', None)\nprint(load('k'))",
+        &store,
+    )
+    .await
+    .expect("delete");
+    assert!(deleted.contains("None"), "{deleted}");
+    // A missing key is None, not an exception.
+    let missing = codemode(
+        ToolPolicy::ReadWrite,
+        root.path(),
+        "print(load('never-stored'))",
+        &store,
+    )
+    .await
+    .expect("missing");
+    assert!(missing.contains("None"), "{missing}");
+}
+
+#[tokio::test]
+async fn load_sees_the_scripts_own_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let store = CodemodeStore::default();
+    // Read your own writes: the script loads what it stored, deletes included.
+    let result = codemode(
+        ToolPolicy::ReadWrite,
+        root.path(),
+        "store('k', 42)\nassert load('k') == 42\nstore('k', None)\nassert load('k') is None",
+        &store,
+    )
+    .await
+    .expect("read your own writes");
+    assert!(result.contains("Script completed"), "{result}");
+}
+
+#[tokio::test]
+async fn store_over_the_value_cap_raises_value_error() {
+    let root = tempfile::tempdir().unwrap();
+    // 300k characters exceeds the 256 KiB per-value cap.
+    let result = codemode(
+        ToolPolicy::ReadWrite,
+        root.path(),
+        "try:\n    store('big', 'x' * 300_000)\nexcept ValueError as e:\n    print('cap:', 'limit' in str(e))",
+        &store(),
+    )
+    .await
+    .expect("the cap error is catchable");
+    assert!(result.contains("cap: True"), "{result}");
+}
+
+#[tokio::test]
+async fn store_over_the_total_cap_raises_value_error() {
+    let root = tempfile::tempdir().unwrap();
+    // Five 250k values exceed the 1 MiB total; each is under the per-value cap.
+    let result = codemode(
+        ToolPolicy::ReadWrite,
+        root.path(),
+        "try:\n    for i in range(5):\n        store(f'k{i}', 'x' * 250_000)\nexcept ValueError as e:\n    print('total cap:', 'limit' in str(e))",
+        &store(),
+    )
+    .await
+    .expect("the total cap error is catchable");
+    assert!(result.contains("total cap: True"), "{result}");
 }

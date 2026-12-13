@@ -1,4 +1,5 @@
 use clanker::agent::Output;
+use clanker::codemode::CodemodeStore;
 use clanker::llamacpp_client::{ChatCompletionTool, FunctionTool};
 use clanker::tools::test_support::{
     BashArgs, ReadFileArgs, WriteFileArgs, check_advertised_schema, gate_answering, is_executable,
@@ -10,10 +11,6 @@ use clanker::tools::{
     ToolOutput, ToolPolicy, as_u64_lenient, expected_shape, handle_tool_call, parse_args,
     parse_tool_args, validate_tool_args,
 };
-
-/// The model-facing outcome of one tool call: text on success, error text on
-/// failure.
-type ToolCallResult = Result<String, String>;
 use pretty_assertions::assert_eq;
 use serde_json::{Map, Value, json};
 use std::os::unix::fs::PermissionsExt;
@@ -22,6 +19,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+/// The model-facing outcome of one tool call: text on success, error text on
+/// failure.
+type ToolCallResult = Result<String, String>;
 
 /// Every tool call goes through the public dispatch, the same entry point the
 /// agent uses. The session mode only chooses the advertised schema, the dispatch
@@ -37,6 +38,7 @@ async fn call(policy: ToolPolicy, root: &Path, name: &str, args: Value) -> ToolC
             name,
             &args.to_string(),
             &ApprovalGate::yolo(),
+            &CodemodeStore::default(),
         )
         .await,
     )
@@ -57,6 +59,7 @@ async fn call_in(
             name,
             &args.to_string(),
             &ApprovalGate::yolo(),
+            &CodemodeStore::default(),
         )
         .await,
     )
@@ -81,6 +84,7 @@ async fn data_of(
         name,
         &args.to_string(),
         &ApprovalGate::yolo(),
+        &CodemodeStore::default(),
     )
     .await?
     .data)
@@ -786,6 +790,7 @@ async fn test_tool_call_bash_failure_output() -> anyhow::Result<()> {
         TOOL_BASH,
         &args.to_string(),
         &ApprovalGate::yolo(),
+        &CodemodeStore::default(),
     )
     .await
     .expect("a failed command is a result, not an error");
@@ -1190,6 +1195,7 @@ async fn test_read_only_dispatch_refuses_write_tools() -> anyhow::Result<()> {
             name,
             &args,
             &ApprovalGate::yolo(),
+            &CodemodeStore::default(),
         )
         .await
         .expect_err("refused");
@@ -1237,6 +1243,7 @@ async fn test_handle_tool_call_rejects_invalid_args() -> anyhow::Result<()> {
             TOOL_BASH,
             args,
             &ApprovalGate::yolo(),
+            &CodemodeStore::default(),
         )
         .await
         .expect_err("invalid args");
@@ -1256,6 +1263,7 @@ async fn test_handle_tool_call_rejects_unknown_tool() -> anyhow::Result<()> {
         "drop_table",
         "{}",
         &ApprovalGate::yolo(),
+        &CodemodeStore::default(),
     )
     .await
     .expect_err("unknown tool");
@@ -1273,6 +1281,7 @@ async fn test_handle_tool_call_rejects_unknown_tool() -> anyhow::Result<()> {
         "drop_table",
         "{}",
         &ApprovalGate::yolo(),
+        &CodemodeStore::default(),
     )
     .await
     .expect_err("unknown tool");
@@ -2053,6 +2062,7 @@ async fn test_ask_gate_allow_runs_the_command() -> anyhow::Result<()> {
         TOOL_BASH,
         &args.to_string(),
         &ask_gate(Decision::Allow),
+        &CodemodeStore::default(),
     )
     .await
     .expect("allowed");
@@ -2072,6 +2082,7 @@ async fn test_ask_gate_block_does_not_run_the_command() -> anyhow::Result<()> {
         TOOL_BASH,
         &args.to_string(),
         &ask_gate(Decision::Block),
+        &CodemodeStore::default(),
     )
     .await
     .expect_err("blocked");
@@ -2096,6 +2107,7 @@ async fn test_a_rejected_bash_call_never_asks_the_user() -> anyhow::Result<()> {
         TOOL_BASH,
         &args.to_string(),
         &gate,
+        &CodemodeStore::default(),
     )
     .await
     .expect_err("bad timeout");
@@ -2120,6 +2132,7 @@ async fn test_read_only_refuses_bash_without_asking_the_user() -> anyhow::Result
         TOOL_BASH,
         &json!({"command": "echo hi"}).to_string(),
         &gate,
+        &CodemodeStore::default(),
     )
     .await
     .expect_err("read-only refuses the tool");

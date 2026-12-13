@@ -9,6 +9,7 @@ use clanker::agent::{
     AgentState, Interrupt, Output, Startup, TokenLedger, TokenReason, TokenRow,
     build_system_prompt, compact, execute,
 };
+use clanker::codemode::CodemodeStore;
 use clanker::compaction::CompactionSettings;
 use clanker::llamacpp_client::{
     ChatMessage, LlamaCppClient, Model, Object, ReasoningEffort, RequestOptions, Usage,
@@ -119,7 +120,14 @@ async fn test_execute_parallel_tool_calls() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
+    execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await?;
 
     let history = serde_json::to_value(state.lock().await.history().collect::<Vec<_>>())?;
     let roles: Vec<_> = history
@@ -205,9 +213,15 @@ async fn test_execute_stops_on_length() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, _rx) = mpsc::channel(100);
-    let err = execute(state.clone(), &client, tx, ApprovalGate::yolo())
-        .await
-        .expect_err("cut off");
+    let err = execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await
+    .expect_err("cut off");
     assert!(err.to_string().contains("finish_reason: length"), "{err}");
     assert_eq!(state.lock().await.history().count(), 2);
     let agent = state.lock().await.tokens().row(TokenReason::Agent);
@@ -248,9 +262,15 @@ async fn test_execute_stops_at_max_loop() -> anyhow::Result<()> {
         }
         events
     });
-    let err = execute(state.clone(), &client, tx, ApprovalGate::yolo())
-        .await
-        .expect_err("max loop");
+    let err = execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await
+    .expect_err("max loop");
     assert_eq!(err.to_string(), "Max execute iterations reach, aborting...");
     // One turn is a tool call, its result and the summary of the response.
     assert_eq!(drain.await?, 3 * 201);
@@ -294,7 +314,14 @@ async fn test_execute_synthesizes_missing_tool_call_id() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
+    execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await?;
 
     let mut results = Vec::new();
     while let Ok(output) = rx.try_recv() {
@@ -343,7 +370,14 @@ async fn test_execute_ignores_tool_call_delta_without_index() -> anyhow::Result<
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
+    execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await?;
 
     let mut tool_results = 0;
     while let Ok(output) = rx.try_recv() {
@@ -370,9 +404,15 @@ async fn test_execute_reports_chat_request_failure() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, _rx) = mpsc::channel(100);
-    let err = execute(state.clone(), &client, tx, ApprovalGate::yolo())
-        .await
-        .expect_err("request failed");
+    let err = execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await
+    .expect_err("request failed");
     // The server body has to reach the user, it is the whole explanation.
     let msg = format!("{err:#}");
     assert!(
@@ -395,9 +435,15 @@ async fn test_execute_reports_stream_failure() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, _rx) = mpsc::channel(100);
-    let err = execute(state.clone(), &client, tx, ApprovalGate::yolo())
-        .await
-        .expect_err("stream failed");
+    let err = execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await
+    .expect_err("stream failed");
     let msg = format!("{err:#}");
     assert!(
         msg.contains("Stream fail, error: Server error: slot is busy"),
@@ -441,7 +487,14 @@ async fn test_execute_recovers_from_context_overflow() -> anyhow::Result<()> {
     .await?;
     let client = LlamaCppClient::new(url.as_str())?;
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
+    execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await?;
 
     let requests = server.await??;
     // Three requests: the overflow, the summarizer, the retry.
@@ -499,9 +552,15 @@ async fn test_execute_overflow_recovery_runs_once() -> anyhow::Result<()> {
     .await?;
     let client = LlamaCppClient::new(url.as_str())?;
     let (tx, _rx) = mpsc::channel(100);
-    let err = execute(state.clone(), &client, tx, ApprovalGate::yolo())
-        .await
-        .expect_err("the second overflow is terminal");
+    let err = execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await
+    .expect_err("the second overflow is terminal");
     let msg = format!("{err:#}");
     assert!(msg.contains("Context overflow recovery"), "{msg}");
     server.await??;
@@ -519,9 +578,15 @@ async fn test_execute_overflow_without_cut_point_keeps_the_error() -> anyhow::Re
         fake_server_with_responses(vec![("400 Bad Request", overflow.to_owned())]).await?;
     let client = LlamaCppClient::new(url.as_str())?;
     let (tx, _rx) = mpsc::channel(100);
-    let err = execute(state.clone(), &client, tx, ApprovalGate::yolo())
-        .await
-        .expect_err("nothing to compact");
+    let err = execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await
+    .expect_err("nothing to compact");
     let msg = format!("{err:#}");
     assert!(msg.contains("Context overflow recovery"), "{msg}");
     // Only the original request went out: no summarizer call.
@@ -540,7 +605,14 @@ async fn test_execute_sends_summary_event() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
+    execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await?;
 
     let mut summaries = Vec::new();
     while let Ok(output) = rx.try_recv() {
@@ -572,7 +644,14 @@ async fn test_execute_without_usage_sends_no_summary() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
+    execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await?;
 
     let mut summaries = 0;
     while let Ok(output) = rx.try_recv() {
@@ -653,7 +732,14 @@ async fn test_execute_compacts_before_request() -> anyhow::Result<()> {
     .await?;
     let client = LlamaCppClient::new(url.as_str())?;
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
+    execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await?;
 
     let requests = server.await??;
     assert_eq!(requests[0]["tools"], json!([]));
@@ -868,7 +954,14 @@ async fn test_execute_skips_compaction_when_auto_is_off() -> anyhow::Result<()> 
     let (url, server) = fake_server(vec![reply]).await?;
     let client = LlamaCppClient::new(url.as_str())?;
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
+    execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await?;
 
     // One request: the summarizer is never called.
     let requests = server.await??;
@@ -1013,7 +1106,14 @@ async fn test_read_only_request_advertises_read_tools() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadOnly);
     let (tx, _rx) = mpsc::channel(100);
-    execute(state, &client, tx, ApprovalGate::yolo()).await?;
+    execute(
+        state,
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await?;
 
     let requests = server.await??;
     let names: Vec<_> = requests[0]["tools"]
@@ -1047,7 +1147,14 @@ async fn test_read_only_refuses_write_tool_calls() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadOnly);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
+    execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await?;
 
     let mut refused = None;
     while let Ok(output) = rx.try_recv() {
@@ -1149,7 +1256,14 @@ async fn test_execute_rejects_invalid_tool_call_args() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
+    execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await?;
 
     let mut results = Vec::new();
     while let Ok(output) = rx.try_recv() {
@@ -1220,7 +1334,14 @@ async fn test_execute_rejects_unknown_tool_name() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
+    execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await?;
 
     let mut refused = None;
     while let Ok(output) = rx.try_recv() {
@@ -1274,7 +1395,14 @@ async fn test_execute_runs_the_valid_call_next_to_an_invalid_one() -> anyhow::Re
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
+    execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await?;
 
     let mut results = Vec::new();
     while let Ok(output) = rx.try_recv() {
@@ -1329,7 +1457,14 @@ async fn test_execute_advertises_the_strict_schemas() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state_in(tempdir.path(), ToolPolicy::ReadWrite, SchemaMode::Strict);
     let (tx, _rx) = mpsc::channel(100);
-    execute(state, &client, tx, ApprovalGate::yolo()).await?;
+    execute(
+        state,
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await?;
 
     let requests = server.await??;
     let tools = advertised_tools(&requests[0]);
@@ -1362,7 +1497,14 @@ async fn test_execute_advertises_the_standard_schemas() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadOnly);
     let (tx, _rx) = mpsc::channel(100);
-    execute(state, &client, tx, ApprovalGate::yolo()).await?;
+    execute(
+        state,
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await?;
 
     let requests = server.await??;
     let tools = advertised_tools(&requests[0]);
@@ -1400,7 +1542,7 @@ async fn test_execute_blocked_command_is_a_tool_failure() -> anyhow::Result<()> 
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (gate, asked) = gate_answering(vec![Decision::Block]);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx, gate).await?;
+    execute(state.clone(), &client, tx, gate, &CodemodeStore::default()).await?;
 
     let mut refused = None;
     while let Ok(output) = rx.try_recv() {
@@ -1452,7 +1594,14 @@ async fn test_execute_yolo_gate_runs_the_bash_command() -> anyhow::Result<()> {
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
+    execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+    )
+    .await?;
 
     let mut ran = None;
     while let Ok(output) = rx.try_recv() {
@@ -1803,7 +1952,16 @@ async fn test_interrupt_cut_turn_leaves_no_unanswered_tool_call() -> anyhow::Res
     let task = tokio::spawn({
         let client = client.clone();
         let state = state.clone();
-        async move { execute(state, &client, tx, ApprovalGate::yolo()).await }
+        async move {
+            execute(
+                state,
+                &client,
+                tx,
+                ApprovalGate::yolo(),
+                &CodemodeStore::default(),
+            )
+            .await
+        }
     });
 
     let start = Instant::now();
@@ -1870,7 +2028,16 @@ async fn test_cut_turn_history_keeps_every_tool_call_answered() -> anyhow::Resul
     let task = tokio::spawn({
         let client = client.clone();
         let state = state.clone();
-        async move { execute(state, &client, tx, ApprovalGate::yolo()).await }
+        async move {
+            execute(
+                state,
+                &client,
+                tx,
+                ApprovalGate::yolo(),
+                &CodemodeStore::default(),
+            )
+            .await
+        }
     });
 
     assert!(rx.recv().await.is_some(), "the turn ran");
@@ -1918,7 +2085,16 @@ async fn test_interrupt_kills_the_running_command() -> anyhow::Result<()> {
     let task = tokio::spawn({
         let client = client.clone();
         let state = state.clone();
-        async move { execute(state, &client, tx, ApprovalGate::yolo()).await }
+        async move {
+            execute(
+                state,
+                &client,
+                tx,
+                ApprovalGate::yolo(),
+                &CodemodeStore::default(),
+            )
+            .await
+        }
     });
 
     let start = Instant::now();

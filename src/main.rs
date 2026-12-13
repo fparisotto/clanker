@@ -10,6 +10,7 @@ use clanker::agent::{self, AgentState, Interrupt};
 use clanker::cli::{
     Options, Slash, compaction_settings, expand_skill_command, parse_slash_command, pick_model,
 };
+use clanker::codemode::CodemodeStore;
 use clanker::llamacpp_client::{ChatMessage, DEFAULT_READ_TIMEOUT_SECS, LlamaCppClient, Model};
 use clanker::skills::SkillScope;
 use clanker::tools::{ApprovalGate, ApprovalMode, INTERRUPTED, NO_BASH, bash_program};
@@ -152,6 +153,7 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
 
     let mut term = Terminal::new();
     let session = Arc::new(AtomicBool::new(false));
+    let store = CodemodeStore::default();
 
     loop {
         let prompt = {
@@ -190,7 +192,7 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
                 continue;
             }
             Some(Slash::Dump) => {
-                match dump_state(&state).await {
+                match dump_state(&state, &store).await {
                     Ok(path) => println!(
                         "{}",
                         ui.notice(&format!("State dumped to {}", path.display()))
@@ -215,7 +217,8 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
                     .lock()
                     .await
                     .push_message(ChatMessage::user_message(expanded));
-                if let Err(err) = run_turn(&client, &state, ui, approval, &session, &mut term).await
+                if let Err(err) =
+                    run_turn(&client, &state, ui, approval, &session, &store, &mut term).await
                 {
                     eprintln!("{}", ui.error(&err));
                 }
@@ -234,17 +237,25 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
             .await
             .push_message(ChatMessage::user_message(input));
 
-        if let Err(err) = run_turn(&client, &state, ui, approval, &session, &mut term).await {
+        if let Err(err) = run_turn(&client, &state, ui, approval, &session, &store, &mut term).await
+        {
             eprintln!("{}", ui.error(&err));
         }
         println!();
     }
 }
 
-async fn dump_state(state: &Mutex<AgentState>) -> anyhow::Result<PathBuf> {
+async fn dump_state(state: &Mutex<AgentState>, store: &CodemodeStore) -> anyhow::Result<PathBuf> {
     let json = {
         let guard = state.lock().await;
-        serde_json::to_string_pretty(&*guard)?
+        let mut value = serde_json::to_value(&*guard)?;
+        if let Some(map) = value.as_object_mut() {
+            map.insert(
+                "codemode_store".to_owned(),
+                serde_json::to_value(store.snapshot())?,
+            );
+        }
+        serde_json::to_string_pretty(&value)?
     };
     let path = PathBuf::from(format!(
         "clanker-state-{timestamp}.json",
@@ -282,8 +293,9 @@ async fn prompt(
         .await
         .push_message(ChatMessage::user_message(text));
     let session = Arc::new(AtomicBool::new(false));
+    let store = CodemodeStore::default();
     let mut term = Terminal::new();
-    run_turn(&client, &state, ui, approval, &session, &mut term).await
+    run_turn(&client, &state, ui, approval, &session, &store, &mut term).await
 }
 
 /// The startup line naming the program that will run the commands.
@@ -423,6 +435,7 @@ async fn run_turn(
     ui: Ui,
     approval: ApprovalMode,
     session: &Arc<AtomicBool>,
+    store: &CodemodeStore,
     term: &mut Terminal,
 ) -> anyhow::Result<()> {
     let (tx, rx) = mpsc::channel(100);
@@ -435,7 +448,8 @@ async fn run_turn(
     let response = tokio::spawn({
         let client = client.clone();
         let state = state.clone();
-        async move { agent::execute(state, &client, tx, gate).await }
+        let store = store.clone();
+        async move { agent::execute(state, &client, tx, gate, &store).await }
     });
     let turn = render(rx, ui, term, interrupt.clone()).await;
     watcher.abort();

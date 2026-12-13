@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use crate::cli::Options;
 use crate::codemode;
+use crate::codemode::CodemodeStore;
 use crate::compaction::{
     self, CompactionSettings, FileOps, estimate_tokens, find_cut_point, summary_message,
 };
@@ -670,6 +671,7 @@ pub async fn execute(
     client: &LlamaCppClient,
     event_sender: Sender<Output>,
     gate: ApprovalGate,
+    store: &CodemodeStore,
 ) -> anyhow::Result<()> {
     const MAX_EXECUTE_LOOP: u32 = 200;
 
@@ -812,12 +814,20 @@ pub async fn execute(
                 })
                 .await?;
 
-            let (success, content) =
-                match handle_tool_call(policy, schema_mode, &root_dir, name, raw_args, &gate).await
-                {
-                    Ok(output) => (true, output.text),
-                    Err(err) => (false, err),
-                };
+            let (success, content) = match handle_tool_call(
+                policy,
+                schema_mode,
+                &root_dir,
+                name,
+                raw_args,
+                &gate,
+                store,
+            )
+            .await
+            {
+                Ok(output) => (true, output.text),
+                Err(err) => (false, err),
+            };
             debug!("Tool call result, name: {name}, success: {success}, output: {content}");
             event_sender
                 .send(Output::ToolResult {
