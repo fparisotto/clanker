@@ -150,8 +150,6 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
     println!("{}", ui.notice(&bash_line()?));
     print_skills(&state, &ui).await;
 
-    // The terminal input, shared with the renderer: the chat loop reads it while
-    // no turn runs, the renderer reads it while the agent waits for an answer.
     let mut term = Terminal::new();
     let session = Arc::new(AtomicBool::new(false));
 
@@ -288,9 +286,7 @@ async fn prompt(
     run_turn(&client, &state, ui, approval, &session, &mut term).await
 }
 
-/// The startup line naming the program that will run the commands, and the
-/// failure when the host has none: the tool is `bash`, so a session with no
-/// bash cannot run a command. `NO_BASH` is the same reason the tool gives.
+/// The startup line naming the program that will run the commands.
 fn bash_line() -> anyhow::Result<String> {
     let bash = bash_program().context(NO_BASH)?;
     Ok(format!("bash · {}", bash.display()))
@@ -448,8 +444,6 @@ async fn run_turn(
         // Dropping the future closes the response stream and kills the running
         // command (`kill_on_drop`).
         response.abort();
-        // A cut turn leaves tool calls without an answer in the history, which
-        // the chat template of the next request would reject.
         let filled = state.lock().await.fill_unanswered_tool_calls(INTERRUPTED);
         debug!("turn interrupted by Ctrl-C, {filled} tool calls answered as interrupted");
         return Ok(());

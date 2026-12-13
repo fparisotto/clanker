@@ -99,13 +99,11 @@ impl Interrupt {
         Self { fire, seen }
     }
 
-    /// The user pressed Ctrl-C.
     pub fn trigger(&self) {
         let _ = self.fire.send(true);
     }
 
-    /// True once the user pressed Ctrl-C. Cheap: a checkpoint of the agent loop
-    /// can ask it on every iteration.
+    /// True once the user pressed Ctrl-C.
     pub fn triggered(&self) -> bool {
         *self.seen.borrow()
     }
@@ -145,9 +143,8 @@ pub enum Output {
         success: bool,
         output: String,
     },
-    /// A `bash` command the user has to allow or block. The renderer prints the
-    /// question, reads the answer from the terminal, sends the decision back on
-    /// `reply`, and the agent task resumes.
+    /// A `bash` command the user has to allow or block; the answer comes back
+    /// on `reply`.
     Approval {
         command: String,
         reply: oneshot::Sender<Decision>,
@@ -475,7 +472,6 @@ impl AgentState {
         }
     }
 
-    /// Append one message to the history.
     pub fn push_message(&mut self, message: ChatMessage) {
         self.history.push(message);
     }
@@ -515,7 +511,6 @@ impl AgentState {
         self.history.iter()
     }
 
-    /// The loaded skills.
     pub fn skills(&self) -> &SkillRegistry {
         &self.skills
     }

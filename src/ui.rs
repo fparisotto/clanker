@@ -115,7 +115,6 @@ impl Ui {
         )
     }
 
-    /// One line describing a compaction report.
     pub fn compaction(&self, report: &CompactionReport) -> String {
         let usage = report
             .usage
@@ -213,7 +212,6 @@ impl Ui {
         parts
     }
 
-    /// True when token summaries are printed.
     pub fn show_summary(&self) -> bool {
         self.show_summary
     }
@@ -620,9 +618,7 @@ impl TurnEnd {
 /// fails, so the task ends with the turn.
 ///
 /// An `Output::Approval` event is a question for the user: it is printed, the
-/// answer is read from `term`, the decision goes back to the agent. No timeout: a
-/// question waits as long as the user thinks, and end of input answers `Block`.
-/// Ctrl-C answers a waiting question with `Block` and ends the turn.
+/// answer is read from `term`, the decision goes back to the agent.
 pub async fn render(
     mut rx: Receiver<Output>,
     ui: Ui,

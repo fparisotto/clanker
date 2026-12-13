@@ -497,8 +497,7 @@ impl LlamaCppClient {
         Self::build(self.url, self.read_timeout, Some(headers))
     }
 
-    /// Read timeout of the streaming, `/props` and `/v1/models` requests. The
-    /// `chat_sync` timeout follows, never below [`COMPACTION_READ_TIMEOUT`].
+    /// Read timeout of the streaming, `/props` and `/v1/models` requests.
     pub fn with_read_timeout(self, read_timeout: Duration) -> anyhow::Result<Self> {
         Self::build(self.url, read_timeout, self.default_headers)
     }
@@ -583,8 +582,7 @@ impl LlamaCppClient {
     }
 
     /// POST `/v1/chat/completions` with `stream: false`. Used by compaction,
-    /// so it runs on the longer read timeout: the server sends nothing until
-    /// the summary is complete.
+    /// so it runs on the longer read timeout.
     pub async fn chat_sync(&self, request: ChatRequest) -> anyhow::Result<ChatResponse> {
         let response = self
             .sync_client

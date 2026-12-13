@@ -52,7 +52,6 @@ use crate::tools::ToolCallResult;
 use crate::tools::ToolPolicy;
 use crate::tools::handle_tool_call;
 
-/// The script name tracebacks show.
 const SCRIPT_NAME: &str = "codemode.py";
 
 /// The name the script reads the tool list under.

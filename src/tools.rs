@@ -52,8 +52,7 @@ const BASH_MAX_OUTPUT_LINES: usize = 500;
 const BASH_MAX_OUTPUT_BYTES: usize = 30 * 1024;
 pub const BASH_DEFAULT_TIMEOUT_SECS: u64 = 120;
 /// The reason there is no bash program: no runnable `/bin/bash` and no runnable
-/// `bash` in `PATH`. `bash_program` reports it, so the startup check of the
-/// binary and a tool call in the middle of a turn name the same cause.
+/// `bash` in `PATH`.
 pub const NO_BASH: &str =
     "No bash program: install bash, or make it reachable as /bin/bash or in PATH";
 
@@ -124,12 +123,10 @@ impl ToolPolicy {
 // ---------------------------------------------------------------------------
 // Approval of a bash command
 //
-// A bash command runs with the user's rights, so the tool asks before it runs,
-// unless the session runs in yolo mode. The question goes to the renderer on the
-// agent's own event channel (`Output::Approval`) and the answer comes back on the
-// oneshot the request carries. One channel: the `● bash <command>` line is
-// printed before the question by construction. There is no timeout: the command
-// runs when the user has answered.
+// The question goes to the renderer on the agent's own event channel
+// (`Output::Approval`) and the answer comes back on the oneshot the request
+// carries, so the `● bash <command>` line is printed before the question by
+// construction. There is no timeout.
 // ---------------------------------------------------------------------------
 
 /// Who decides that a `bash` command runs. `--yolo` and `CLANKER_YOLO` select
@@ -189,8 +186,6 @@ pub struct ApprovalGate {
 }
 
 impl ApprovalGate {
-    /// The gate of an ask session. `events` is the event channel of one turn,
-    /// `session` is the flag every turn of the session shares.
     pub fn ask(events: Sender<Output>, session: Arc<AtomicBool>) -> Self {
         Self {
             events: Some(events),
@@ -198,7 +193,6 @@ impl ApprovalGate {
         }
     }
 
-    /// The gate of a yolo session: every command runs, no question.
     pub fn yolo() -> Self {
         Self::default()
     }
@@ -352,8 +346,7 @@ fn unknown_tool(name: &str, schemas: &BTreeMap<String, Value>) -> String {
 /// is entirely wrong gets a short message, not a long one.
 const MAX_VALIDATION_ERRORS: usize = 5;
 
-/// Maximum schema nesting the validator walks. `edit_file` needs 3: object,
-/// array, array items, item properties.
+/// Maximum schema nesting the validator walks.
 const MAX_SCHEMA_DEPTH: usize = 4;
 
 /// Keywords the validator understands. A schema that uses any other keyword
@@ -714,9 +707,8 @@ impl Validator<'_> {
         Ok(())
     }
 
-    /// `integer` accepts a JSON number, a numeric string, and nothing else.
-    /// Models serialize numbers as strings; the schema allows both, so the
-    /// validator checks both. `minimum` and `maximum` come from the schema.
+    /// `integer` accepts a JSON number or a numeric string. `minimum` and
+    /// `maximum` come from the schema.
     fn validate_integer(
         &mut self,
         schema: &Value,
@@ -803,8 +795,7 @@ pub fn validate_tool_args(tool: &str, schema: &Value, args: &Value) -> Result<()
 
 /// Check a schema this crate advertises: every keyword is one the validator
 /// understands and `additionalProperties` is false. A failure is a bug in this
-/// crate, not a bad call from the model. Public for the integration tests, see
-/// `test_support`.
+/// crate, not a bad call from the model.
 #[doc(hidden)]
 pub fn check_advertised_schema(tool: &str, schema: &Value) -> Result<(), String> {
     let validator = Validator {
@@ -815,8 +806,7 @@ pub fn check_advertised_schema(tool: &str, schema: &Value) -> Result<(), String>
     validator.check_schema_keys(schema)
 }
 
-/// Maximum nesting the shape renderer walks. `edit_file` needs 3: object,
-/// array, array items, item properties.
+/// Maximum nesting the shape renderer walks.
 const MAX_SHAPE_DEPTH: usize = 3;
 
 /// Render the accepted shape of a schema, for the model to resend. Derived from
@@ -999,8 +989,7 @@ where
         .ok_or_else(|| serde::de::Error::custom("expected an integer, or an integer as a string"))
 }
 
-/// The `read_file` arguments. Public, with public fields, so the integration
-/// tests can read what the dispatch deserialized, see `test_support`.
+/// The `read_file` arguments.
 #[doc(hidden)]
 #[derive(Debug, JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1015,8 +1004,7 @@ pub struct ReadFileArgs {
     pub limit: Option<u64>,
 }
 
-/// The `write_file` arguments. Public, with public fields, so the integration
-/// tests can read what the dispatch deserialized, see `test_support`.
+/// The `write_file` arguments.
 #[doc(hidden)]
 #[derive(Debug, JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1045,8 +1033,7 @@ struct GrepArgs {
     regex: String,
 }
 
-/// The `bash` arguments. Public, with public fields, so the integration tests
-/// can read what the dispatch deserialized, see `test_support`.
+/// The `bash` arguments.
 #[doc(hidden)]
 #[derive(Debug, JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1233,7 +1220,7 @@ async fn ensure_inside_root(root_dir: &Path, path: &Path) -> Result<(), String> 
 }
 
 /// Keep the tail of command output: the last `max_lines` lines, capped at
-/// `max_bytes`. Public for the integration tests, see `test_support`.
+/// `max_bytes`.
 #[doc(hidden)]
 pub fn keep_tail(text: &str, max_lines: usize, max_bytes: usize) -> String {
     let total_lines = text.lines().count();
@@ -1272,8 +1259,7 @@ pub fn keep_tail(text: &str, max_lines: usize, max_bytes: usize) -> String {
 ///
 /// Both lookups are needed: `Command::new("bash")` misses a plain `/bin/bash`,
 /// and `Command::new("/bin/bash")` breaks on the hosts that keep bash in a store
-/// path. The result is always an absolute path. Public for the test that pins the
-/// order, reachable through `test_support`.
+/// path. The result is always an absolute path.
 pub fn resolve_bash() -> Option<PathBuf> {
     if is_executable(Path::new("/bin/bash")) {
         return Some(PathBuf::from("/bin/bash"));
@@ -1286,8 +1272,7 @@ pub fn resolve_bash() -> Option<PathBuf> {
 }
 
 /// A file with an executable bit set. `metadata` follows a symlink, so a
-/// `/bin/bash` pointing into a store counts. Public for the test that pins the
-/// rule, reachable through `test_support`.
+/// `/bin/bash` pointing into a store counts.
 pub fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path)
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
@@ -1299,9 +1284,7 @@ pub fn is_executable(path: &Path) -> bool {
 /// cannot edit the environment of its parent.
 static BASH: LazyLock<Option<PathBuf>> = LazyLock::new(resolve_bash);
 
-/// The bash program of this process, `None` when the host has none. The binary
-/// calls it at startup, so a normal session never reaches the `NO_BASH` arm of
-/// `tool_call_bash`.
+/// The bash program of this process, `None` when the host has none.
 pub fn bash_program() -> Option<PathBuf> {
     BASH.clone()
 }

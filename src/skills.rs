@@ -165,7 +165,6 @@ pub async fn load(roots: &[(PathBuf, SkillScope)]) -> anyhow::Result<SkillRegist
         .context("the skill scan task failed")
 }
 
-/// The synchronous scan.
 fn load_sync(roots: &[(PathBuf, SkillScope)]) -> SkillRegistry {
     let mut registry = SkillRegistry::default();
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
