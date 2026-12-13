@@ -32,6 +32,7 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use crate::agent::Output;
+use crate::codemode;
 use crate::llamacpp_client::{ChatCompletionTool, FunctionTool};
 
 pub const TOOL_READ_FILE: &str = "read_file";
@@ -40,6 +41,7 @@ pub const TOOL_EDIT_FILE: &str = "edit_file";
 pub const TOOL_LIST_DIR: &str = "list_dir";
 pub const TOOL_GREP: &str = "grep";
 pub const TOOL_BASH: &str = "bash";
+pub const TOOL_CODEMODE: &str = "codemode";
 
 const READ_FILE_MAX_BYTES: usize = 50 * 1024;
 const READ_FILE_MAX_LINE_BYTES: usize = 4096;
@@ -65,7 +67,7 @@ pub type ToolCallResult = Result<String, String>;
 pub enum ToolPolicy {
     /// All tools, including write_file, edit_file and bash.
     ReadWrite,
-    /// Only read_file, list_dir and grep. Write tools are refused at dispatch.
+    /// Only read_file, list_dir, grep and codemode. Write tools are refused at dispatch.
     ReadOnly,
 }
 
@@ -74,7 +76,12 @@ impl ToolPolicy {
     pub fn allows(self, name: &str) -> bool {
         match self {
             Self::ReadWrite => true,
-            Self::ReadOnly => matches!(name, TOOL_READ_FILE | TOOL_LIST_DIR | TOOL_GREP),
+            Self::ReadOnly => {
+                matches!(
+                    name,
+                    TOOL_READ_FILE | TOOL_LIST_DIR | TOOL_GREP | TOOL_CODEMODE
+                )
+            }
         }
     }
 
@@ -94,6 +101,9 @@ impl ToolPolicy {
             },
             ChatCompletionTool::Function {
                 function: grep_tool(mode),
+            },
+            ChatCompletionTool::Function {
+                function: codemode_tool(mode, self),
             },
         ];
         if self == Self::ReadWrite {
@@ -269,6 +279,20 @@ pub async fn handle_tool_call(
         TOOL_LIST_DIR => tool_call_list_dir(&parse_args(name, args)?).await,
         TOOL_READ_FILE => tool_call_read_file(&parse_args(name, args)?).await,
         TOOL_EDIT_FILE => tool_call_edit_file(root_dir, &parse_args(name, args)?).await,
+        TOOL_CODEMODE => {
+            let args: CodemodeArgs = parse_args(name, args)?;
+            // Boxed: codemode's nested calls come back to this function, and
+            // the cycle only has a finite size through the box.
+            Box::pin(codemode::run(
+                &args.code,
+                policy,
+                mode,
+                root_dir,
+                gate,
+                &codemode::RunLimits::default(),
+            ))
+            .await
+        }
         TOOL_BASH => {
             let args: BashArgs = parse_args(name, args)?;
             if gate.check(&args.command).await == Decision::Block {
@@ -1054,6 +1078,14 @@ struct EditFileArgs {
     edits: Vec<Edit>,
 }
 
+/// The `codemode` arguments.
+#[derive(Debug, JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodemodeArgs {
+    /// Python source to run in the sandbox. The script calls the other tools as async functions; print() collects its output.
+    pub code: String,
+}
+
 fn read_file_tool(mode: SchemaMode) -> FunctionTool {
     FunctionTool {
         name: TOOL_READ_FILE.to_owned(),
@@ -1126,6 +1158,39 @@ fn bash_tool(mode: SchemaMode) -> FunctionTool {
             BASH_MAX_OUTPUT_BYTES / 1024
         ),
         parameters: Some(tool_schema::<BashArgs>(mode)),
+        strict: mode.strict_flag(),
+    }
+}
+
+/// The `codemode` declaration; the script surface it names follows the policy.
+fn codemode_tool(mode: SchemaMode, policy: ToolPolicy) -> FunctionTool {
+    let surface = match policy {
+        ToolPolicy::ReadOnly => concat!(
+            "Available in the script: read_file(path, offset=None, limit=None), ",
+            "list_dir(path), grep(root, glob, regex). They are async: await them, or batch ",
+            "with asyncio.gather. Shell commands are not available in scripts."
+        ),
+        ToolPolicy::ReadWrite => concat!(
+            "Available in the script: read_file(path, offset=None, limit=None), ",
+            "list_dir(path), grep(root, glob, regex), write_file(path, content) and ",
+            "edit_file(path, edits) with edits a list of (oldText, newText) tuples. They are ",
+            "async: await them, or batch with asyncio.gather. bash is not available in ",
+            "scripts; call bash directly."
+        ),
+    };
+    FunctionTool {
+        name: TOOL_CODEMODE.to_owned(),
+        description: format!(
+            "Run Python in a sandbox (Monty) that can call your other tools as functions. \
+Batch independent calls in one script instead of many tool round-trips; only what you print \
+or return comes back, so filter, join and count in the script.
+
+{surface} ALL_TOOLS lists name and description of every tool.
+
+print() collects your output. No filesystem, network, or imports beyond the sandbox modules \
+(json, re, math, collections, itertools, datetime, ...). Limits: 60s, 200 tool calls."
+        ),
+        parameters: Some(tool_schema::<CodemodeArgs>(mode)),
         strict: mode.strict_flag(),
     }
 }

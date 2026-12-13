@@ -13,6 +13,8 @@ grep-matcher = "0.1"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
+monty = "1.7"
+monty-types = "1.7"
 reqwest = { version = "0.13.4", features = ["json", "stream"] }
 schemars = "1.2.2"
 serde = { version = "1.0.229", features = ["derive"] }

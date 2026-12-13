@@ -6,9 +6,9 @@ use clanker::tools::test_support::{
 };
 use clanker::tools::{
     ApprovalGate, BASH_DEFAULT_TIMEOUT_SECS, BLOCKED, Decision, SchemaMode, TOOL_BASH,
-    TOOL_EDIT_FILE, TOOL_GREP, TOOL_LIST_DIR, TOOL_READ_FILE, TOOL_WRITE_FILE, ToolCallResult,
-    ToolPolicy, as_u64_lenient, expected_shape, handle_tool_call, parse_args, parse_tool_args,
-    validate_tool_args,
+    TOOL_CODEMODE, TOOL_EDIT_FILE, TOOL_GREP, TOOL_LIST_DIR, TOOL_READ_FILE, TOOL_WRITE_FILE,
+    ToolCallResult, ToolPolicy, as_u64_lenient, expected_shape, handle_tool_call, parse_args,
+    parse_tool_args, validate_tool_args,
 };
 use pretty_assertions::assert_eq;
 use serde_json::{Map, Value, json};
@@ -1079,7 +1079,7 @@ fn tool_names(policy: ToolPolicy, mode: SchemaMode) -> Vec<String> {
 fn test_tool_policy_schemas() {
     assert_eq!(
         tool_names(ToolPolicy::ReadOnly, SchemaMode::Standard),
-        [TOOL_READ_FILE, TOOL_LIST_DIR, TOOL_GREP]
+        [TOOL_READ_FILE, TOOL_LIST_DIR, TOOL_GREP, TOOL_CODEMODE]
     );
     assert_eq!(
         tool_names(ToolPolicy::ReadWrite, SchemaMode::Standard),
@@ -1087,6 +1087,7 @@ fn test_tool_policy_schemas() {
             TOOL_READ_FILE,
             TOOL_LIST_DIR,
             TOOL_GREP,
+            TOOL_CODEMODE,
             TOOL_WRITE_FILE,
             TOOL_EDIT_FILE,
             TOOL_BASH
@@ -1094,7 +1095,7 @@ fn test_tool_policy_schemas() {
     );
     assert_eq!(
         tool_names(ToolPolicy::ReadOnly, SchemaMode::Strict),
-        [TOOL_READ_FILE, TOOL_LIST_DIR, TOOL_GREP]
+        [TOOL_READ_FILE, TOOL_LIST_DIR, TOOL_GREP, TOOL_CODEMODE]
     );
     assert_eq!(
         tool_names(ToolPolicy::ReadWrite, SchemaMode::Strict),
@@ -1102,6 +1103,7 @@ fn test_tool_policy_schemas() {
             TOOL_READ_FILE,
             TOOL_LIST_DIR,
             TOOL_GREP,
+            TOOL_CODEMODE,
             TOOL_WRITE_FILE,
             TOOL_EDIT_FILE,
             TOOL_BASH
@@ -1214,8 +1216,8 @@ async fn test_handle_tool_call_rejects_unknown_tool() -> anyhow::Result<()> {
     .expect_err("unknown tool");
     assert_eq!(
         err,
-        "Unknown tool 'drop_table'. Available tools: bash, edit_file, grep, list_dir, read_file, \
-        write_file"
+        "Unknown tool 'drop_table'. Available tools: bash, codemode, edit_file, grep, list_dir, \
+        read_file, write_file"
     );
 
     // In read-only mode the list names only the tools the session can use.
@@ -1231,7 +1233,7 @@ async fn test_handle_tool_call_rejects_unknown_tool() -> anyhow::Result<()> {
     .expect_err("unknown tool");
     assert_eq!(
         err,
-        "Unknown tool 'drop_table'. Available tools: grep, list_dir, read_file"
+        "Unknown tool 'drop_table'. Available tools: codemode, grep, list_dir, read_file"
     );
     Ok(())
 }

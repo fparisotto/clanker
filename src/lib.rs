@@ -1,13 +1,15 @@
 //! A coding harness that drives a local OpenAI-compatible inference server.
 //!
 //! The agent loop is in `agent`, the provider client in `llamacpp_client`, the
-//! model-facing tools and their approval gate in `tools`, history summarization
-//! in `compaction`, the terminal renderer in `ui` and the CLI plumbing in
-//! `cli`. The `clanker` binary wires them together. Tests drive the client
-//! against the fake server in `test_util`.
+//! model-facing tools and their approval gate in `tools`, the sandboxed
+//! script tool in `codemode`, history summarization in `compaction`, the
+//! terminal renderer in `ui` and the CLI plumbing in `cli`. The `clanker`
+//! binary wires them together. Tests drive the client against the fake server
+//! in `test_util`.
 
 pub mod agent;
 pub mod cli;
+pub mod codemode;
 pub mod compaction;
 pub mod llamacpp_client;
 pub mod skills;

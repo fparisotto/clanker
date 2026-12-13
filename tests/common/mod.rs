@@ -63,6 +63,41 @@ pub async fn fake_status_server(status: &str, body: &str) -> anyhow::Result<Stri
     Ok(url)
 }
 
+/// A local HTTP server that answers each connection from an ordered queue of
+/// `(status, body)` responses: a 2xx status serves an SSE body like
+/// [`fake_server`], anything else a JSON error body. Returns the client URL
+/// and the handle that resolves to the request bodies the server read.
+pub async fn fake_server_with_responses(
+    responses: Vec<(&'static str, String)>,
+) -> anyhow::Result<(String, JoinHandle<anyhow::Result<Vec<Value>>>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let handle = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for (status, body) in responses {
+            let (mut socket, _) = listener.accept().await?;
+            requests.push(serde_json::from_slice(
+                &read_request_body(&mut socket).await?,
+            )?);
+            let content_type = if status.starts_with('2') {
+                "text/event-stream"
+            } else {
+                "application/json"
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\
+                connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await?;
+            socket.flush().await?;
+            socket.shutdown().await?;
+        }
+        Ok(requests)
+    });
+    Ok((url, handle))
+}
+
 /// Server usage object. `None` reasoning means the engine does not report
 /// the split, so the key is absent, not zero.
 pub fn usage(prompt: u64, completion: u64, reasoning: Option<u64>, cached: u64) -> Value {

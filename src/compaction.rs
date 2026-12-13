@@ -180,20 +180,30 @@ pub fn estimate_tokens(message: &ChatMessage) -> usize {
 
 /// Index where `messages[start..cut]` can be summarized while keeping at
 /// least `keep_recent_tokens` of the newest messages. Never cuts between a
-/// tool call and its result. `None` when nothing can be summarized.
+/// tool call and its result. When no cut keeps the budget, falls back to the
+/// earliest cut point above `start`: compaction must always be able to shrink
+/// the context, even when one recent message alone blows the budget. `None`
+/// only when no cut point exists above `start`.
 pub fn find_cut_point(
     messages: &[ChatMessage],
     start: usize,
     keep_recent_tokens: usize,
 ) -> Option<usize> {
     let is_cut_point = |i: usize| !matches!(messages[i].role, ChatRole::Tool);
+    // The earliest cut point above `start`: the fallback when the budget is
+    // blown by a recent message and compaction still must shrink the context.
+    let earliest_cut = (start + 1..messages.len()).find(|&c| is_cut_point(c));
     let mut accumulated = 0;
     for i in (start..messages.len()).rev() {
         accumulated += estimate_tokens(&messages[i]);
         if accumulated >= keep_recent_tokens {
+            // The budget is met at or below `i`. Prefer the first cut point
+            // at or above it so the newest messages stay verbatim; when that
+            // run holds no cut point, the newest message is a tool result
+            // whose tool call sits below it, so fall back to the earliest cut.
             let cut = (i..messages.len())
                 .find(|&c| is_cut_point(c))
-                .or_else(|| (start..i).rev().find(|&c| is_cut_point(c)))?;
+                .or(earliest_cut)?;
             return (cut > start).then_some(cut);
         }
     }

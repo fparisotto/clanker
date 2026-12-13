@@ -45,9 +45,28 @@ fn test_cut_point_skips_tool_results() {
     ];
     // The budget is reached at a tool result; the cut moves back to its tool call.
     assert_eq!(find_cut_point(&messages, 1, 150), Some(2));
-    // The budget is reached at the first candidate: nothing to summarize.
+    // The budget is reached at the first candidate: the cut lands on it, but a
+    // cut point must sit above the start, so there is nothing to summarize.
     assert_eq!(find_cut_point(&messages, 1, 10_000), None);
     assert_eq!(find_cut_point(&messages, 1, 301), None);
+}
+
+#[test]
+fn test_cut_point_falls_back_when_a_recent_message_blows_the_budget() {
+    // A tool result alone far past the keep budget: compaction still cuts at
+    // the tool call instead of giving up, so the context can shrink.
+    let big = "x".repeat(4_000); // 1000 tokens
+    let messages = vec![
+        ChatMessage::system("sys"),
+        user(&"y".repeat(400)),
+        call("a", "read_file", "{}"),
+        tool("a", &big),
+    ];
+    assert_eq!(find_cut_point(&messages, 1, 150), Some(2));
+    assert_eq!(find_cut_point(&messages, 1, 500), Some(2));
+    // A budget past every message: the loop never trips, and compaction
+    // reports nothing to do.
+    assert_eq!(find_cut_point(&messages, 1, 10_000), None);
 }
 
 #[test]

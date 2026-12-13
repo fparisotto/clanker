@@ -33,6 +33,15 @@ use tracing::debug;
 const PROMPT_INTRO: &str =
     "You are an expert coding assistant operating inside 'clanker', a coding agent harness.";
 
+/// The substrings that mark a context overflow error from the inference
+/// server: llama.cpp's human-readable message and its error code, plus the
+/// OpenAI-compatible `code` field other servers use.
+const OVERFLOW_MARKERS: [&str; 3] = [
+    "exceeds the available context size",
+    "context_length_exceeded",
+    "maximum context length",
+];
+
 /// The note that follows the tool list.
 const PROMPT_TOOLS_NOTE: &str = "In addition to the tools above, you may have access to other custom tools depending on the project.";
 
@@ -47,13 +56,14 @@ const ROLE_READ_ONLY: &str = "You help users by investigating code: reading file
 directories, and searching. You do not modify files or run commands.";
 
 const READ_ONLY_NOTE: &str = "\nRead-only mode: you cannot create, modify, or delete files and you \
-cannot run commands. Investigate with read_file, list_dir, and grep. Present proposed changes as \
-diffs or instructions in your message.";
+cannot run commands. Investigate with read_file, list_dir, grep and codemode. Present proposed \
+changes as diffs or instructions in your message.";
 
 const BASE_GUIDELINES: &str = "\
 - Use read_file to examine files instead of cat or sed.
 - Use list_dir to explore the directory tree.
 - Use grep to search file contents.
+- Use codemode to batch independent tool calls (read several files, one grep over a pattern) and to filter large output before it reaches the conversation.
 - Be concise in your responses
 - Show file paths clearly when working with files";
 
@@ -623,6 +633,15 @@ fn escape_xml(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// True when a failed model call reports a context overflow. The chars/4
+/// estimate under-counts content that tokenizes poorly, so the server can
+/// reject a request the harness believed fit; only compaction makes the next
+/// request smaller.
+fn is_context_overflow(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}").to_lowercase();
+    OVERFLOW_MARKERS.iter().any(|marker| text.contains(marker))
+}
+
 /// Summarize the oldest messages into a single summary message. `focus`
 /// steers the summary. Returns `None` when there is nothing to compact.
 pub async fn compact(
@@ -658,6 +677,9 @@ pub async fn execute(
     const MAX_EXECUTE_LOOP: u32 = 200;
 
     let mut loop_counter: u32 = 0;
+    // The context overflow recovery ran at most once: a second overflow is
+    // terminal, so the retry cannot loop.
+    let mut overflow_recovered = false;
     loop {
         let compaction_start = {
             let state = state.lock().await;
@@ -687,9 +709,49 @@ pub async fn execute(
             &state.lock().await.history().collect::<Vec<_>>()
         );
 
-        let response = inner_execute(client, request, TokenReason::Agent, &event_sender)
-            .await
-            .context("Response error")?;
+        let response = match inner_execute(client, request, TokenReason::Agent, &event_sender).await
+        {
+            Ok(response) => response,
+            Err(err) if is_context_overflow(&err) => {
+                let can_recover = {
+                    let state = state.lock().await;
+                    !overflow_recovered && state.can_compact()
+                };
+                if can_recover {
+                    // The estimate under-counted the context; compaction is the
+                    // only change that can make the request fit, so retry once.
+                    overflow_recovered = true;
+                    let ctx_tokens = state.lock().await.context_tokens();
+                    let ctx_window = state.lock().await.context_window();
+                    event_sender
+                        .send(Output::CompactionStart {
+                            context_tokens: ctx_tokens,
+                            context_window: ctx_window,
+                        })
+                        .await?;
+                    // A failed compaction leaves the oversized history in place:
+                    // the retry would overflow identically, so report and stop.
+                    match compact(&state, client, Some(overflow_recovery_focus())).await? {
+                        Some(report) => {
+                            event_sender.send(Output::Compaction(report)).await?;
+                        }
+                        None => {
+                            anyhow::bail!(
+                                "Context overflow: the history has nothing left to compact. Reduce \
+                             the context or use a larger context window."
+                            );
+                        }
+                    }
+                    continue;
+                }
+                return Err(err.context(
+                    "Context overflow recovery was not possible (nothing to compact, or the \
+                     recovery already ran once). Reduce the context or use a larger context \
+                     window.",
+                ));
+            }
+            Err(err) => return Err(err.context("Response error")),
+        };
 
         // Record before the bail below: a cut-off turn still spent the tokens.
         if let Some(usage) = &response.usage {
@@ -757,6 +819,13 @@ pub async fn execute(
             anyhow::bail!("Max execute iterations reach, aborting...")
         }
     }
+}
+
+/// The `focus` of the compaction a context overflow triggers: it steers the
+/// summary towards what the next request needs most.
+fn overflow_recovery_focus() -> &'static str {
+    "The previous request exceeded the model's context window. Preserve the current task, exact \
+     file paths and error messages."
 }
 
 async fn inner_execute(

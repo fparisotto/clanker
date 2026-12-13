@@ -44,7 +44,7 @@ pub struct Options {
     #[arg(long, default_value = "false")]
     pub no_auto_compact: bool,
 
-    /// Read-only session: only read_file, list_dir and grep are permitted.
+    /// Read-only session: only read_file, list_dir, grep and codemode are permitted.
     #[arg(long, default_value = "false", env = "CLANKER_READ_ONLY")]
     pub read_only: bool,
 

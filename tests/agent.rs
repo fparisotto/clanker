@@ -18,7 +18,7 @@ use clanker::tools::test_support::gate_answering;
 use clanker::tools::{
     ApprovalGate, ApprovalMode, BLOCKED, Decision, INTERRUPTED, SchemaMode, ToolPolicy,
 };
-use common::{fake_server, fake_status_server, summary_body, usage};
+use common::{fake_server, fake_server_with_responses, fake_status_server, summary_body, usage};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
@@ -404,6 +404,127 @@ async fn test_execute_reports_stream_failure() -> anyhow::Result<()> {
         "{msg}"
     );
     assert_eq!(state.lock().await.history().count(), 2);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_execute_recovers_from_context_overflow() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let mut state = small_state(tempdir.path(), ToolPolicy::ReadWrite);
+    // Older messages for the recovery to summarize: together they pass the
+    // keep budget so `plan_compaction` finds a cut, while no single message
+    // trips the threshold check before the first request: only the server's
+    // overflow error triggers compaction here.
+    state.push_message(ChatMessage::user_message("a".repeat(120)));
+    state.push_message(ChatMessage::assistant_response("b".repeat(120), None, []));
+    state.push_message(ChatMessage::user_message("c".repeat(120)));
+    state.push_message(ChatMessage::assistant_response("d".repeat(120), None, []));
+    state.push_message(ChatMessage::user_message("e".repeat(40)));
+    let state = Arc::new(Mutex::new(state));
+
+    // llama.cpp's overflow error, the shape the crashing session produced.
+    let overflow = r#"{"error":{"message":"This model's maximum context length is 262144 tokens: the request exceeds the available context size","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}"#;
+    let reply = sse(&[
+        delta(json!({"content": "done"}), None),
+        delta(json!({}), Some("stop")),
+        usage_chunk(300, 10, None, 0),
+    ]);
+    let (url, server) = fake_server_with_responses(vec![
+        ("400 Bad Request", overflow.to_owned()),
+        (
+            "200 OK",
+            summary_body("## Goal\nrecovered", usage(50, 20, None, 0)),
+        ),
+        ("200 OK", reply),
+    ])
+    .await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    let (tx, mut rx) = mpsc::channel(100);
+    execute(state.clone(), &client, tx, ApprovalGate::yolo()).await?;
+
+    let requests = server.await??;
+    // Three requests: the overflow, the summarizer, the retry.
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0]["stream"], true);
+    assert_eq!(requests[1]["stream"], false);
+    assert_eq!(requests[2]["stream"], true);
+
+    // The retry carries the summary, not the summarized messages.
+    let sent = contents(&requests[2]["messages"]);
+    assert!(
+        sent[1].contains("<summary>\n## Goal\nrecovered\n</summary>"),
+        "{sent:?}"
+    );
+    assert!(!sent.iter().any(|m| m.contains("aaa")), "{sent:?}");
+    assert!(sent.iter().any(|m| m.contains("eee")), "{sent:?}");
+
+    // The UI saw a compaction start and report from the recovery.
+    let mut starts = 0;
+    let mut reports = 0;
+    while let Ok(output) = rx.try_recv() {
+        match output {
+            Output::CompactionStart { .. } => starts += 1,
+            Output::Compaction(_) => reports += 1,
+            _ => {}
+        }
+    }
+    assert_eq!((starts, reports), (1, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_execute_overflow_recovery_runs_once() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let mut state = small_state(tempdir.path(), ToolPolicy::ReadWrite);
+    state.push_message(ChatMessage::user_message("a".repeat(120)));
+    state.push_message(ChatMessage::assistant_response("b".repeat(120), None, []));
+    state.push_message(ChatMessage::user_message("c".repeat(120)));
+    state.push_message(ChatMessage::assistant_response("d".repeat(120), None, []));
+    state.push_message(ChatMessage::user_message("e".repeat(40)));
+    let state = Arc::new(Mutex::new(state));
+
+    // The recovery compacts once, retries, and the retry overflows again:
+    // the turn ends with the error instead of looping. Response order follows
+    // the request order: agent stream, summarizer, retry.
+    let overflow = r#"{"error":{"message":"the request exceeds the available context size","code":"context_length_exceeded"}}"#;
+    let (url, server) = fake_server_with_responses(vec![
+        ("400 Bad Request", overflow.to_owned()),
+        (
+            "200 OK",
+            summary_body("## Goal\none", usage(50, 20, None, 0)),
+        ),
+        ("400 Bad Request", overflow.to_owned()),
+    ])
+    .await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    let (tx, _rx) = mpsc::channel(100);
+    let err = execute(state.clone(), &client, tx, ApprovalGate::yolo())
+        .await
+        .expect_err("the second overflow is terminal");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("Context overflow recovery"), "{msg}");
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_execute_overflow_without_cut_point_keeps_the_error() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    // The system prompt and one oversized user message: no cut point exists,
+    // so compaction cannot help and the overflow error must reach the user.
+    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let overflow = r#"{"error":{"message":"the request exceeds the available context size","code":"context_length_exceeded"}}"#;
+    let (url, server) =
+        fake_server_with_responses(vec![("400 Bad Request", overflow.to_owned())]).await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    let (tx, _rx) = mpsc::channel(100);
+    let err = execute(state.clone(), &client, tx, ApprovalGate::yolo())
+        .await
+        .expect_err("nothing to compact");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("Context overflow recovery"), "{msg}");
+    // Only the original request went out: no summarizer call.
     server.await??;
     Ok(())
 }
@@ -901,7 +1022,7 @@ async fn test_read_only_request_advertises_read_tools() -> anyhow::Result<()> {
         .iter()
         .map(|tool| tool["function"]["name"].as_str().expect("name").to_owned())
         .collect();
-    assert_eq!(names, ["read_file", "list_dir", "grep"]);
+    assert_eq!(names, ["read_file", "list_dir", "grep", "codemode"]);
     Ok(())
 }
 
@@ -1117,8 +1238,8 @@ async fn test_execute_rejects_unknown_tool_name() -> anyhow::Result<()> {
     assert!(!success);
     assert_eq!(
         content,
-        "Unknown tool 'drop_table'. Available tools: bash, edit_file, grep, list_dir, read_file, \
-        write_file"
+        "Unknown tool 'drop_table'. Available tools: bash, codemode, edit_file, grep, list_dir, \
+        read_file, write_file"
     );
     server.await??;
     Ok(())
@@ -1212,7 +1333,7 @@ async fn test_execute_advertises_the_strict_schemas() -> anyhow::Result<()> {
 
     let requests = server.await??;
     let tools = advertised_tools(&requests[0]);
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     for tool in &tools {
         assert_eq!(tool["function"]["strict"], json!(true), "{tool}");
     }
@@ -1247,8 +1368,8 @@ async fn test_execute_advertises_the_standard_schemas() -> anyhow::Result<()> {
     let tools = advertised_tools(&requests[0]);
     assert_eq!(
         tools.len(),
-        3,
-        "the read-only policy advertises its 3 tools"
+        4,
+        "the read-only policy advertises its 4 tools"
     );
     for tool in &tools {
         assert_eq!(tool["function"]["strict"], json!(null), "{tool}");
