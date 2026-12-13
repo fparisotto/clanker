@@ -7,9 +7,13 @@ use clanker::tools::test_support::{
 use clanker::tools::{
     ApprovalGate, BASH_DEFAULT_TIMEOUT_SECS, BLOCKED, Decision, SchemaMode, TOOL_BASH,
     TOOL_CODEMODE, TOOL_EDIT_FILE, TOOL_GREP, TOOL_LIST_DIR, TOOL_READ_FILE, TOOL_WRITE_FILE,
-    ToolCallResult, ToolPolicy, as_u64_lenient, expected_shape, handle_tool_call, parse_args,
+    ToolOutput, ToolPolicy, as_u64_lenient, expected_shape, handle_tool_call, parse_args,
     parse_tool_args, validate_tool_args,
 };
+
+/// The model-facing outcome of one tool call: text on success, error text on
+/// failure.
+type ToolCallResult = Result<String, String>;
 use pretty_assertions::assert_eq;
 use serde_json::{Map, Value, json};
 use std::os::unix::fs::PermissionsExt;
@@ -25,15 +29,17 @@ use tokio::sync::mpsc;
 /// The gate is the yolo one: these tests are about the tools, not about the
 /// approval question, which the gate tests at the end of this file pin.
 async fn call(policy: ToolPolicy, root: &Path, name: &str, args: Value) -> ToolCallResult {
-    handle_tool_call(
-        policy,
-        SchemaMode::Standard,
-        root,
-        name,
-        &args.to_string(),
-        &ApprovalGate::yolo(),
+    text_of(
+        handle_tool_call(
+            policy,
+            SchemaMode::Standard,
+            root,
+            name,
+            &args.to_string(),
+            &ApprovalGate::yolo(),
+        )
+        .await,
     )
-    .await
 }
 
 async fn call_in(
@@ -43,15 +49,41 @@ async fn call_in(
     name: &str,
     args: Value,
 ) -> ToolCallResult {
-    handle_tool_call(
+    text_of(
+        handle_tool_call(
+            policy,
+            mode,
+            root,
+            name,
+            &args.to_string(),
+            &ApprovalGate::yolo(),
+        )
+        .await,
+    )
+}
+
+/// The model-facing text of a dispatch result.
+fn text_of(result: Result<ToolOutput, String>) -> ToolCallResult {
+    result.map(|output| output.text)
+}
+
+/// The structured data of a dispatch result.
+async fn data_of(
+    policy: ToolPolicy,
+    root: &Path,
+    name: &str,
+    args: Value,
+) -> Result<Option<Value>, String> {
+    Ok(handle_tool_call(
         policy,
-        mode,
+        SchemaMode::Standard,
         root,
         name,
         &args.to_string(),
         &ApprovalGate::yolo(),
     )
-    .await
+    .await?
+    .data)
 }
 
 /// A gate that answers every command with `decision`, the renderer-shaped
@@ -745,12 +777,25 @@ async fn test_tool_call_read_file_requires_path() -> anyhow::Result<()> {
 #[tokio::test]
 async fn test_tool_call_bash_failure_output() -> anyhow::Result<()> {
     let args = json!({"command": "echo out; echo err >&2; exit 3"});
-    let err = call(ToolPolicy::ReadWrite, Path::new("/"), TOOL_BASH, args)
-        .await
-        .expect_err("command fails");
-    assert!(err.contains("exit status: 3"), "{err}");
-    assert!(err.contains("STDOUT:\nout\n"), "{err}");
-    assert!(err.contains("STDERR:\nerr\n"), "{err}");
+    // A failed command is a value, not an error: the model reads the FAILED
+    // text, a script reads `exit_code` (the flip of CODEMODE_V2_PLAN 2.3).
+    let output = handle_tool_call(
+        ToolPolicy::ReadWrite,
+        SchemaMode::Standard,
+        Path::new("/"),
+        TOOL_BASH,
+        &args.to_string(),
+        &ApprovalGate::yolo(),
+    )
+    .await
+    .expect("a failed command is a result, not an error");
+    assert!(output.text.contains("exit status: 3"), "{output:?}");
+    assert!(output.text.contains("STDOUT:\nout\n"), "{output:?}");
+    assert!(output.text.contains("STDERR:\nerr\n"), "{output:?}");
+    let data = output.data.expect("bash carries structured data");
+    assert_eq!(data["exit_code"], json!(3));
+    assert_eq!(data["stdout"], json!("out\n"));
+    assert_eq!(data["stderr"], json!("err\n"));
     Ok(())
 }
 
@@ -2201,5 +2246,179 @@ fn test_decision_from_input() {
     // Empty input and an unknown word are the safe answer: no command.
     for input in ["", "  \r\n", "b", "block", "n", "no", "allow all"] {
         assert_eq!(Decision::from_input(input), Decision::Block, "{input}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The structured shapes: `data` pinned against the declared OutputSchema docs
+// (CODEMODE_V2_PLAN section 3). A format change is a deliberate edit here and
+// in the schema table together.
+// ---------------------------------------------------------------------------
+
+/// The keys of a JSON object, in declaration order of the test's assertion.
+fn keys(value: &Value) -> Vec<String> {
+    value
+        .as_object()
+        .expect("an object")
+        .keys()
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn test_output_schema_read_file_shape() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    tokio::fs::write(tempdir.path().join("f.txt"), "alpha\nbeta\n").await?;
+    let data = data_of(
+        ToolPolicy::ReadWrite,
+        tempdir.path(),
+        TOOL_READ_FILE,
+        json!({"path": tempdir.path().join("f.txt")}),
+    )
+    .await
+    .expect("read")
+    .expect("read_file declares a shape");
+    // JSON objects are BTreeMaps here: the keys compare sorted.
+    assert_eq!(
+        keys(&data),
+        [
+            "at_eof",
+            "lines",
+            "offset",
+            "path",
+            "shown",
+            "total_exact",
+            "total_lines"
+        ]
+    );
+    assert_eq!(
+        data["lines"][0],
+        json!({"n": 1, "text": "alpha", "cut": false})
+    );
+    assert_eq!(data["total_lines"], json!(2));
+    assert_eq!(data["at_eof"], json!(true));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_output_schema_list_dir_shape() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    tokio::fs::write(tempdir.path().join("f.txt"), "x").await?;
+    tokio::fs::create_dir(tempdir.path().join("sub")).await?;
+    let data = data_of(
+        ToolPolicy::ReadWrite,
+        tempdir.path(),
+        TOOL_LIST_DIR,
+        json!({"path": tempdir.path()}),
+    )
+    .await
+    .expect("list")
+    .expect("list_dir declares a shape");
+    assert_eq!(keys(&data), ["entries", "errors", "path"]);
+    let entries = data["entries"].as_array().expect("entries");
+    assert_eq!(entries[0], json!({"name": "f.txt", "is_dir": false}));
+    assert_eq!(entries[1], json!({"name": "sub", "is_dir": true}));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_output_schema_grep_shape() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    tokio::fs::write(tempdir.path().join("f.txt"), "needle\nnope\nneedle\n").await?;
+    let data = data_of(
+        ToolPolicy::ReadWrite,
+        tempdir.path(),
+        TOOL_GREP,
+        json!({"root": tempdir.path(), "glob": "**/*.txt", "regex": "needle"}),
+    )
+    .await
+    .expect("grep")
+    .expect("grep declares a shape");
+    assert_eq!(
+        keys(&data),
+        ["errors", "match_count", "matches", "truncated"]
+    );
+    assert_eq!(data["match_count"], json!(2));
+    assert_eq!(data["truncated"], json!(false));
+    let first = data["matches"][0].as_object().expect("a match").clone();
+    assert_eq!(
+        first.keys().cloned().collect::<Vec<_>>(),
+        ["cut", "line", "path", "text"]
+    );
+    assert_eq!(first["line"], json!(1));
+    assert_eq!(first["text"], json!("needle"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_output_schema_write_file_shape() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let data = data_of(
+        ToolPolicy::ReadWrite,
+        tempdir.path(),
+        TOOL_WRITE_FILE,
+        json!({"path": tempdir.path().join("f.txt"), "content": "hello"}),
+    )
+    .await
+    .expect("write")
+    .expect("write_file declares a shape");
+    assert_eq!(keys(&data), ["bytes_written", "path"]);
+    assert_eq!(data["bytes_written"], json!(5));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_output_schema_edit_file_shape() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let target = tempdir.path().join("f.txt");
+    tokio::fs::write(&target, "hello world\n").await?;
+    let data = data_of(
+        ToolPolicy::ReadWrite,
+        tempdir.path(),
+        TOOL_EDIT_FILE,
+        json!({"path": target, "edits": [{"oldText": "hello", "newText": "hi"}]}),
+    )
+    .await
+    .expect("edit")
+    .expect("edit_file declares a shape");
+    assert_eq!(keys(&data), ["blocks_replaced", "path"]);
+    assert_eq!(data["blocks_replaced"], json!(1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_output_schema_bash_shape() -> anyhow::Result<()> {
+    let data = data_of(
+        ToolPolicy::ReadWrite,
+        Path::new("/"),
+        TOOL_BASH,
+        json!({"command": "echo out; echo err >&2; exit 0"}),
+    )
+    .await
+    .expect("bash")
+    .expect("bash declares a shape");
+    assert_eq!(keys(&data), ["exit_code", "stderr", "stdout"]);
+    assert_eq!(data["exit_code"], json!(0));
+    assert_eq!(data["stdout"], json!("out\n"));
+    Ok(())
+}
+
+#[test]
+fn test_descriptions_carry_the_declared_shapes() {
+    // The description line and the schema table come from one source, so the
+    // prompt text and the declared shape cannot drift.
+    for tool in ToolPolicy::ReadWrite.schemas(SchemaMode::Standard) {
+        let ChatCompletionTool::Function { function } = tool else {
+            continue;
+        };
+        if function.name == TOOL_CODEMODE {
+            continue;
+        }
+        let shape = clanker::tools::test_support::output_shape_line(&function.name);
+        assert!(
+            function.description.contains(&shape),
+            "{} description lacks its shape line: {shape}",
+            function.name
+        );
     }
 }

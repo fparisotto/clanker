@@ -10,6 +10,7 @@ use anyhow::Context;
 use serde::Serialize;
 
 use crate::cli::Options;
+use crate::codemode;
 use crate::compaction::{
     self, CompactionSettings, FileOps, estimate_tokens, find_cut_point, summary_message,
 };
@@ -19,8 +20,9 @@ use crate::llamacpp_client::{
 };
 use crate::skills::{Skill, SkillRegistry, load, skill_roots};
 use crate::tools::{
-    ApprovalGate, ApprovalMode, Decision, SchemaMode, ToolPolicy, handle_tool_call,
+    ApprovalGate, ApprovalMode, Decision, SchemaMode, TOOL_CODEMODE, ToolPolicy, handle_tool_call,
 };
+use serde_json::Value;
 
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::Sender;
@@ -783,6 +785,26 @@ pub async fn execute(
         }
         for (id, name, raw_args) in &response.tool_calls {
             debug!("Tool call request, name: {name}, args: {raw_args}");
+            // A codemode script previews the static bash commands it wants to
+            // run, so the user sees the intent before the approval questions.
+            if name == TOOL_CODEMODE
+                && let Ok(args) = serde_json::from_str::<serde_json::Value>(raw_args)
+            {
+                let code = args.get("code").and_then(Value::as_str).unwrap_or_default();
+                let commands = codemode::preview_bash_commands(code);
+                if !commands.is_empty() {
+                    let listed = commands
+                        .iter()
+                        .map(|command| command.lines().next().unwrap_or_default())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    event_sender
+                        .send(Output::MessageToken(format!(
+                            "Script wants to run: {listed}\n"
+                        )))
+                        .await?;
+                }
+            }
             event_sender
                 .send(Output::ToolCall {
                     name: name.clone(),
@@ -793,7 +815,7 @@ pub async fn execute(
             let (success, content) =
                 match handle_tool_call(policy, schema_mode, &root_dir, name, raw_args, &gate).await
                 {
-                    Ok(content) => (true, content),
+                    Ok(output) => (true, output.text),
                     Err(err) => (false, err),
                 };
             debug!("Tool call result, name: {name}, success: {success}, output: {content}");

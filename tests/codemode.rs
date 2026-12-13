@@ -9,9 +9,9 @@ use std::time::Duration;
 use clanker::codemode::RunLimits;
 use clanker::codemode::run;
 use clanker::tools::ApprovalGate;
+use clanker::tools::Decision;
 use clanker::tools::SchemaMode;
 use clanker::tools::TOOL_CODEMODE;
-use clanker::tools::ToolCallResult;
 use clanker::tools::ToolPolicy;
 use clanker::tools::handle_tool_call;
 use monty::MontyRun;
@@ -25,7 +25,7 @@ use monty_types::ResourceTracker;
 use serde_json::json;
 
 /// One codemode call through the public dispatch, yolo gate, standard mode.
-async fn codemode(policy: ToolPolicy, root: &Path, code: &str) -> ToolCallResult {
+async fn codemode(policy: ToolPolicy, root: &Path, code: &str) -> Result<String, String> {
     handle_tool_call(
         policy,
         SchemaMode::Standard,
@@ -35,6 +35,7 @@ async fn codemode(policy: ToolPolicy, root: &Path, code: &str) -> ToolCallResult
         &ApprovalGate::yolo(),
     )
     .await
+    .map(|output| output.text)
 }
 
 /// A fixture file in the root directory.
@@ -204,7 +205,7 @@ async fn script_batches_two_list_dir_calls() {
         root.path(),
         &format!(
             "import asyncio\na, b = await asyncio.gather(list_dir({dir}), list_dir({dir}))\n\
-             print(len(a.splitlines()), len(b.splitlines()))"
+             print(len(a['entries']), len(b['entries']))"
         ),
     )
     .await
@@ -221,34 +222,150 @@ async fn gathered_read_file_calls_settle_and_return_both_results() {
 
     let one = py_path(&root.path().join("one.txt"));
     let two = py_path(&root.path().join("two.txt"));
+    // read_file resolves to a dict; the gathered results keep their shape.
     let result = codemode(
         ToolPolicy::ReadWrite,
         root.path(),
         &format!(
             "import asyncio\na, b = await asyncio.gather(read_file({one}), read_file({two}))\n\
-             print('one' in a, 'two' in b)"
+             print(a['lines'][0]['text'], b['lines'][0]['text'])"
         ),
     )
     .await
     .expect("script must complete");
-    assert!(result.contains("True True"), "{result}");
+    assert!(result.contains("content-one content-two"), "{result}");
 }
 
 #[tokio::test]
-async fn bash_inside_a_script_is_refused() {
+async fn read_file_returns_a_structured_dict() {
     let root = tempfile::tempdir().unwrap();
+    fixture(root.path(), "fixture.txt", "alpha\nbeta\n");
+    let file = py_path(&root.path().join("fixture.txt"));
     let result = codemode(
         ToolPolicy::ReadWrite,
+        root.path(),
+        &format!(
+            "r = await read_file({file})\nprint(r['total_lines'], len(r['lines']), \
+             r['lines'][1]['text'], r['at_eof'], r['total_exact'])"
+        ),
+    )
+    .await
+    .expect("script must complete");
+    assert!(result.contains("2 2 beta True True"), "{result}");
+}
+
+#[tokio::test]
+async fn list_dir_returns_a_structured_dict() {
+    let root = tempfile::tempdir().unwrap();
+    fixture(root.path(), "one.txt", "1");
+    std::fs::create_dir(root.path().join("sub")).unwrap();
+    let dir = py_path(root.path());
+    let result = codemode(
+        ToolPolicy::ReadWrite,
+        root.path(),
+        &format!("r = await list_dir({dir})\nprint(sorted(e['name'] for e in r['entries']))"),
+    )
+    .await
+    .expect("script must complete");
+    assert!(result.contains("['one.txt', 'sub']"), "{result}");
+}
+
+#[tokio::test]
+async fn bash_inside_a_read_only_script_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let result = codemode(
+        ToolPolicy::ReadOnly,
         root.path(),
         "try:\n    await bash('ls')\nexcept RuntimeError as e:\n    print(str(e))",
     )
     .await
     .expect("script must complete");
     assert!(
-        result.contains("bash is not available inside a codemode script"),
+        result.contains("bash is not available inside a codemode script or in a read-only session"),
         "{result}"
     );
-    assert!(result.contains("Call the bash tool directly"), "{result}");
+}
+
+#[tokio::test]
+async fn nested_bash_runs_and_returns_a_structured_dict() {
+    let root = tempfile::tempdir().unwrap();
+    let result = codemode(
+        ToolPolicy::ReadWrite,
+        root.path(),
+        "r = await bash('echo hi')\nprint(r['exit_code'], r['stdout'].strip())",
+    )
+    .await
+    .expect("script must complete");
+    assert!(result.contains("0 hi"), "{result}");
+}
+
+#[tokio::test]
+async fn nested_bash_failure_is_a_value_not_an_exception() {
+    let root = tempfile::tempdir().unwrap();
+    let result = codemode(
+        ToolPolicy::ReadWrite,
+        root.path(),
+        "r = await bash('echo out; exit 3')\nprint(r['exit_code'], r['stdout'].strip())",
+    )
+    .await
+    .expect("a failed command is a result, not an exception");
+    assert!(result.contains("3 out"), "{result}");
+}
+
+#[tokio::test]
+async fn nested_bash_blocked_by_the_gate_is_a_catchable_error() {
+    let root = tempfile::tempdir().unwrap();
+    // The gate answers Block: the command never runs, the script sees the
+    // BLOCKED text as an exception.
+    let (gate, _asked) = clanker::tools::test_support::gate_answering(vec![Decision::Block]);
+    let result = handle_tool_call(
+        ToolPolicy::ReadWrite,
+        SchemaMode::Standard,
+        root.path(),
+        TOOL_CODEMODE,
+        &json!({ "code": "try:\n    await bash('touch blocked')\nexcept RuntimeError as e:\n    print(str(e))" }).to_string(),
+        &gate,
+    )
+    .await
+    .expect("script must complete");
+    assert!(
+        result.text.contains("Command blocked by the user"),
+        "{result:?}"
+    );
+    assert!(
+        !root.path().join("blocked").exists(),
+        "the blocked command never runs"
+    );
+}
+
+#[tokio::test]
+async fn write_file_nested_call_returns_a_structured_dict() {
+    let root = tempfile::tempdir().unwrap();
+    // Nested tools resolve relative paths against the process working
+    // directory, so the script uses an absolute path.
+    let target = py_path(&root.path().join("out.txt"));
+    let result = codemode(
+        ToolPolicy::ReadWrite,
+        root.path(),
+        &format!("r = await write_file({target}, 'hello')\nprint(r['bytes_written'])"),
+    )
+    .await
+    .expect("script must complete");
+    assert!(result.contains("5"), "{result}");
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("out.txt")).unwrap(),
+        "hello"
+    );
+}
+
+#[tokio::test]
+async fn static_bash_commands_are_previewed() {
+    // The previewer is a source scan; the agent loop shows its output before
+    // the script runs. Dynamic commands are not previewed, the gate checks them.
+    let commands = clanker::codemode::preview_bash_commands(
+        "a = await bash('echo one')\nb = await bash(\"echo two\")\nc = await bash(variable)\n",
+    );
+    assert_eq!(commands, ["echo one", "echo two"]);
 }
 
 #[tokio::test]
@@ -441,16 +558,13 @@ async fn edit_file_accepts_tuples_and_converts_them() {
         ToolPolicy::ReadWrite,
         root.path(),
         &format!(
-            "r = await edit_file({file}, [('hello', 'hello there')])\nprint(r)\n\
+            "r = await edit_file({file}, [('hello', 'hello there')])\nprint(r['blocks_replaced'])\n\
              print(await read_file({file}))"
         ),
     )
     .await
     .expect("script must complete");
-    assert!(
-        result.contains("Successfully replaced 1 block(s)"),
-        "{result}"
-    );
+    assert!(result.contains("1"), "{result}");
     assert!(result.contains("hello there"), "{result}");
 }
 

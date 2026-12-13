@@ -14,6 +14,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Map;
 use serde_json::Value;
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -59,6 +60,82 @@ pub const NO_BASH: &str =
 /// Tool outcome: content on success, error text on failure. Errors are
 /// strings because the model reads them as the tool result.
 pub type ToolCallResult = Result<String, String>;
+
+/// One tool result: the text the model reads, and the data codemode scripts
+/// receive as a native value when the tool has a structured shape.
+#[derive(Debug)]
+pub struct ToolOutput {
+    /// What the model sees: the formatted text of the result.
+    pub text: String,
+    /// What codemode scripts see, when the tool declares a shape.
+    pub data: Option<Value>,
+}
+
+/// The declared script-facing shape of one tool's structured result. The doc
+/// string is what the descriptions tell the model and what the shape tests
+/// pin, so prompt text and declared shape cannot drift.
+pub struct OutputSchema {
+    /// The shape, as a Python-expression-ish description of the dict.
+    pub doc: &'static str,
+}
+
+/// The structured shapes of the tools that have one, keyed by tool name.
+/// Codemode has none: it is the structured boundary itself. The seam is
+/// shaped for MCP: a tool that arrives with a real JSON output schema fills
+/// this table and the description line together.
+fn output_schemas() -> BTreeMap<&'static str, OutputSchema> {
+    BTreeMap::from([
+        (
+            TOOL_READ_FILE,
+            OutputSchema {
+                doc: "{path, offset, lines: [{n, text, cut}], shown, total_lines, \
+total_exact, at_eof}",
+            },
+        ),
+        (
+            TOOL_LIST_DIR,
+            OutputSchema {
+                doc: "{path, entries: [{name, is_dir}], errors}",
+            },
+        ),
+        (
+            TOOL_GREP,
+            OutputSchema {
+                doc: "{matches: [{path, line, text, cut}], match_count, truncated, errors}",
+            },
+        ),
+        (
+            TOOL_WRITE_FILE,
+            OutputSchema {
+                doc: "{path, bytes_written}",
+            },
+        ),
+        (
+            TOOL_EDIT_FILE,
+            OutputSchema {
+                doc: "{path, blocks_replaced}",
+            },
+        ),
+        (
+            TOOL_BASH,
+            OutputSchema {
+                doc: "{exit_code, stdout, stderr}",
+            },
+        ),
+    ])
+}
+
+/// The script-facing shape line of one tool's description, empty when the
+/// tool declares no shape.
+pub fn output_shape_line(name: &str) -> String {
+    match output_schemas().get(name) {
+        Some(schema) => format!(
+            "\nIn codemode scripts, {name}(...) resolves to {}.",
+            schema.doc
+        ),
+        None => String::new(),
+    }
+}
 
 /// The set of tools the agent may use in a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +260,9 @@ pub struct ApprovalGate {
     events: Option<Sender<Output>>,
     /// The `AllowSession` grant of the session.
     session: Arc<AtomicBool>,
+    /// Serializes the questions: a codemode script can ask several at once,
+    /// and two questions on screen at once are unanswerable.
+    ask_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ApprovalGate {
@@ -190,6 +270,7 @@ impl ApprovalGate {
         Self {
             events: Some(events),
             session,
+            ask_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -199,7 +280,8 @@ impl ApprovalGate {
 
     /// Ask the user about `command` and wait for the answer. Yolo and a command
     /// covered by an earlier `AllowSession` answer `Allow` without a request, a
-    /// request nobody answers answers `Block`.
+    /// request nobody answers answers `Block`. Concurrent askers queue on
+    /// `ask_lock`: one question on screen at a time.
     pub async fn check(&self, command: &str) -> Decision {
         let Some(events) = &self.events else {
             return Decision::Allow;
@@ -207,6 +289,7 @@ impl ApprovalGate {
         if self.session.load(Ordering::Relaxed) {
             return Decision::Allow;
         }
+        let _guard = self.ask_lock.lock().await;
         let (reply, answer) = oneshot::channel();
         // A send error means the renderer is gone: nobody can answer.
         if events
@@ -254,7 +337,7 @@ pub async fn handle_tool_call(
     name: &str,
     raw_args: &str,
     gate: &ApprovalGate,
-) -> ToolCallResult {
+) -> Result<ToolOutput, String> {
     let schemas = mode.schemas_for(policy);
     let Some(schema) = schemas.get(name) else {
         return Err(policy_refusal(policy, name, schemas));
@@ -268,11 +351,11 @@ pub async fn handle_tool_call(
     validate_tool_args(name, schema, &args)?;
 
     match name {
-        TOOL_GREP => tool_call_grep(&parse_args(name, args)?).await,
-        TOOL_WRITE_FILE => tool_call_write_file(root_dir, &parse_args(name, args)?).await,
-        TOOL_LIST_DIR => tool_call_list_dir(&parse_args(name, args)?).await,
-        TOOL_READ_FILE => tool_call_read_file(&parse_args(name, args)?).await,
-        TOOL_EDIT_FILE => tool_call_edit_file(root_dir, &parse_args(name, args)?).await,
+        TOOL_GREP => grep_output(&parse_args(name, args)?).await,
+        TOOL_WRITE_FILE => write_file_output(root_dir, &parse_args(name, args)?).await,
+        TOOL_LIST_DIR => list_dir_output(&parse_args(name, args)?).await,
+        TOOL_READ_FILE => read_file_output(&parse_args(name, args)?).await,
+        TOOL_EDIT_FILE => edit_file_output(root_dir, &parse_args(name, args)?).await,
         TOOL_CODEMODE => {
             let args: CodemodeArgs = parse_args(name, args)?;
             // Boxed: codemode's nested calls come back to this function, and
@@ -292,10 +375,15 @@ pub async fn handle_tool_call(
             if gate.check(&args.command).await == Decision::Block {
                 return Err(BLOCKED.to_owned());
             }
-            tool_call_bash(&args).await
+            bash_output(&args).await
         }
         _ => Err(unknown_tool(name, schemas)),
     }
+}
+
+/// A tool result without a structured shape: the text, and nothing else.
+fn text_only(text: String) -> ToolOutput {
+    ToolOutput { text, data: None }
 }
 
 /// The last gate: the validated JSON becomes the struct the dispatch reads. A
@@ -1083,7 +1171,9 @@ fn read_file_tool(mode: SchemaMode) -> FunctionTool {
             with offset until complete. A line longer than {READ_FILE_MAX_LINE_BYTES} bytes is cut at a \
             character boundary and marked `[line cut]`. The header total is a lower bound, such as \
             `of 5000+`, when the file is too large to count. A NUL byte in the first 8 KiB is refused as a \
-            binary file, bytes that are not UTF-8 are shown as U+FFFD."
+            binary file, bytes that are not UTF-8 are shown as U+FFFD.{}
+            ",
+            output_shape_line(TOOL_READ_FILE)
         ),
         parameters: Some(tool_schema::<ReadFileArgs>(mode)),
         strict: mode.strict_flag(),
@@ -1093,10 +1183,13 @@ fn read_file_tool(mode: SchemaMode) -> FunctionTool {
 fn edit_file_tool(mode: SchemaMode) -> FunctionTool {
     FunctionTool {
         name: TOOL_EDIT_FILE.to_owned(),
-        description: "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, \
+        description: format!(
+            "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, \
             non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge \
             them into one  edit instead of emitting overlapping edits. Do not include large unchanged regions just to \
-            connect distant changes.".to_owned(),
+            connect distant changes.{}",
+            output_shape_line(TOOL_EDIT_FILE)
+        ),
         parameters: Some(tool_schema::<EditFileArgs>(mode)),
         strict: mode.strict_flag(),
     }
@@ -1105,9 +1198,11 @@ fn edit_file_tool(mode: SchemaMode) -> FunctionTool {
 fn write_file_tool(mode: SchemaMode) -> FunctionTool {
     FunctionTool {
         name: TOOL_WRITE_FILE.to_owned(),
-        description:
+        description: format!(
             "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically \
-            creates parent directories.".to_owned(),
+            creates parent directories.{}",
+            output_shape_line(TOOL_WRITE_FILE)
+        ),
         parameters: Some(tool_schema::<WriteFileArgs>(mode)),
         strict: mode.strict_flag(),
     }
@@ -1116,9 +1211,11 @@ fn write_file_tool(mode: SchemaMode) -> FunctionTool {
 fn list_dir_tool(mode: SchemaMode) -> FunctionTool {
     FunctionTool {
         name: TOOL_LIST_DIR.to_owned(),
-        description: "List the entries of a directory, sorted by path. Directory names end with '/'. Entries that \
-            .gitignore excludes and the .git directory are not listed."
-            .to_owned(),
+        description: format!(
+            "List the entries of a directory, sorted by path. Directory names end with '/'. Entries that \
+            .gitignore excludes and the .git directory are not listed.{}",
+            output_shape_line(TOOL_LIST_DIR)
+        ),
         parameters: Some(tool_schema::<ListDirArgs>(mode)),
         strict: mode.strict_flag(),
     }
@@ -1130,7 +1227,8 @@ fn grep_tool(mode: SchemaMode) -> FunctionTool {
         description: format!(
             "Search for a pattern (regex) in a glob (to filter target files) at a given root dir, execute deep \
             search by default. Returns at most {GREP_MAX_MATCHES} matching lines. A matched line longer than \
-            {GREP_MAX_LINE_CHARS} characters is cut."
+            {GREP_MAX_LINE_CHARS} characters is cut.{}",
+            output_shape_line(TOOL_GREP)
         ),
         parameters: Some(tool_schema::<GrepArgs>(mode)),
         strict: mode.strict_flag(),
@@ -1141,8 +1239,9 @@ fn bash_tool(mode: SchemaMode) -> FunctionTool {
     FunctionTool {
         name: TOOL_BASH.to_owned(),
         description: format!(
-            "Execute a command in the current working directory with `bash -c`. Returns the exit status, stdout and stderr. Each of stdout and stderr is truncated to its last {BASH_MAX_OUTPUT_LINES} lines or {} KiB, whichever is smaller. The command is killed after {BASH_DEFAULT_TIMEOUT_SECS} seconds unless 'timeout' sets another limit.",
-            BASH_MAX_OUTPUT_BYTES / 1024
+            "Execute a command in the current working directory with `bash -c`. Returns the exit status, stdout and stderr. Each of stdout and stderr is truncated to its last {BASH_MAX_OUTPUT_LINES} lines or {} KiB, whichever is smaller. The command is killed after {BASH_DEFAULT_TIMEOUT_SECS} seconds unless 'timeout' sets another limit.{}",
+            BASH_MAX_OUTPUT_BYTES / 1024,
+            output_shape_line(TOOL_BASH)
         ),
         parameters: Some(tool_schema::<BashArgs>(mode)),
         strict: mode.strict_flag(),
@@ -1159,10 +1258,10 @@ fn codemode_tool(mode: SchemaMode, policy: ToolPolicy) -> FunctionTool {
         ),
         ToolPolicy::ReadWrite => concat!(
             "Available in the script: read_file(path, offset=None, limit=None), ",
-            "list_dir(path), grep(root, glob, regex), write_file(path, content) and ",
-            "edit_file(path, edits) with edits a list of (oldText, newText) tuples. They are ",
-            "async: await them, or batch with asyncio.gather. bash is not available in ",
-            "scripts; call bash directly."
+            "list_dir(path), grep(root, glob, regex), write_file(path, content), ",
+            "edit_file(path, edits) with edits a list of (oldText, newText) tuples, and ",
+            "bash(command) whose commands go through the same approval question as a direct ",
+            "bash call. They are async: await them, or batch with asyncio.gather."
         ),
     };
     FunctionTool {
@@ -1289,7 +1388,10 @@ pub fn bash_program() -> Option<PathBuf> {
     BASH.clone()
 }
 
-async fn tool_call_bash(args: &BashArgs) -> ToolCallResult {
+/// The structured result of `bash`: the exit code and the output streams, as
+/// Pi reports them. A failed command is a value, not an error: the model
+/// reads the `--- FAILED ---` text, a script reads `exit_code`.
+async fn bash_output(args: &BashArgs) -> Result<ToolOutput, String> {
     let command = args.command.as_str();
     let limit = args.timeout;
     let Some(bash) = BASH.as_ref() else {
@@ -1319,17 +1421,23 @@ async fn tool_call_bash(args: &BashArgs) -> ToolCallResult {
                 BASH_MAX_OUTPUT_LINES,
                 BASH_MAX_OUTPUT_BYTES,
             );
-            if output.status.success() {
-                Ok(format!(
-                    "--- SUCCESS ---\n\nSTDOUT:\n{}\n\nSTDERR:\n{}",
-                    stdout, stderr
-                ))
+            let exit_code = output.status.code().unwrap_or(-1);
+            let text = if output.status.success() {
+                format!("--- SUCCESS ---\n\nSTDOUT:\n{stdout}\n\nSTDERR:\n{stderr}")
             } else {
-                Err(format!(
-                    "--- FAILED (Status: {}) ---\n\nSTDOUT:\n{}\n\nSTDERR:\n{}",
-                    output.status, stdout, stderr
-                ))
-            }
+                format!(
+                    "--- FAILED (Status: {}) ---\n\nSTDOUT:\n{stdout}\n\nSTDERR:\n{stderr}",
+                    output.status
+                )
+            };
+            Ok(ToolOutput {
+                text,
+                data: Some(json!({
+                    "exit_code": exit_code,
+                    "stdout": stdout,
+                    "stderr": stderr,
+                })),
+            })
         }
         Ok(Err(e)) => Err(format!("Failed to wait on child: {}", e)),
         Err(_) => Err(format!(
@@ -1339,7 +1447,9 @@ async fn tool_call_bash(args: &BashArgs) -> ToolCallResult {
     }
 }
 
-async fn tool_call_write_file(root_dir: &Path, args: &WriteFileArgs) -> ToolCallResult {
+/// The structured result of `write_file`: the path and the byte count the
+/// text reports.
+async fn write_file_output(root_dir: &Path, args: &WriteFileArgs) -> Result<ToolOutput, String> {
     let path_str = args.path.as_str();
     let path = std::path::Path::new(path_str);
     ensure_inside_root(root_dir, path).await?;
@@ -1353,10 +1463,13 @@ async fn tool_call_write_file(root_dir: &Path, args: &WriteFileArgs) -> ToolCall
     tokio::fs::write(path, content)
         .await
         .map_err(|e| format!("Failed to save content to path {path_str}: {e}"))?;
-    Ok(format!(
-        "Successfully wrote {} bytes to {path_str}",
-        content.len()
-    ))
+    Ok(ToolOutput {
+        text: format!("Successfully wrote {} bytes to {path_str}", content.len()),
+        data: Some(json!({
+            "path": path_str,
+            "bytes_written": content.len(),
+        })),
+    })
 }
 
 /// Read one line into `buf`, its line ending removed. `None` at end of file, else
@@ -1430,7 +1543,16 @@ async fn count_lines(reader: &mut BufReader<File>) -> std::io::Result<(u64, bool
     }
 }
 
-async fn tool_call_read_file(args: &ReadFileArgs) -> ToolCallResult {
+/// One line of the window, as the structured result carries it.
+struct ReadLine {
+    n: u64,
+    text: String,
+    cut: bool,
+}
+
+/// The structured result of `read_file`: the window as clean lines, plus the
+/// position facts the text header renders.
+async fn read_file_output(args: &ReadFileArgs) -> Result<ToolOutput, String> {
     // `limit: 0` asks for no lines, which no caller means: clamp to one, like `offset`.
     let limit = args.limit.map(|limit| limit.max(1));
     let offset = args.offset.unwrap_or(1).max(1);
@@ -1452,9 +1574,9 @@ async fn tool_call_read_file(args: &ReadFileArgs) -> ToolCallResult {
     }
 
     let mut buf = Vec::new();
-    let mut window = String::new();
+    let mut window_bytes = 0usize;
+    let mut collected: Vec<ReadLine> = Vec::new();
     let mut lines = 0u64;
-    let mut shown = 0u64;
     let at_eof = loop {
         let Some(cut) = read_line_capped(&mut reader, &mut buf)
             .await
@@ -1477,10 +1599,15 @@ async fn tool_call_read_file(args: &ReadFileArgs) -> ToolCallResult {
         } else {
             text.len()
         };
-        let mark = if cut { " [line cut]" } else { "" };
-        window.push_str(&format!("{lines:4} | {}{mark}\n", &text[..end]));
-        shown += 1;
-        if window.len() > READ_FILE_MAX_BYTES || limit.is_some_and(|limit| shown >= limit) {
+        window_bytes += format!("{:4} | {}\n", lines, &text[..end]).len();
+        collected.push(ReadLine {
+            n: lines,
+            text: text[..end].to_owned(),
+            cut,
+        });
+        if window_bytes > READ_FILE_MAX_BYTES
+            || limit.is_some_and(|limit| collected.len() as u64 >= limit)
+        {
             break false;
         }
     };
@@ -1492,14 +1619,15 @@ async fn tool_call_read_file(args: &ReadFileArgs) -> ToolCallResult {
     };
     let total = lines + rest;
     if total == 0 {
-        return Ok("(File is empty)".to_owned());
+        return Ok(text_only("(File is empty)".to_owned()));
     }
-    if shown == 0 {
-        return Ok(format!(
+    if collected.is_empty() {
+        return Ok(text_only(format!(
             "(Offset {offset} is beyond end of file. Total lines: {total})"
-        ));
+        )));
     }
 
+    let shown = collected.len() as u64;
     let end_line = offset + shown - 1;
     let header = if exact && end_line >= total {
         format!("[Showing lines {offset} - {end_line} of {total} (End of file)]")
@@ -1511,10 +1639,41 @@ async fn tool_call_read_file(args: &ReadFileArgs) -> ToolCallResult {
             end_line + 1
         )
     };
-    Ok(format!("{header}\n{window}"))
+    let mut window = String::new();
+    for line in &collected {
+        let mark = if line.cut { " [line cut]" } else { "" };
+        window.push_str(&format!("{:4} | {}{mark}\n", line.n, line.text));
+    }
+    Ok(ToolOutput {
+        text: format!("{header}\n{window}"),
+        data: Some(json!({
+            "path": args.path,
+            "offset": offset,
+            "lines": collected.iter().map(|line| json!({
+                "n": line.n,
+                "text": line.text,
+                "cut": line.cut,
+            })).collect::<Vec<_>>(),
+            "shown": shown,
+            "total_lines": total,
+            "total_exact": exact,
+            "at_eof": at_eof,
+        })),
+    })
 }
 
-async fn tool_call_list_dir(args: &ListDirArgs) -> ToolCallResult {
+/// One entry of the directory, as the structured result carries it.
+struct DirEntry {
+    /// The display path the text shows (the walker's view of the entry).
+    display: String,
+    /// The entry name, relative to the listed directory; scripts join it.
+    name: String,
+    is_dir: bool,
+}
+
+/// The structured result of `list_dir`: the entry names, joinable by the
+/// caller, plus the walk errors the text appends.
+async fn list_dir_output(args: &ListDirArgs) -> Result<ToolOutput, String> {
     let path = Path::new(&args.path);
 
     if !tokio::fs::metadata(path)
@@ -1531,41 +1690,72 @@ async fn tool_call_list_dir(args: &ListDirArgs) -> ToolCallResult {
         .require_git(false)
         .filter_entry(|entry| entry.file_name() != ".git")
         .build();
-    let mut entries = Vec::new();
+    let mut entries: Vec<DirEntry> = Vec::new();
     let mut errors = Vec::new();
     for entry_result in walker {
         match entry_result {
             Ok(entry) if entry.depth() == 0 => {}
             Ok(entry) => {
-                let suffix = if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                    "/"
-                } else {
-                    ""
-                };
-                entries.push(format!("{}{suffix}", entry.path().display()));
+                let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+                let name = entry
+                    .path()
+                    .strip_prefix(path)
+                    .unwrap_or(entry.path())
+                    .display()
+                    .to_string();
+                entries.push(DirEntry {
+                    display: entry.path().display().to_string(),
+                    name,
+                    is_dir,
+                });
             }
             Err(err) => errors.push(err.to_string()),
         }
     }
-    entries.sort();
+    entries.sort_by(|a, b| a.display.cmp(&b.display));
 
     let mut output = String::new();
     if entries.is_empty() {
         output.push_str("(Directory is empty)\n");
     }
-    for entry in entries {
-        output.push_str(&format!("{entry}\n"));
+    for entry in &entries {
+        let suffix = if entry.is_dir { "/" } else { "" };
+        output.push_str(&format!("{}{suffix}\n", entry.display));
     }
     if !errors.is_empty() {
         output.push_str("Errors:\n");
-        for err in errors {
+        for err in &errors {
             output.push_str(&format!("{err}\n"));
         }
     }
-    Ok(output)
+    Ok(ToolOutput {
+        text: output,
+        data: Some(json!({
+            "path": args.path,
+            "entries": entries.iter().map(|entry| json!({
+                "name": entry.name,
+                "is_dir": entry.is_dir,
+            })).collect::<Vec<_>>(),
+            "errors": errors,
+        })),
+    })
 }
 
-async fn tool_call_grep(args: &GrepArgs) -> ToolCallResult {
+/// One matching line, as the structured result carries it.
+struct GrepMatch {
+    /// The display path of the file the match is in.
+    path: String,
+    /// The 1-based line number.
+    line: u64,
+    /// The matched line, trimmed and cut at `GREP_MAX_LINE_CHARS`.
+    text: String,
+    /// Whether the line was cut at the character cap.
+    cut: bool,
+}
+
+/// The structured result of `grep`: the matches, the count, and the walk
+/// errors the text appends.
+async fn grep_output(args: &GrepArgs) -> Result<ToolOutput, String> {
     let root = Path::new(&args.root);
     let glob = args.glob.as_str();
     let regex = args.regex.as_str();
@@ -1587,12 +1777,11 @@ async fn tool_call_grep(args: &GrepArgs) -> ToolCallResult {
         .build();
 
     let mut searcher = Searcher::new();
-    let mut output = String::new();
+    let mut matches: Vec<GrepMatch> = Vec::new();
     let mut errors = Vec::new();
-    let mut match_count = 0;
 
     for entry_result in walker {
-        if match_count >= GREP_MAX_MATCHES {
+        if matches.len() >= GREP_MAX_MATCHES {
             break;
         }
         let entry = match entry_result {
@@ -1604,48 +1793,78 @@ async fn tool_call_grep(args: &GrepArgs) -> ToolCallResult {
         };
         if entry.file_type().is_some_and(|ft| ft.is_file()) {
             let path = entry.path();
-            let mut file_output = String::new();
+            let path_text = path.display().to_string();
             let result = searcher.search_path(
                 &matcher,
                 path,
                 UTF8(|lnum, line| {
                     let line = line.trim_end();
-                    match line.char_indices().nth(GREP_MAX_LINE_CHARS) {
-                        Some((cut, _)) => {
-                            file_output.push_str(&format!("{lnum}:{} [line cut]\n", &line[..cut]))
-                        }
-                        None => file_output.push_str(&format!("{lnum}:{line}\n")),
-                    }
-                    match_count += 1;
-                    Ok(match_count < GREP_MAX_MATCHES)
+                    let (text, cut) = match line.char_indices().nth(GREP_MAX_LINE_CHARS) {
+                        Some((cut, _)) => (line[..cut].to_owned(), true),
+                        None => (line.to_owned(), false),
+                    };
+                    matches.push(GrepMatch {
+                        path: path_text.clone(),
+                        line: lnum,
+                        text,
+                        cut,
+                    });
+                    Ok(matches.len() < GREP_MAX_MATCHES)
                 }),
             );
             if let Err(err) = result {
                 errors.push(format!("{}: {err}", path.display()));
             }
-            if !file_output.is_empty() {
-                output.push_str(&format!("{}\n", path.display()));
-                output.push_str(&format!("{file_output}\n"));
-            }
         }
     }
 
-    if match_count >= GREP_MAX_MATCHES {
+    let truncated = matches.len() >= GREP_MAX_MATCHES;
+    let mut output = String::new();
+    for (index, m) in matches.iter().enumerate() {
+        let new_file = index == 0 || matches[index - 1].path != m.path;
+        if new_file {
+            if index > 0 {
+                output.push('\n');
+            }
+            output.push_str(&format!("{}\n", m.path));
+        }
+        let mark = if m.cut { " [line cut]" } else { "" };
+        output.push_str(&format!("{}:{}{mark}\n", m.line, m.text));
+    }
+    if !matches.is_empty() {
+        output.push('\n');
+    }
+    if truncated {
         output.push_str(&format!(
             "[Search stopped after {GREP_MAX_MATCHES} matches. Refine the regex or the glob.]\n"
         ));
     }
     if !errors.is_empty() {
         output.push_str("Errors:\n");
-        for err in errors {
+        for err in &errors {
             output.push_str(&format!("{err}\n"));
         }
     }
 
-    Ok(output)
+    Ok(ToolOutput {
+        text: output,
+        data: Some(json!({
+            "matches": matches.iter().map(|m| json!({
+                "path": m.path,
+                "line": m.line,
+                "text": m.text,
+                "cut": m.cut,
+            })).collect::<Vec<_>>(),
+            "match_count": matches.len(),
+            "truncated": truncated,
+            "errors": errors,
+        })),
+    })
 }
 
-async fn tool_call_edit_file(root_dir: &Path, args: &EditFileArgs) -> ToolCallResult {
+/// The structured result of `edit_file`: the path and the block count the
+/// text reports. All-or-nothing: any failed precondition returns `Err`.
+async fn edit_file_output(root_dir: &Path, args: &EditFileArgs) -> Result<ToolOutput, String> {
     let path = Path::new(&args.path);
     ensure_inside_root(root_dir, path).await?;
 
@@ -1709,11 +1928,17 @@ async fn tool_call_edit_file(root_dir: &Path, args: &EditFileArgs) -> ToolCallRe
             path.to_string_lossy()
         )
     })?;
-    Ok(format!(
-        "Successfully replaced {} block(s) in {}",
-        edits.len(),
-        path.to_string_lossy()
-    ))
+    Ok(ToolOutput {
+        text: format!(
+            "Successfully replaced {} block(s) in {}",
+            edits.len(),
+            path.to_string_lossy()
+        ),
+        data: Some(json!({
+            "path": args.path,
+            "blocks_replaced": edits.len(),
+        })),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1736,7 +1961,7 @@ pub mod test_support {
 
     pub use super::{
         BashArgs, NO_BASH, ReadFileArgs, WriteFileArgs, bash_program, check_advertised_schema,
-        is_executable, keep_tail, resolve_bash,
+        is_executable, keep_tail, output_shape_line, resolve_bash,
     };
 
     /// A gate whose answers come from `answers`, in order, with no terminal

@@ -3,10 +3,12 @@
 //! prints or returns reaches the model.
 //!
 //! Nested calls flow through `handle_tool_call` unchanged: schema validation,
-//! policy refusal and the approval gate apply as to direct calls. `bash` and
-//! `codemode` are bound but refused. See CODEMODE_V1_PLAN.md for the v1 gaps:
-//! no crash isolation, soft memory limit, sequential settling, string-only
-//! tool results.
+//! policy refusal and the approval gate apply as to direct calls. `bash` is
+//! callable under the read-write policy (the approval gate serializes its
+//! questions and the script previews its static commands); `codemode` itself
+//! is bound but refused. See CODEMODE_V2_PLAN.md for the v2 changes: tools
+//! return structured data to scripts, and the remaining v1 gaps: no crash
+//! isolation, soft memory limit, sequential settling.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -48,7 +50,7 @@ use crate::tools::TOOL_GREP;
 use crate::tools::TOOL_LIST_DIR;
 use crate::tools::TOOL_READ_FILE;
 use crate::tools::TOOL_WRITE_FILE;
-use crate::tools::ToolCallResult;
+use crate::tools::ToolOutput;
 use crate::tools::ToolPolicy;
 use crate::tools::handle_tool_call;
 
@@ -81,10 +83,6 @@ const MAX_JSON_DEPTH: usize = 64;
 /// The most tool calls the failure summary lists by name.
 const MAX_SUMMARY_CALLS: usize = 20;
 
-/// The refusal for a nested `bash` call: the model must call `bash` directly.
-const NO_NESTED_BASH: &str =
-    "bash is not available inside a codemode script. Call the bash tool directly.";
-
 /// The refusal for a nested `bash` call in a read-only session.
 const NO_BASH_READ_ONLY: &str =
     "bash is not available inside a codemode script or in a read-only session.";
@@ -93,12 +91,63 @@ const NO_BASH_READ_ONLY: &str =
 const NO_NESTED_CODEMODE: &str =
     "codemode cannot call itself from inside a script. Write one script that does the work.";
 
+/// The static `bash("...")` commands of a script, in source order. A scan of
+/// the source, not a Python parse: commands built at runtime are simply not
+/// previewed, and the approval gate still checks them at dispatch. The
+/// preview is UX; the gate is enforcement.
+pub fn preview_bash_commands(script: &str) -> Vec<String> {
+    let mut commands = Vec::new();
+    let mut rest = script;
+    while let Some(start) = rest.find("bash(") {
+        rest = &rest[start + "bash(".len()..];
+        let rest = rest.trim_start();
+        let Some(quote) = rest.chars().next() else {
+            break;
+        };
+        if quote != '"' && quote != '\'' {
+            continue;
+        }
+        // The literal runs to the matching unescaped quote; anything else
+        // (a variable, an f-string) is not a static command.
+        let mut body = String::new();
+        let mut iter = rest.char_indices();
+        iter.next();
+        let mut closed = false;
+        for (index, c) in iter.by_ref() {
+            match c {
+                '\\' => {
+                    body.push_str(&rest[index..index + 2.min(rest.len() - index)]);
+                }
+                c if c == quote => {
+                    closed = true;
+                    break;
+                }
+                _ => {
+                    body.push(c);
+                }
+            }
+        }
+        if closed {
+            // The escapes stay as written: the preview shows the command the
+            // model wrote, not its unescaped form.
+            commands.push(body);
+        }
+    }
+    commands
+}
+
 /// What a bound host function does when the script calls it.
 enum HostTarget {
     /// Dispatch to this tool through `handle_tool_call`.
     Tool(&'static str),
     /// Refuse with this message, without dispatching.
     Refuse(&'static str),
+}
+
+/// One pending nested call: a settled value, or the error text to raise.
+struct PendingCall {
+    output: Option<ToolOutput>,
+    error: Option<String>,
 }
 
 /// One host function bound into the script, with its parameter names.
@@ -140,11 +189,11 @@ fn host_functions(policy: ToolPolicy) -> Vec<HostFn> {
         },
         HostFn {
             name: TOOL_BASH,
-            params: &[],
-            target: HostTarget::Refuse(match policy {
-                ToolPolicy::ReadWrite => NO_NESTED_BASH,
-                ToolPolicy::ReadOnly => NO_BASH_READ_ONLY,
-            }),
+            params: &["command", "timeout"],
+            target: match policy {
+                ToolPolicy::ReadWrite => HostTarget::Tool(TOOL_BASH),
+                ToolPolicy::ReadOnly => HostTarget::Refuse(NO_BASH_READ_ONLY),
+            },
         },
         HostFn {
             name: TOOL_CODEMODE,
@@ -188,8 +237,10 @@ struct Dispatch<'a> {
 struct RunState {
     /// One entry per dispatched nested call, for the failure summary.
     calls: Vec<String>,
-    /// Calls answered with `resume_pending`, keyed by `call_id`.
-    pending: HashMap<u32, ToolCallResult>,
+    /// Calls answered with `resume_pending`, keyed by `call_id`. An entry
+    /// with `data: None` and no shape is the error text: the settle path
+    /// raises it as a catchable exception.
+    pending: HashMap<u32, PendingCall>,
     /// Suspensions serviced so far, against `RunLimits::max_suspensions`.
     suspensions: usize,
     /// Everything the script printed.
@@ -246,7 +297,7 @@ pub async fn run(
     root_dir: &Path,
     gate: &ApprovalGate,
     limits: &RunLimits,
-) -> ToolCallResult {
+) -> Result<ToolOutput, String> {
     let functions = host_functions(policy);
     let input_names: Vec<String> = functions
         .iter()
@@ -320,7 +371,10 @@ pub async fn run(
     };
 
     match outcome {
-        Ok(value) => Ok(shape_success(&value, &state, started.elapsed())),
+        Ok(value) => Ok(ToolOutput {
+            text: shape_success(&value, &state, started.elapsed()),
+            data: None,
+        }),
         Err(err) => Err(shape_failure(err, &state)),
     }
 }
@@ -394,11 +448,11 @@ async fn drive(
                     .pending_call_ids()
                     .iter()
                     .map(|call_id| {
-                        let result = state
-                            .pending
-                            .remove(call_id)
-                            .unwrap_or_else(|| Err("internal: pending call lost".to_owned()));
-                        (*call_id, to_ext_function_result(result))
+                        let pending = state.pending.remove(call_id).unwrap_or(PendingCall {
+                            output: None,
+                            error: Some("internal: pending call lost".to_owned()),
+                        });
+                        (*call_id, to_ext_function_result(pending))
                     })
                     .collect();
                 match waiting.resume(results, state.writer()) {
@@ -480,17 +534,22 @@ async fn drive_function_call(
 fn answer(
     call: FunctionCall,
     state: &mut RunState,
-    result: ToolCallResult,
+    result: Result<ToolOutput, String>,
 ) -> Result<RunProgress, MontyException> {
     if call.allow_eager_await {
-        return call.resume_eager(
-            result
-                .map(MontyObject::string)
-                .map_err(|err| MontyException::new(ExcType::RuntimeError, Some(err))),
-            state.writer(),
-        );
+        return call.resume_eager(to_py_result(result), state.writer());
     }
-    state.pending.insert(call.call_id, result);
+    let pending = match result {
+        Ok(output) => PendingCall {
+            output: Some(output),
+            error: None,
+        },
+        Err(err) => PendingCall {
+            output: None,
+            error: Some(err),
+        },
+    };
+    state.pending.insert(call.call_id, pending);
     call.resume_pending(state.writer())
 }
 
@@ -503,7 +562,13 @@ fn answer_exception(
     if call.allow_eager_await {
         return call.resume_eager(Err(exc), state.writer());
     }
-    state.pending.insert(call.call_id, Err(exc.to_string()));
+    state.pending.insert(
+        call.call_id,
+        PendingCall {
+            output: None,
+            error: Some(exc.to_string()),
+        },
+    );
     call.resume_pending(state.writer())
 }
 
@@ -527,14 +592,34 @@ fn abort(outcome: Result<RunProgress, MontyException>, exc: &MontyException) -> 
     }
 }
 
-/// A tool result as the sandbox sees it: a string, or a catchable exception.
-fn to_ext_function_result(result: ToolCallResult) -> ExtFunctionResult {
-    match result {
-        Ok(text) => ExtFunctionResult::Return(MontyObject::string(text)),
-        Err(text) => {
-            ExtFunctionResult::Error(MontyException::new(ExcType::RuntimeError, Some(text)))
-        }
+/// A settled pending call as the sandbox sees it: the structured value when
+/// the tool declares one, else the text; an error entry is a catchable
+/// exception.
+fn to_ext_function_result(pending: PendingCall) -> ExtFunctionResult {
+    if let Some(err) = pending.error {
+        return ExtFunctionResult::Error(MontyException::new(ExcType::RuntimeError, Some(err)));
     }
+    match pending.output {
+        Some(output) => match output.data {
+            Some(value) => ExtFunctionResult::Return(value_to_monty(&value, 0)),
+            None => ExtFunctionResult::Return(MontyObject::string(output.text)),
+        },
+        None => ExtFunctionResult::Error(MontyException::new(
+            ExcType::RuntimeError,
+            Some("internal: pending call lost".to_owned()),
+        )),
+    }
+}
+
+/// A settled tool result as the sandbox sees it: a value, or a catchable
+/// exception carrying the error text.
+fn to_py_result(result: Result<ToolOutput, String>) -> Result<MontyObject, MontyException> {
+    result
+        .map(|output| match output.data {
+            Some(value) => value_to_monty(&value, 0),
+            None => MontyObject::string(output.text),
+        })
+        .map_err(|err| MontyException::new(ExcType::RuntimeError, Some(err)))
 }
 
 /// The number of arguments of the JSON the tool will receive.
@@ -618,6 +703,43 @@ fn to_json(value: &ObjectRef<'_>, depth: usize) -> Value {
         return Value::Object(map);
     }
     Value::String(value.py_repr())
+}
+
+/// One JSON value as the sandbox sees it: the native Python shape of the
+/// tool's structured result. Past `MAX_JSON_DEPTH` the value renders as its
+/// JSON text, a string the script can parse.
+fn value_to_monty(value: &Value, depth: usize) -> MontyObject {
+    if depth > MAX_JSON_DEPTH {
+        return MontyObject::string(value.to_string());
+    }
+    match value {
+        Value::Null => MontyObject::none(),
+        Value::Bool(flag) => MontyObject::bool(*flag),
+        Value::Number(number) => match number.as_i64() {
+            Some(int) => MontyObject::int(int),
+            None => number.as_f64().map_or_else(
+                || MontyObject::string(number.to_string()),
+                MontyObject::float,
+            ),
+        },
+        Value::String(text) => MontyObject::string(text.clone()),
+        Value::Array(items) => MontyObject::list(
+            items
+                .iter()
+                .map(|item| value_to_monty(item, depth + 1))
+                .collect::<Vec<_>>(),
+        ),
+        Value::Object(map) => MontyObject::dict(
+            map.iter()
+                .map(|(key, item)| {
+                    (
+                        MontyObject::string(key.clone()),
+                        value_to_monty(item, depth + 1),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ),
+    }
 }
 
 /// Rewrite `edit_file`'s `edits` from `(oldText, newText)` tuples into the
