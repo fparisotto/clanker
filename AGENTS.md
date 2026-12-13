@@ -18,6 +18,7 @@
 - No `unwrap()` or `expect()` outside tests, build scripts, and `main`. Return `Result` and propagate with `?`.
 - Do not silence a compiler or clippy diagnostic to avoid the fix. If an `#[allow(...)]` is genuinely necessary, scope it to the smallest item.
 - Inline single-line helpers that have only one call site.
+- Keep comments sparse and short. Document public interfaces and subtle nuances only; no commentary that narrates changes or tracks history.
 - Read the crate source or `cargo doc` for external API types; do not guess.
 - All `use` statements at the top of the module. No `use` inside function bodies.
 - Never remove or downgrade code to fix compile errors from outdated deps; upgrade the dep instead.
@@ -43,7 +44,7 @@
 
 ## Dependency Security
 
-- Treat `Cargo.toml` and `Cargo.lock` changes as reviewed code. Direct external deps stay pinned to exact versions.
+- Treat `Cargo.toml` and `Cargo.lock` changes as reviewed code.
 - Before you add a dep, check whether the standard library or an existing dep supplies the function.
 - When you update a dep that parses untrusted input (HTTP, TLS, serialization, compression) or the async runtime, you MUST read its changelog for the target version and evaluate the effect on this crate before you apply the update.
 - A new dep with a `build.rs` or a proc macro runs code at build time. It requires explicit review; never add one silently.
