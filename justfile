@@ -1,4 +1,5 @@
-port := "8100"
+llamacpp_host := env("LLAMACPP_HOST", "localhost")
+llamacpp_port := env("LLAMACPP_PORT", "8100")
 mitm_port := "8101"
 hf := "https://huggingface.co"
 # Model weights, one directory per engine.
@@ -79,7 +80,7 @@ fetch url dest sha mark="":
 
 # Chat with the running server. Example: just chat --show-reasoning
 chat *args:
-  cargo run -- --provider-url http://127.0.0.1:{{port}} {{args}} chat
+  cargo run -- --provider-url http://{{llamacpp_host}}:{{llamacpp_port}} {{args}} chat
 
 # Run chat through mitmweb in reverse mode. Example: just chat-mitm --show-reasoning
 chat-mitm *args:
@@ -98,7 +99,7 @@ chat-mitm *args:
   flows="$state/$stamp.mitm"
   # setsid keeps Ctrl-C in the chat away from mitmweb.
   PYTHONUNBUFFERED=1 setsid "$mitmweb" \
-    --mode "reverse:http://127.0.0.1:{{port}}@127.0.0.1:{{mitm_port}}" \
+    --mode "reverse:http://{{llamacpp_host}}:{{llamacpp_port}}@127.0.0.1:{{mitm_port}}" \
     --save-stream-file "$flows" >"$log" 2>&1 &
   mitm_pid=$!
   trap 'kill -INT "$mitm_pid" 2>/dev/null || true' EXIT
