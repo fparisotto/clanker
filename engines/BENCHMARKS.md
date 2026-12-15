@@ -1,9 +1,9 @@
 # Engine benchmarks
 
-Measured on 2026-11-24, 2026-11-25, 2026-11-29, 2026-12-03, 2026-12-04, 2026-12-06 and 2026-12-12: RX 9070 XT 16 GB (gfx1201), Ryzen 9
-9950X, 64 GB RAM, with the display on the RX 9070 XT. Each row names its engine version. The rows
-with a recipe use the versions that the compose files pin: Strata 0.2.29 and radiance 2.9.0. The
-llama.cpp recipes pin build 13024; their rows were measured on build 12949. The raw results are in `~/.local/state/clanker-bench/*.jsonl`. No amdgpu reset or fault
+Measured on 2026-11-24, 2026-11-25, 2026-11-29, 2026-12-03, 2026-12-04, 2026-12-06, 2026-12-12 and
+2026-12-15: RX 9070 XT 16 GB (gfx1201), Ryzen 9 9950X, 64 GB RAM, with the display on the RX 9070 XT. Each row names its engine version. The rows
+with a recipe use the versions that the compose files pin: Strata 0.2.31, radiance 2.9.0 and llama.cpp build
+13326. The raw results are in `~/.local/state/clanker-bench/*.jsonl`. No amdgpu reset or fault
 in the kernel log during any run. When a container stops, amdgpu logs some `Freeing queue vital
 buffer ..., queue evicted` lines: they come from the release of the GPU queues.
 
@@ -15,8 +15,9 @@ have the method and the details.
 
 | Engine | Model | Quant (size) | Prefill, long prompt | Decode, long prompt | Decode, short prompts | Context | Notes |
 |---|---|---|---|---|---|---|---|
-| Strata 0.2.29, ROCm | Swift 1.5 (Qwen3.8-Flash-Next fine-tune, MoE) | IQ3_XXS (76 GB) | 3,582 tok/s | 84 tok/s | 83 to 102 tok/s | 131K | `serve-strata-swift`; experts in RAM, 15 CPU workers; MTP drafter; 1 GiB of VRAM kept free |
-| radiance 2.9.0, ROCm | Qwen4-35B-A3B, MoE | IQ4R-V4 (40.52 GiB, 19.07 GiB of it the n-gram table) | 9,093 tok/s | 170 to 182 tok/s | 186 to 229 tok/s | 262K | `serve-radiance-qwen4`; DFlash2 drafter (3 tokens); experts in VRAM and in a 12.95 GiB pinned host pool; n-gram table read from disk |
+| Strata 0.2.31, ROCm | Swift 1.5 (Qwen3.8-Flash-Next fine-tune, MoE) | IQ3_XXS (76 GB) | 3,379 tok/s | 82 tok/s | 84 to 98 tok/s | 131K | `serve-strata-swift`; experts in RAM, 15 CPU workers; MTP drafter; 1 GiB of VRAM kept free |
+| radiance 2.9.0, ROCm | Swift Qwen4-35B-A3B (Qwen4-35B-A3B fine-tune, MoE) | IQ4R-V4 (39.85 GiB, 19.07 GiB of it the n-gram table) | 9,142 tok/s | 211 tok/s | 216 to 242 tok/s | 262K | `serve-radiance-swiftqwen4`; `reasoning-effort: xhigh`; DFlash2 drafter (3 tokens); experts in VRAM and in a 12.95 GiB pinned host pool; n-gram table read from disk |
+| radiance 2.9.0, ROCm | Qwen4-35B-A3B, MoE | IQ4R-V4 (40.52 GiB, 19.07 GiB of it the n-gram table) | 8,974 tok/s | 170 to 184 tok/s | 186 to 229 tok/s | 262K | recipe removed; DFlash2 drafter (3 tokens); experts in VRAM and in a 12.95 GiB pinned host pool; n-gram table read from disk |
 | Strata 0.2.28, ROCm | Qwen4-35B-A3B, MoE | UD-IQ3_XXS (17.21 GB) + n-gram table (11.52 GB) | 3,662 tok/s | 88 tok/s | 112 to 125 tok/s | 131K | recipe removed; strata-q4-lite engine; 10.18 GiB expert cache in VRAM, the rest in RAM; MTP drafter; 1 GiB of VRAM kept free |
 | Strata 0.2.21, ROCm | Qwen3.8-Flash-Next | IQ3_XXS (76 GB) | 3,121 tok/s | 87 tok/s | 90 to 104 tok/s | 131K | no recipe |
 | radiance 2.6.0, ROCm | Qwen3.8-27B, dense | IQ3R-S-V4 (13.2 GB) | 2,664 tok/s | 104 tok/s | 100 to 117 tok/s | 46K | recipe removed; DFlash2 drafter |
@@ -34,7 +35,7 @@ have the method and the details.
 | llama.cpp 12679, Vulkan | Inkling-2-Mini | UD-Q4_K_XL (17.6 GB) | 263 tok/s | 19 tok/s | 19 to 21 tok/s | 131K | experts of 8 layers on the CPU |
 | llama.cpp 12949, Vulkan | Ternary Bonsai 2.5 27B (Qwen3.8-27B, ternary), dense | Q2_0 + MTP head (7.9 GB) | 1,080 tok/s | 77 tok/s | 75 to 91 tok/s | 170K | recipe removed; `-fitt 1024`, all on the GPU |
 | llama.cpp v1.1.1, Vulkan | Qwen4-35B-A3B, MoE | UD-IQ3_XXS + MTP head (17.21 GB) + n-gram table (11.52 GB) | 1,320 tok/s | 50 tok/s | 47 to 54 tok/s | 131K | recipe removed; `-fitt 1024 -ub 2048` moves experts to the CPU; n-gram table in RAM; MTP drafter |
-| llama.cpp 12949, Vulkan | Swift 1.5 27B (Qwen3.8-27B fine-tune), dense | GSQ-RCO IQ3_S + MTP head (12.12 GB) | 834 tok/s | 56 tok/s | 64 to 66 tok/s | 116K | `serve-llama-swift27b`; `-fitt 1024`; MTP drafter |
+| llama.cpp 13326, Vulkan | Swift 1.5 27B (Qwen3.8-27B fine-tune), dense | GSQ-RCO IQ3_S + MTP head (12.12 GB) | 977 tok/s | 60 tok/s | 60 to 68 tok/s | 100K | `serve-llama-swift27b`; `-fitt 1024`; MTP drafter |
 | llama.cpp 12949, Vulkan | DaisyRose 27B, dense | IQ3_XXS (12.2 GB) | 841 tok/s | 56 tok/s | 61 to 69 tok/s | 149K | recipe removed; `-fitt 1024`; MTP drafter |
 | llama.cpp 12359 (Nix), Vulkan | DaisyRose 27B, dense | IQ3_XXS | 790 tok/s | 49 tok/s | 55 to 61 tok/s | 119K | |
 | llama.cpp 12679, ROCm | DaisyRose 27B, dense | IQ3_XXS | 999 tok/s | 38 tok/s | 48 to 57 tok/s | 107K | `-fitt 2048` |
@@ -374,7 +375,7 @@ amount. Medians of 3 runs, 2026-12-04, one after the other:
 
 ### Qwen4-35B-A3B on radiance
 
-`serve-radiance-qwen4`: radiance 2.6.0, the radiance author's IQ3R-V4 build
+`serve-radiance-qwen4` (removed): radiance 2.6.0, the radiance author's IQ3R-V4 build
 (`StillDeadcode/qwen4-35b-a3b-iqr-v4`), with RadixArk's DFlash2 drafter at the model card's depth
 of 3 tokens. Medians of 3 runs, 2026-12-06:
 
@@ -412,6 +413,62 @@ of 3 tokens. Medians of 3 runs, 2026-12-06:
   more slowly (1,129 to 1,978 against 1,858 to 2,758 tok/s), which adds about 0.02 s to the first
   token. The answer checks (code, a sum, the secret word in a 203,737-token prompt) passed. Result:
   `20261206-193435-radiance-qwen4-iq4r-2.6.0-256k.jsonl`.
+
+### Swift Qwen4-35B-A3B on radiance 2.9.0
+
+UkisAI's Swift fine-tune of Qwen4-35B-A3B: 54% fewer thinking tokens (median on Terminal-Bench
+2.1) and higher scores than the base model (Terminal-Bench 2.1 +7.0, LiveCodeBench +7.1, AIME 2026
++1.3, DeepSWE 1.1 +1.2 points), at `reasoning_effort: xhigh`, its training setting. davetha's
+radiance build uses the recipe of the stock IQ4R-V4 file and RadixArk's DFlash2 drafter, which was
+trained on the base model. Against its own BF16 weights: mean KL 0.031, 93.6% same top token (the
+stock IQ4R-V4 file 0.033 and 93.5% with the same method).
+
+On 2026-12-15 the radiance author replaced the drafter of the stock files with
+`incoai/Qwen4-35B-A3B-DFlash2`, RadixArk's drafter fine-tuned on long-context data (files
+`*-df2-1215.rad`). The three builds, one after the other, the same 256K settings, medians of 3
+runs:
+
+| Build | Prefill, long prompt (TTFT) | Decode, long prompt (min-max) | Decode, short prompts | Drafter acceptance, long prompt |
+|---|---|---|---|---|
+| Qwen 4 IQ4R-V4, RadixArk drafter | 8,860 tok/s (4.08 s) | 180.1 (153.6-226.9) tok/s | 198 to 221 tok/s | 46 to 69% |
+| Qwen 4 IQ4R-V4 `-1215`, incoai drafter | 8,974 tok/s (4.03 s) | 183.7 (175.8-240.3) tok/s | 209 to 225 tok/s | 48 to 81% |
+| Swift Qwen 4 IQ4R-V4, RadixArk drafter, `xhigh` | 9,142 tok/s (3.95 s) | 210.6 (184.2-215.6) tok/s | 216 to 242 tok/s | 53 to 59% |
+
+- The incoai drafter gives no clear gain on these prompts.
+- Swift decodes 15% faster on the long prompt and 5 to 10% faster on the short prompts.
+- The recipe `serve-radiance-swiftqwen4` serves Swift with `reasoning-effort: xhigh`; a request
+  that names an effort keeps it. Without the setting, radiance renders Qwen4's template at `high`.
+- Answer checks, `xhigh`: a correct sum, a correct Python function, a correct tool call, and the
+  secret word found at the start of a 150,053-token prompt. Thinking stayed short (30 to 511
+  characters).
+- Start to `/health`: 45 s. No amdgpu reset or fault.
+- Results: `20261215-120331-radiance-qwen4-iq4r-2.9.0-old-1215day.jsonl`,
+  `20261215-120531-radiance-qwen4-iq4r-1215-2.9.0.jsonl` and
+  `20261215-120728-radiance-swiftqwen4-iq4r-2.9.0.jsonl`.
+
+### Strata 0.2.31 and llama.cpp build 13326
+
+Strata 0.2.31's `rocm-gfx120x` image carries the same Qwen engine, 0.1.73, as 0.2.29; the Swift file
+pins are the same. llama.cpp build 13326 brings 302 commits after 13024, many of them Vulkan fixes.
+Medians of 3 runs, 2026-12-15, with 1.2 to 1.6 GiB of VRAM held by the desktop at the start:
+
+| Setup | Prefill, long prompt (TTFT) | Decode, long prompt (min-max) | Decode, short prompts | Context |
+|---|---|---|---|---|
+| Swift 1.5, Strata 0.2.29 (2026-12-12) | 3,582 tok/s (10.1 s) | 84.4 tok/s | 83 to 102 tok/s | 131K |
+| Swift 1.5, Strata 0.2.31 | 3,379 tok/s (10.7 s) | 81.9 (78.9-88.8) tok/s | 84 to 98 tok/s | 131K |
+| Swift 1.5 27B, llama.cpp 12949 (2026-12-03) | 834 tok/s (43.4 s) | 56.3 tok/s | 64 to 66 tok/s | 116,480 |
+| Swift 1.5 27B, llama.cpp 13326 | 977 tok/s (37.0 s) | 59.8 (57.1-60.3) tok/s | 60 to 68 tok/s | 100,352 |
+
+- Strata: equal to 0.2.29 within the spread of the runs. A first run during an 86 GB download
+  measured 3,196 tok/s and 74 tok/s: Swift keeps its experts in RAM and computes them on the CPU, so
+  other disk and CPU load slows it down.
+- llama.cpp: 17% more prefill and 6% more decode on the long prompt. `-fitt 1024` gave 16K fewer
+  tokens of context, because the desktop held 0.4 GiB more VRAM at the start.
+- After a radiance server stops, its port 8100 keeps TIME-WAIT sockets for about 60 s. A Strata or
+  llama.cpp container started in that window fails with `unable to upgrade to tcp, received 500`
+  (rootlessport: `bind: address already in use`).
+- Start to `/health`: 103 s for Strata, 30 s for llama.cpp. No amdgpu reset or fault.
+- Results: `20261215-121157-strata-swift-0.2.31-b.jsonl` and `20261215-114142-llama-swift27b-13326.jsonl`.
 
 ### radiance 2.9.0
 

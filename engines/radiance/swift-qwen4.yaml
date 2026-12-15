@@ -1,0 +1,44 @@
+# radiance server configuration for Swift Qwen4-35B-A3B, mounted read-only at
+# /etc/radiance/swift-qwen4.yaml by compose.yaml (service swift-qwen4).
+#
+# Without an API key, radiance answers loopback callers only.
+server:
+  host: 127.0.0.1
+  port: 8100
+memory:
+  # The display is on this card: leave room for the desktop.
+  gpu-headroom-mib: 1024
+models:
+  # Swift Qwen4-35B-A3B IQ4R-V4 (39.85 GiB file): UkisAI's fine-tune of Qwen4-35B-A3B, which
+  # thinks about half as long, in a community conversion (davetha) with the recipe of the
+  # radiance author's Qwen4 IQ4R-V4 file: IQR-V4 experts, RadixArk's DFlash2 drafter (trained on
+  # the base model) and the vision tower. Against Swift BF16: mean KL 0.031, top-1 agreement 93.6%
+  # (its model card; the stock IQ4R-V4 file scores 0.033 with the same method). The file holds the
+  # 19.07 GiB n-gram table, which is read from disk.
+  swift-qwen4-35b-a3b:
+    model: /models/swift-qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1
+    max-num-seqs: 1
+    # 256K tokens: 2.81 GiB of int8 KV cache in VRAM, taken from the experts; the speed equals 128K
+    # within the spread of the runs (BENCHMARKS.md).
+    max-model-len: 262144
+    kv-cache-dtype: i8
+    ngram-placement: disk
+    # The model card's value; each slot holds a checkpoint of the linear-attention state in pinned
+    # host memory.
+    checkpoint-slots: 32
+    # About 21 GiB of weights for the GPU: the most used experts stay in VRAM, the others in a
+    # pinned host pool.
+    placement: expert_tiered
+    host-pool-mib: 12288
+    # Text only: no vision tower in VRAM and no media buffers. Image inputs are refused.
+    mm-max-patches: 0
+    # The drafter's model card depth.
+    num-speculative-tokens: 3
+    # UkisAI trained and measured Swift at this effort; a request that names an effort keeps it.
+    reasoning-effort: xhigh
+    # UkisAI's sampling.
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    min-p: 0.0

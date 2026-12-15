@@ -1,7 +1,7 @@
 # radiance on the RX 9070 XT, under rootless podman (`podman compose`).
-# Recipes in ../../justfile drive it: serve-radiance-swiftinkling, serve-radiance-qwen4; their setup
-# recipes download the model and validate its config. Each model's settings (drafter, KV type,
-# context, placement) are in its config file.
+# Recipes in ../../justfile drive it: serve-radiance-swiftinkling, serve-radiance-swiftqwen4; their
+# setup recipes download the model and validate its config. Each model's settings (drafter, KV
+# type, context, placement) are in its config file.
 name: clanker-radiance
 
 x-radiance: &radiance
@@ -45,13 +45,13 @@ services:
       - ./swift-inkling.yaml:/etc/radiance/inkling.yaml:ro
     command: --config /etc/radiance/inkling.yaml
 
-  # Qwen4-35B-A3B IQ4R-V4: the most used experts in VRAM, the others in a pinned host pool.
-  qwen4:
+  # Swift Qwen4-35B-A3B IQ4R-V4: the most used experts in VRAM, the others in a pinned host pool.
+  swift-qwen4:
     <<: *radiance
-    container_name: clanker-radiance-qwen4
+    container_name: clanker-radiance-swiftqwen4
     ulimits:
       memlock: { soft: -1, hard: -1 }
     volumes:
       - ${CLANKER_STORAGE:?run through the justfile}/radiance/models:/models:ro
-      - ./qwen4.yaml:/etc/radiance/qwen4.yaml:ro
-    command: --config /etc/radiance/qwen4.yaml
+      - ./swift-qwen4.yaml:/etc/radiance/swift-qwen4.yaml:ro
+    command: --config /etc/radiance/swift-qwen4.yaml

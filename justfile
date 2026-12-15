@@ -33,15 +33,15 @@ setup-radiance-swiftinkling: dirs
 serve-radiance-swiftinkling: setup-radiance-swiftinkling
   podman compose -f engines/radiance/compose.yaml run --rm --name clanker-radiance-swiftinkling swift-inkling
 
-# Download Qwen4-35B-A3B IQ4R-V4 for radiance and validate qwen4.yaml.
-setup-radiance-qwen4: dirs
-  @just fetch {{hf}}/StillDeadcode/qwen4-35b-a3b-iqr-v4/resolve/0eb178de4c0a6861f9889d183778761b321fdac6/qwen4-35b-a3b-iq4r-v4-df2.rad \
-    {{radiance_models}}/qwen4-35b-a3b-iq4r-v4-df2.rad 22a77600f3848e6697bef8ca68754bc30a5f8e51a539c4a38ae07a61c35d2c43
-  podman compose -f engines/radiance/compose.yaml run --rm qwen4 --config /etc/radiance/qwen4.yaml --check
+# Download Swift Qwen4-35B-A3B IQ4R-V4 for radiance and validate swift-qwen4.yaml.
+setup-radiance-swiftqwen4: dirs
+  @just fetch {{hf}}/davetha/Swift-Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/resolve/06629a28e64ac6db1e4b08f4d9003699a9c7305c/swift-qwen4-35b-a3b-iq4r-v4-df2.rad \
+    {{radiance_models}}/swift-qwen4-35b-a3b-iq4r-v4-df2.rad e73cc289e663eab4da5800fa7145a9a9dc09377a20db5a029794c2d9ac14a740
+  podman compose -f engines/radiance/compose.yaml run --rm swift-qwen4 --config /etc/radiance/swift-qwen4.yaml --check
 
-# Serve Qwen4-35B-A3B IQ4R-V4 on radiance (ROCm).
-serve-radiance-qwen4: setup-radiance-qwen4
-  podman compose -f engines/radiance/compose.yaml run --rm --name clanker-radiance-qwen4 qwen4
+# Serve Swift Qwen4-35B-A3B IQ4R-V4 on radiance (ROCm).
+serve-radiance-swiftqwen4: setup-radiance-swiftqwen4
+  podman compose -f engines/radiance/compose.yaml run --rm --name clanker-radiance-swiftqwen4 swift-qwen4
 
 # Download Swift 1.5 IQ3_XXS for Strata.
 setup-strata-swift: dirs
