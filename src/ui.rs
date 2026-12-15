@@ -4,8 +4,10 @@
 //! closes, or when the user presses Ctrl-C.
 
 use std::io::{self, IsTerminal, Write};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use termimad::MadSkin;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::oneshot;
@@ -29,6 +31,11 @@ const CYAN: &str = "36";
 const BOLD_MAGENTA: &str = "1;35";
 
 const MAX_TITLE_CHARS: usize = 100;
+
+/// Minimum interval between two repaints of a streaming message: tokens
+/// arrive far faster than a human reads, and every repaint re-renders the
+/// whole message.
+const MESSAGE_THROTTLE: Duration = Duration::from_millis(100);
 
 /// Render settings shared by every line the UI produces.
 #[derive(Debug, Clone, Copy)]
@@ -436,9 +443,9 @@ enum Block {
     Tool,
 }
 
-struct Renderer<'a> {
+struct Renderer<'a, W: Write> {
     ui: Ui,
-    out: io::Stdout,
+    out: &'a mut W,
     term: &'a mut Terminal,
     interrupt: Interrupt,
     block: Block,
@@ -447,9 +454,19 @@ struct Renderer<'a> {
     last: Option<LastCall>,
     /// Set when Ctrl-C answered an approval question: the turn is over.
     interrupted: bool,
+    /// Markdown rendering of message tokens, `None` when colors are off: the
+    /// verbatim passthrough then applies, so pipes and `NO_COLOR` keep the
+    /// raw source.
+    skin: Option<MadSkin>,
+    /// The message tokens buffered since the last flush, rendered as markdown
+    /// on every repaint. Empty when the skin is `None`: nothing is buffered
+    /// on the passthrough path.
+    message: String,
+    view: MessageView,
+    last_draw: Instant,
 }
 
-impl Renderer<'_> {
+impl<W: Write> Renderer<'_, W> {
     fn write(&mut self, text: &str) -> io::Result<()> {
         if let Some(last) = text.chars().last() {
             self.at_line_start = last == '\n';
@@ -478,6 +495,9 @@ impl Renderer<'_> {
         if self.block == block {
             return Ok(());
         }
+        // Leaving a message block: the final rendering replaces the throttled
+        // ones and stays in the transcript.
+        self.flush_message()?;
         if !self.at_line_start {
             self.write("\n")?;
         }
@@ -488,11 +508,48 @@ impl Renderer<'_> {
         Ok(())
     }
 
+    /// Repaint the buffered message as markdown, at most every
+    /// [`MESSAGE_THROTTLE`]. The cursor ends at the column-0 line below the
+    /// rendered block: the rendering's last character is a newline.
+    fn draw_message(&mut self) -> io::Result<()> {
+        self.last_draw = Instant::now();
+        let Some(skin) = &self.skin else {
+            return Ok(());
+        };
+        if self.message.is_empty() {
+            return Ok(());
+        }
+        let rendered = skin
+            .text(&self.message, Some(terminal_width(self.term)))
+            .to_string();
+        self.view.draw(self.out, &rendered)?;
+        self.at_line_start = true;
+        Ok(())
+    }
+
+    /// The final draw of the message buffer at a flush point: block change,
+    /// approval question, interrupt, turn end. The buffer and the region
+    /// tracker reset: the rendered block belongs to the transcript now, and
+    /// the next message starts a fresh region.
+    fn flush_message(&mut self) -> io::Result<()> {
+        self.draw_message()?;
+        self.message.clear();
+        self.view.reset();
+        Ok(())
+    }
+
     async fn handle(&mut self, output: Output) -> anyhow::Result<()> {
         match output {
             Output::MessageToken(text) => {
                 self.begin(Block::Message)?;
-                self.write(&text)?;
+                if self.skin.is_none() {
+                    self.write(&text)?;
+                } else {
+                    self.message.push_str(&text);
+                    if self.last_draw.elapsed() >= MESSAGE_THROTTLE {
+                        self.draw_message()?;
+                    }
+                }
             }
             Output::ReasoningToken(text) if self.ui.show_reasoning => {
                 self.begin(Block::Reasoning)?;
@@ -571,6 +628,9 @@ impl Renderer<'_> {
         reply: oneshot::Sender<Decision>,
     ) -> anyhow::Result<()> {
         self.clear_wait()?;
+        // A message may still be buffered when the question arrives: flush it
+        // so the question does not land inside the message region.
+        self.flush_message()?;
         if self.block == Block::None && !self.at_line_start {
             self.write("\n")?;
         }
@@ -841,6 +901,51 @@ impl Default for PromptView {
     }
 }
 
+/// The repaintable region of one message block: the rendered markdown. Every
+/// draw clears the rows of the previous rendering and repaints, so a message
+/// that grows, re-wraps, or renders differently mid-stream (a fence closing)
+/// leaves no stale rows.
+pub struct MessageView {
+    /// Rows the previous rendering occupied, 0 before the first draw or after
+    /// [`MessageView::reset`].
+    rows: usize,
+}
+
+impl MessageView {
+    pub fn new() -> Self {
+        Self { rows: 0 }
+    }
+
+    /// Repaint `rendered` — the termimad rendering of the message, which ends
+    /// with a newline — over the previous rendering.
+    ///
+    /// After a draw the cursor sits at the column-0 line below the region, so
+    /// the repaint moves up by exactly `rows`: never 0, the guard PromptView
+    /// documents does not apply here. Rows are counted from the newlines in
+    /// `rendered`; termimad's hard wrap keeps every line within the width it
+    /// was given, wide characters included, so the count matches the screen.
+    pub fn draw(&mut self, out: &mut impl Write, rendered: &str) -> io::Result<()> {
+        if self.rows > 0 {
+            write!(out, "\x1b[{}A\r\x1b[J", self.rows)?;
+        }
+        out.write_all(rendered.as_bytes())?;
+        self.rows = rendered.lines().count();
+        out.flush()
+    }
+
+    /// Forget the region without repainting: the final rendering of a message
+    /// stays in the transcript, and the next message draws a fresh region.
+    pub fn reset(&mut self) {
+        self.rows = 0;
+    }
+}
+
+impl Default for MessageView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The terminal width in columns: queried fresh, 80 when the input is not a
 /// tty or the query fails. Every draw asks again, so a resize during typing
 /// is picked up by the next repaint instead of wrapping at a stale width.
@@ -932,15 +1037,19 @@ impl TurnEnd {
 ///
 /// An `Output::Approval` event is a question for the user: it is printed, the
 /// answer is read from `term`, the decision goes back to the agent.
-pub async fn render(
+///
+/// Output goes to `out`, not to stdout directly, so tests capture what a turn
+/// prints.
+pub async fn render<W: Write>(
     mut rx: Receiver<Output>,
     ui: Ui,
     term: &mut Terminal,
     mut interrupt: Interrupt,
+    out: &mut W,
 ) -> anyhow::Result<TurnEnd> {
     let mut renderer = Renderer {
         ui,
-        out: io::stdout(),
+        out,
         term,
         interrupt: interrupt.clone(),
         block: Block::None,
@@ -948,6 +1057,10 @@ pub async fn render(
         wait: None,
         last: None,
         interrupted: false,
+        skin: ui.ansi.then(MadSkin::default),
+        message: String::new(),
+        view: MessageView::new(),
+        last_draw: Instant::now(),
     };
     renderer.set_wait("waiting for model")?;
     renderer.out.flush()?;
@@ -978,6 +1091,7 @@ pub async fn render(
             break;
         }
     }
+    renderer.flush_message()?;
     renderer.clear_wait()?;
     if !renderer.at_line_start {
         renderer.write("\n")?;

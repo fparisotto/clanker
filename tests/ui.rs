@@ -5,7 +5,7 @@ use clanker::agent::{CompactionReport, Interrupt, LastCall, Output, TokenLedger,
 use clanker::llamacpp_client::{Timings, Usage};
 use clanker::tools::{ApprovalMode, Decision};
 use clanker::ui::render;
-use clanker::ui::{PromptView, Terminal, Ui, clip};
+use clanker::ui::{MessageView, PromptView, Terminal, Ui, clip};
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::io::Cursor;
@@ -320,7 +320,8 @@ async fn render_one_approval(input: &str) -> Decision {
     drop(tx);
 
     let mut term = Terminal::from_reader(BufReader::new(Cursor::new(input.as_bytes().to_vec())));
-    let turn = render(rx, plain(), &mut term, Interrupt::new())
+    let mut out = Vec::new();
+    let turn = render(rx, plain(), &mut term, Interrupt::new(), &mut out)
         .await
         .expect("render");
     assert!(turn.last().is_none(), "the stream carried no model call");
@@ -435,7 +436,8 @@ async fn test_render_ctrl_c_byte_blocks_the_question() -> anyhow::Result<()> {
     drop(tx);
 
     let mut term = Terminal::from_reader(BufReader::new(Cursor::new(b"\x03".to_vec())));
-    let turn = render(rx, plain(), &mut term, Interrupt::new())
+    let mut out = Vec::new();
+    let turn = render(rx, plain(), &mut term, Interrupt::new(), &mut out)
         .await
         .expect("render");
     assert!(turn.is_interrupted(), "Ctrl-C ends the turn");
@@ -484,7 +486,7 @@ async fn test_render_stops_at_the_interrupt() -> anyhow::Result<()> {
         })
     };
 
-    let turn = render(rx, plain(), &mut term, interrupt).await?;
+    let turn = render(rx, plain(), &mut term, interrupt, &mut Vec::new()).await?;
     assert!(turn.is_interrupted(), "Ctrl-C ends the turn");
     assert!(turn.last().is_none(), "no model call was reported");
     keeper.abort();
@@ -527,7 +529,8 @@ async fn test_interrupt_blocks_a_pending_question() -> anyhow::Result<()> {
         })
     };
 
-    let turn = render(rx, plain(), &mut term, interrupt)
+    let mut out = Vec::new();
+    let turn = render(rx, plain(), &mut term, interrupt, &mut out)
         .await
         .expect("render");
     drop(tx);
@@ -574,4 +577,117 @@ fn test_styled_marker_counts_visible_columns_only() {
         .expect("draw");
     let drawn = String::from_utf8(out).expect("utf8");
     assert_eq!(drawn, format!("P\r\n{marker}abc\r\x1b[2C"));
+}
+
+// ---- markdown rendering of message tokens ----
+
+/// Run one turn from `outputs` with `ui` and return everything it wrote.
+async fn render_outputs(ui: Ui, outputs: Vec<Output>) -> Vec<u8> {
+    let (tx, rx) = mpsc::channel(10);
+    for output in outputs {
+        tx.send(output).await.expect("event");
+    }
+    drop(tx);
+    // A terminal with no input: nothing in a turn reads it unless a question
+    // arrives.
+    let (reader, _no_input) = tokio::io::duplex(16);
+    let mut term = Terminal::from_reader(BufReader::new(reader));
+    let mut out = Vec::new();
+    render(rx, ui, &mut term, Interrupt::new(), &mut out)
+        .await
+        .expect("render");
+    out
+}
+
+fn text(s: &str) -> Output {
+    Output::MessageToken(s.to_owned())
+}
+
+// Colors off: the message passes through verbatim, raw source and all, so a
+// pipe or NO_COLOR keeps the model's markdown source readable.
+#[tokio::test]
+async fn test_message_passthrough_without_ansi() {
+    let out = render_outputs(plain(), vec![text("# Title\n\n**bold**")]).await;
+    let drawn = String::from_utf8(out).expect("utf8");
+    assert!(
+        drawn.contains("# Title\n\n**bold**"),
+        "verbatim source expected, got {drawn:?}"
+    );
+}
+
+// Colors on: the message renders as markdown. The heading marker and the
+// emphasis markers are gone; the text and the bold styling remain. The tokens
+// arrive faster than the repaint throttle, so exactly one draw happens, at the
+// flush when the channel closes.
+#[tokio::test]
+async fn test_message_rendered_with_ansi() {
+    let ui = plain().with_ansi(true);
+    let out = render_outputs(ui, vec![text("# Title\n\nsome **bold** text")]).await;
+    let drawn = String::from_utf8(out).expect("utf8");
+    assert!(drawn.contains("Title"), "heading text: {drawn:?}");
+    assert!(!drawn.contains('#'), "no raw heading marker: {drawn:?}");
+    assert!(!drawn.contains("**"), "no raw emphasis markers: {drawn:?}");
+    assert!(drawn.contains("\x1b[1m"), "bold styled: {drawn:?}");
+}
+
+// A fenced code block renders without its fence markers; the code itself stays.
+#[tokio::test]
+async fn test_message_fenced_code_renders() {
+    let ui = plain().with_ansi(true);
+    let out = render_outputs(ui, vec![text("before\n```rust\nfn main() {}\n```\nafter")]).await;
+    let drawn = String::from_utf8(out).expect("utf8");
+    assert!(!drawn.contains("```"), "no raw fence markers: {drawn:?}");
+    assert!(drawn.contains("fn main()"), "code kept: {drawn:?}");
+}
+
+// A tool call after a message flushes the message first: the full rendered
+// block is in the transcript before the tool line.
+#[tokio::test]
+async fn test_message_flushes_before_a_tool_line() {
+    let ui = plain().with_ansi(true);
+    let out = render_outputs(
+        ui,
+        vec![
+            text("# Title\n\nbody"),
+            Output::ToolCall {
+                name: "bash".to_owned(),
+                args: json!({"command": "cargo test"}).to_string(),
+            },
+        ],
+    )
+    .await;
+    let drawn = String::from_utf8(out).expect("utf8");
+    let message = drawn.find("Title").expect("rendered message");
+    let tool = drawn.find("bash").expect("tool line");
+    assert!(
+        message < tool,
+        "message flushed before the tool line: {drawn:?}"
+    );
+    assert!(!drawn.contains('#'), "no raw heading marker: {drawn:?}");
+}
+
+// The repaint clears the previous region before redrawing: the move-up
+// parameter is the region's row count, never 0, and the clear erases every
+// row below, so a shrinking re-render leaves no stale rows.
+#[test]
+fn test_message_view_repaint_moves_up_and_clears() {
+    let mut view = MessageView::new();
+    let mut out = Vec::new();
+    view.draw(&mut out, "one\ntwo\n").expect("draw");
+    let drawn = String::from_utf8(out.clone()).expect("utf8");
+    assert_eq!(drawn, "one\ntwo\n");
+
+    // The rendering ends with a newline: the cursor sits two rows below the
+    // region's first row, so the repaint moves up by the row count.
+    out.clear();
+    view.draw(&mut out, "one\n").expect("redraw");
+    let redraw = String::from_utf8(out.clone()).expect("utf8");
+    assert_eq!(redraw, "\x1b[2A\r\x1b[Jone\n");
+
+    // reset forgets the region: the final rendering stays in the transcript
+    // and the next message draws a fresh region.
+    view.reset();
+    out.clear();
+    view.draw(&mut out, "three\n").expect("draw after reset");
+    assert_eq!(String::from_utf8(out).expect("utf8"), "three\n");
 }

@@ -513,7 +513,8 @@ async fn run_turn(
         let web = turn.web.clone();
         async move { agent::execute(state, &client, tx, gate, &store, &web).await }
     });
-    let turn = render(rx, ui, term, interrupt.clone()).await;
+    let mut stdout = io::stdout();
+    let turn = render(rx, ui, term, interrupt.clone(), &mut stdout).await;
     watcher.abort();
     let turn = turn?;
     if turn.is_interrupted() {
