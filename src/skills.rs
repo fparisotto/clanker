@@ -216,10 +216,10 @@ fn load_sync(roots: &[(PathBuf, SkillScope)]) -> SkillRegistry {
     registry
 }
 
-/// One scan root. A directory containing `SKILL.md` is one skill, a `.md`
-/// file is one standalone skill, neither walks. Otherwise walk: a directory
-/// containing `SKILL.md` is a skill root and its subtree is skipped, a `.md`
-/// file at depth 1 is a standalone skill.
+/// One scan root, a directory: one containing `SKILL.md` is a single skill.
+/// Otherwise walk: a directory containing `SKILL.md` is a skill root and its
+/// subtree is skipped, a `.md` file at depth 1 is a standalone skill. Loose
+/// `.md` files at the root level are handled by the caller.
 fn scan_root(
     root: &Path,
     scope: SkillScope,
@@ -229,13 +229,6 @@ fn scan_root(
     let skill_md = root.join("SKILL.md");
     if skill_md.is_file() {
         load_skill(&skill_md, scope, registry, winners);
-        return;
-    }
-    if root
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-    {
-        load_skill(root, scope, registry, winners);
         return;
     }
     // The walker has no descent control in 0.4.x, so the subtree of a skill

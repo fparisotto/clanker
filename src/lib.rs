@@ -6,7 +6,7 @@
 //! terminal renderer in `ui`, the web tools in `web_search`, `web_fetch` and
 //! their SSRF guard in `ssrf`, and the CLI plumbing in `cli`. The `clanker`
 //! binary wires them together. Tests drive the client against the fake server
-//! in `test_util`.
+//! in `tests/common`.
 
 pub mod agent;
 pub mod cli;

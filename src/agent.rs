@@ -109,11 +109,6 @@ impl Interrupt {
         let _ = self.fire.send(true);
     }
 
-    /// True once the user pressed Ctrl-C.
-    pub fn triggered(&self) -> bool {
-        *self.seen.borrow()
-    }
-
     /// Resolves when the flag is set, and never on its own: `run_turn` keeps a
     /// sender clone alive for the whole turn, so a select arm on this waits for
     /// the key press alone.

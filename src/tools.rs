@@ -649,8 +649,7 @@ const SUPPORTED_SCHEMA_KEYS: &[&str] = &[
 
 /// The schema shape a session advertises, and the `strict` flag that goes with
 /// it. Grammar-constrained decoding is a property of the engine, so the mode is
-/// chosen per run: measure the engine before you turn it on, see
-/// TOOL_CALL_VALIDATION_PLAN.md.
+/// chosen per run: measure the engine before you turn it on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SchemaMode {

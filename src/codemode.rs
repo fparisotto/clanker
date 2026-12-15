@@ -6,9 +6,7 @@
 //! policy refusal and the approval gate apply as to direct calls. `bash` is
 //! callable under the read-write policy (the approval gate serializes its
 //! questions and the script previews its static commands); `codemode` itself
-//! is bound but refused. See CODEMODE_V2_PLAN.md for the v2 changes: tools
-//! return structured data to scripts, and the remaining v1 gaps: no crash
-//! isolation, soft memory limit, sequential settling.
+//! is bound but refused.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -184,12 +182,12 @@ pub struct CodemodeStore {
 
 impl CodemodeStore {
     /// The committed value of `key`, if any.
-    pub fn get(&self, key: &str) -> Option<Value> {
+    fn get(&self, key: &str) -> Option<Value> {
         self.locked().get(key).cloned()
     }
 
     /// Apply committed writes: `Some(value)` stores, `None` deletes.
-    pub fn apply(&self, writes: &BTreeMap<String, Option<Value>>) {
+    fn apply(&self, writes: &BTreeMap<String, Option<Value>>) {
         apply_writes(&mut self.locked(), writes.iter());
     }
 
