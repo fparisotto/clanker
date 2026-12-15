@@ -596,16 +596,3 @@ impl LlamaCppClient {
         Ok(chat_response)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Integration test surface
-//
-// The stream line parser and the timeout rule are pinned by `tests/client.rs`
-// against captured server payloads. They are public only for those tests,
-// hidden from the documentation, and carry no stability promise.
-// ---------------------------------------------------------------------------
-
-#[doc(hidden)]
-pub mod test_support {
-    pub use super::{compaction_read_timeout, parse_sse_line};
-}

@@ -3,6 +3,8 @@
 //! spike, kept as a regression floor. The limit tests lower `RunLimits` so
 //! the limit paths run fast.
 
+mod common;
+
 use std::path::Path;
 use std::time::Duration;
 
@@ -13,7 +15,10 @@ use clanker::tools::ApprovalGate;
 use clanker::tools::Decision;
 use clanker::tools::SchemaMode;
 use clanker::tools::TOOL_CODEMODE;
+use clanker::tools::Taint;
+use clanker::tools::ToolContext;
 use clanker::tools::ToolPolicy;
+use clanker::tools::WebConfig;
 use clanker::tools::handle_tool_call;
 use monty::MontyRun;
 use monty::RunProgress;
@@ -41,8 +46,12 @@ async fn codemode(
         root,
         TOOL_CODEMODE,
         &json!({ "code": code }).to_string(),
-        &ApprovalGate::yolo(),
-        store,
+        &ToolContext {
+            gate: &ApprovalGate::yolo(),
+            store,
+            web: &WebConfig::default(),
+            taint: &Taint::default(),
+        },
     )
     .await
     .map(|output| output.text)
@@ -428,15 +437,19 @@ async fn nested_bash_blocked_by_the_gate_is_a_catchable_error() {
     let root = tempfile::tempdir().unwrap();
     // The gate answers Block: the command never runs, the script sees the
     // BLOCKED text as an exception.
-    let (gate, _asked) = clanker::tools::test_support::gate_answering(vec![Decision::Block]);
+    let (gate, _asked) = common::gate_answering(vec![Decision::Block]);
     let result = handle_tool_call(
         ToolPolicy::ReadWrite,
         SchemaMode::Standard,
         root.path(),
         TOOL_CODEMODE,
         &json!({ "code": "try:\n    await bash('touch blocked')\nexcept RuntimeError as e:\n    print(str(e))" }).to_string(),
-        &gate,
-        &store(),
+        &ToolContext {
+            gate: &gate,
+            store: &store(),
+            web: &WebConfig::default(),
+            taint: &Taint::default(),
+        },
     )
     .await
     .expect("script must complete");
@@ -536,8 +549,12 @@ async fn infinite_loop_hits_the_feed_duration_limit() {
         ToolPolicy::ReadWrite,
         SchemaMode::Standard,
         root.path(),
-        &ApprovalGate::yolo(),
-        &store(),
+        &ToolContext {
+            gate: &ApprovalGate::yolo(),
+            store: &store(),
+            web: &WebConfig::default(),
+            taint: &Taint::default(),
+        },
         &limits,
     )
     .await;
@@ -732,7 +749,7 @@ async fn all_tools_lists_the_advertised_tools() {
     )
     .await
     .expect("script must complete");
-    assert!(result.contains("7"), "{result}");
+    assert!(result.contains("9"), "{result}");
     for name in [
         "read_file",
         "list_dir",
@@ -741,6 +758,8 @@ async fn all_tools_lists_the_advertised_tools() {
         "edit_file",
         "bash",
         "codemode",
+        "web_search",
+        "web_fetch",
     ] {
         assert!(result.contains(name), "{result}");
     }

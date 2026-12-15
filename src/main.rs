@@ -13,7 +13,7 @@ use clanker::cli::{
 use clanker::codemode::CodemodeStore;
 use clanker::llamacpp_client::{ChatMessage, DEFAULT_READ_TIMEOUT_SECS, LlamaCppClient, Model};
 use clanker::skills::SkillScope;
-use clanker::tools::{ApprovalGate, ApprovalMode, INTERRUPTED, NO_BASH, bash_program};
+use clanker::tools::{ApprovalGate, ApprovalMode, INTERRUPTED, NO_BASH, WebConfig, bash_program};
 use clanker::ui::{Terminal, Ui, render};
 use clap::{Parser, Subcommand};
 use reqwest::Url;
@@ -128,6 +128,7 @@ async fn props(client: LlamaCppClient) -> anyhow::Result<()> {
 
 async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow::Result<()> {
     let approval = ApprovalMode::from_yolo(options.yolo);
+    let web = WebConfig::from_options(&options)?;
     let state = AgentState::boot(
         model,
         &options,
@@ -154,6 +155,13 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
     let mut term = Terminal::new();
     let session = Arc::new(AtomicBool::new(false));
     let store = CodemodeStore::default();
+    let turn = Turn {
+        approval,
+        session: &session,
+        store: &store,
+        web: &web,
+        interactive: true,
+    };
 
     loop {
         let prompt = {
@@ -217,9 +225,7 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
                     .lock()
                     .await
                     .push_message(ChatMessage::user_message(expanded));
-                if let Err(err) =
-                    run_turn(&client, &state, ui, approval, &session, &store, &mut term).await
-                {
+                if let Err(err) = run_turn(&client, &state, ui, &turn, &mut term).await {
                     eprintln!("{}", ui.error(&err));
                 }
                 println!();
@@ -227,6 +233,21 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
             }
             Some(Slash::Skills) => {
                 println!("{}", skills_listing(&state, &ui).await);
+                continue;
+            }
+            Some(Slash::Untaint) => {
+                let message = {
+                    let state = state.lock().await;
+                    let taint = state.taint();
+                    let was_tainted = taint.tainted();
+                    taint.clear();
+                    if was_tainted {
+                        "web taint cleared; bash approvals follow the session mode again".to_owned()
+                    } else {
+                        "the session was not tainted".to_owned()
+                    }
+                };
+                println!("{}", ui.notice(&message));
                 continue;
             }
             None => {}
@@ -237,8 +258,7 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
             .await
             .push_message(ChatMessage::user_message(input));
 
-        if let Err(err) = run_turn(&client, &state, ui, approval, &session, &store, &mut term).await
-        {
+        if let Err(err) = run_turn(&client, &state, ui, &turn, &mut term).await {
             eprintln!("{}", ui.error(&err));
         }
         println!();
@@ -272,6 +292,7 @@ async fn prompt(
     text: String,
 ) -> anyhow::Result<()> {
     let approval = ApprovalMode::from_yolo(options.yolo);
+    let web = WebConfig::from_options(&options)?;
     let state = AgentState::boot(
         model,
         &options,
@@ -295,7 +316,14 @@ async fn prompt(
     let session = Arc::new(AtomicBool::new(false));
     let store = CodemodeStore::default();
     let mut term = Terminal::new();
-    run_turn(&client, &state, ui, approval, &session, &store, &mut term).await
+    let turn = Turn {
+        approval,
+        session: &session,
+        store: &store,
+        web: &web,
+        interactive: false,
+    };
+    run_turn(&client, &state, ui, &turn, &mut term).await
 }
 
 /// The startup line naming the program that will run the commands.
@@ -429,27 +457,45 @@ async fn expand_prompt_text(state: &Mutex<AgentState>, text: String, ui: &Ui) ->
     }
 }
 
+/// The session settings every turn of one process runs under: the approval
+/// mode, the session-wide allow flag, the codemode store, the web config and
+/// whether a terminal is attached to answer questions.
+struct Turn<'a> {
+    approval: ApprovalMode,
+    session: &'a Arc<AtomicBool>,
+    store: &'a CodemodeStore,
+    web: &'a WebConfig,
+    interactive: bool,
+}
+
 async fn run_turn(
     client: &LlamaCppClient,
     state: &Arc<Mutex<AgentState>>,
     ui: Ui,
-    approval: ApprovalMode,
-    session: &Arc<AtomicBool>,
-    store: &CodemodeStore,
+    turn: &Turn<'_>,
     term: &mut Terminal,
 ) -> anyhow::Result<()> {
     let (tx, rx) = mpsc::channel(100);
-    let gate = match approval {
-        ApprovalMode::Yolo => ApprovalGate::yolo(),
-        ApprovalMode::Ask => ApprovalGate::ask(tx.clone(), session.clone()),
+    // The gate of a turn with a terminal always carries the event channel: a
+    // tainted session asks even under yolo, and the question needs somewhere
+    // to go. The gate without one is the no-terminal yolo path, which never
+    // asks, taint included.
+    let gate = if turn.interactive {
+        match turn.approval {
+            ApprovalMode::Yolo => ApprovalGate::yolo_asking(tx.clone(), turn.session.clone()),
+            ApprovalMode::Ask => ApprovalGate::ask(tx.clone(), turn.session.clone()),
+        }
+    } else {
+        ApprovalGate::yolo()
     };
     let interrupt = Interrupt::new();
     let watcher = tokio::spawn(watch_ctrl_c(interrupt.clone()));
     let response = tokio::spawn({
         let client = client.clone();
         let state = state.clone();
-        let store = store.clone();
-        async move { agent::execute(state, &client, tx, gate, &store).await }
+        let store = turn.store.clone();
+        let web = turn.web.clone();
+        async move { agent::execute(state, &client, tx, gate, &store, &web).await }
     });
     let turn = render(rx, ui, term, interrupt.clone()).await;
     watcher.abort();

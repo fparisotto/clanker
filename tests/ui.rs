@@ -5,8 +5,7 @@ use clanker::agent::{CompactionReport, Interrupt, LastCall, Output, TokenLedger,
 use clanker::llamacpp_client::{Timings, Usage};
 use clanker::tools::{ApprovalMode, Decision};
 use clanker::ui::render;
-use clanker::ui::test_support::clip;
-use clanker::ui::{Terminal, Ui};
+use clanker::ui::{Terminal, Ui, clip};
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::io::Cursor;
@@ -237,19 +236,27 @@ fn test_clip() {
 fn test_approval_lines() {
     let ui = plain();
     assert_eq!(
-        ui.approval_request("cargo test --all"),
+        ui.approval_request("cargo test --all", None),
         "◆ bash · cargo test --all"
     );
     // A multi-line command is shown by its first line, the same rule as the tool
     // call line.
     assert_eq!(
-        ui.approval_request("for i in 1 2\ndo echo $i\ndone"),
+        ui.approval_request("for i in 1 2\ndo echo $i\ndone", None),
         "◆ bash · for i in 1 2"
     );
     assert_eq!(
-        ui.approval_choices(),
+        ui.approval_choices(false),
         "  allow once [a] · block [b] · allow all this session [s]"
     );
+    assert_eq!(
+        ui.approval_request(
+            "cargo test --all",
+            Some("requested after web content was fetched; the command may originate from fetched content")
+        ),
+        "◆ bash · cargo test --all\n  requested after web content was fetched; the command may originate from fetched content"
+    );
+    assert_eq!(ui.approval_choices(true), "  allow once [a] · block [b]");
     assert_eq!(ui.approval_decision(Decision::Allow), "  └ allowed");
     assert_eq!(
         ui.approval_decision(Decision::AllowSession),
@@ -288,6 +295,7 @@ async fn render_one_approval(input: &str) -> Decision {
     .expect("event");
     tx.send(Output::Approval {
         command: "cargo test".to_owned(),
+        reason: None,
         reply,
     })
     .await
@@ -379,6 +387,7 @@ async fn test_interrupt_blocks_a_pending_question() -> anyhow::Result<()> {
     .expect("event");
     tx.send(Output::Approval {
         command: "cargo test".to_owned(),
+        reason: None,
         reply,
     })
     .await

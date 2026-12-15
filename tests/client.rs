@@ -1,8 +1,8 @@
 mod common;
 
-use clanker::llamacpp_client::test_support::{compaction_read_timeout, parse_sse_line};
 use clanker::llamacpp_client::{
     ChatMessage, ChatRequest, LlamaCppClient, Object, ReasoningEffort, RequestOptions,
+    compaction_read_timeout, parse_sse_line,
 };
 use clap::ValueEnum;
 use common::{fake_server, fake_status_server};

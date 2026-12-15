@@ -6,8 +6,11 @@ description = "A self-bootstrapping coding harness with local AI only, inspired 
 
 [dependencies]
 anyhow = { version = "1.0.104", features = ["backtrace"] }
+ammonia = "4"
 chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.6.6", features = ["derive", "env"] }
+dom_smoothie = "0.20"
+fast_html2md = "0.0.66"
 futures-util = "0.3.34"
 grep-matcher = "0.1"
 grep-regex = "0.1"
@@ -15,7 +18,7 @@ grep-searcher = "0.1"
 ignore = "0.4"
 monty = "1.7"
 monty-types = "1.7"
-reqwest = { version = "0.13.4", features = ["json", "stream"] }
+reqwest = { version = "0.13.4", features = ["json", "stream", "gzip", "brotli"] }
 schemars = "1.2.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"

@@ -258,17 +258,27 @@ impl Ui {
     /// The approval question of one command. The bash tool is the only tool with
     /// a question. A multi-line command shows its first line, clipped the way the
     /// tool lines clip: the full arguments stay in the transcript line above it.
-    pub fn approval_request(&self, command: &str) -> String {
+    /// `reason` is set when the session fetched web content: the question
+    /// carries the provenance, and the choices drop the session-wide allow.
+    pub fn approval_request(&self, command: &str, reason: Option<&str>) -> String {
         let title = clip(command.lines().next().unwrap_or_default(), MAX_TITLE_CHARS);
-        self.paint(YELLOW, &format!("◆ {TOOL_BASH} · {title}"))
+        let mut question = self.paint(YELLOW, &format!("◆ {TOOL_BASH} · {title}"));
+        if let Some(reason) = reason {
+            question.push_str(&format!("\n{}", self.paint(YELLOW, &format!("  {reason}"))));
+        }
+        question
     }
 
-    /// The keys that answer an approval question.
-    pub fn approval_choices(&self) -> String {
-        self.paint(
-            DIM,
-            "  allow once [a] · block [b] · allow all this session [s]",
-        )
+    /// The keys that answer an approval question. A tainted question offers no
+    /// session-wide allow: a session-wide allow of one command is not a
+    /// statement about untrusted content.
+    pub fn approval_choices(&self, tainted: bool) -> String {
+        let choices = if tainted {
+            "  allow once [a] · block [b]"
+        } else {
+            "  allow once [a] · block [b] · allow all this session [s]"
+        };
+        self.paint(DIM, choices)
     }
 
     /// The answer, in the shape of a tool result line.
@@ -463,7 +473,11 @@ impl Renderer<'_> {
                 self.write(&format!("{line}\n"))?;
                 self.set_wait("running")?;
             }
-            Output::Approval { command, reply } => self.answer(&command, reply).await?,
+            Output::Approval {
+                command,
+                reason,
+                reply,
+            } => self.answer(&command, reason.as_deref(), reply).await?,
             Output::ToolResult {
                 success, output, ..
             } => {
@@ -514,6 +528,7 @@ impl Renderer<'_> {
     async fn answer(
         &mut self,
         command: &str,
+        reason: Option<&str>,
         reply: oneshot::Sender<Decision>,
     ) -> anyhow::Result<()> {
         self.clear_wait()?;
@@ -523,8 +538,8 @@ impl Renderer<'_> {
         self.block = Block::Tool;
         let question = format!(
             "{}\n{}\n",
-            self.ui.approval_request(command),
-            self.ui.approval_choices()
+            self.ui.approval_request(command, reason),
+            self.ui.approval_choices(reason.is_some())
         );
         self.write(&question)?;
         self.out.flush()?;
@@ -682,17 +697,4 @@ pub async fn render(
     }
     renderer.out.flush()?;
     Ok(TurnEnd::Finished { last })
-}
-
-// ---------------------------------------------------------------------------
-// Integration test surface
-//
-// The prompt badge, the tool lines and the argument title are pinned by
-// `tests/ui.rs` as exact strings. `clip` is public only for that test, hidden
-// from the documentation, and carries no stability promise.
-// ---------------------------------------------------------------------------
-
-#[doc(hidden)]
-pub mod test_support {
-    pub use super::clip;
 }

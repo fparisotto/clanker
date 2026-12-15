@@ -68,6 +68,28 @@ pub struct Options {
     #[arg(long, default_value = "false", env = "CLANKER_NO_SKILLS")]
     pub no_skills: bool,
 
+    /// Base URL of a SearXNG instance for web_search, e.g. https://searx.example.
+    #[arg(long, value_name = "URL", env = "SEARXNG_BASE_URL")]
+    pub searxng_url: Option<String>,
+
+    /// Base URL of a Crawl4AI instance the web_fetch quality gate falls back to.
+    #[arg(long, value_name = "URL", env = "CRAWL4AI_BASE_URL")]
+    pub crawl4ai_url: Option<String>,
+
+    /// Bearer token of the Crawl4AI instance, when it wants one.
+    #[arg(
+        long,
+        value_name = "TOKEN",
+        env = "CRAWL4AI_API_TOKEN",
+        hide_env_values = true
+    )]
+    pub crawl4ai_token: Option<String>,
+
+    /// Let the web tools fetch local and private addresses, for a self-hosted
+    /// SearXNG or Crawl4AI on localhost.
+    #[arg(long, default_value = "false", env = "CLANKER_ALLOW_LOCAL_FETCH")]
+    pub allow_local_fetch: bool,
+
     #[command(flatten)]
     pub request: RequestOptions,
 }
@@ -86,6 +108,8 @@ pub enum Slash {
     },
     /// The loaded skills and the warnings.
     Skills,
+    /// Clear the web-taint flag: bash approvals follow the session mode again.
+    Untaint,
 }
 
 /// The remainder of `/compact` must be empty or whitespace-prefixed, so
@@ -96,6 +120,9 @@ pub fn parse_slash_command(input: &str) -> Option<Slash> {
     }
     if input == "/skills" {
         return Some(Slash::Skills);
+    }
+    if input == "/untaint" {
+        return Some(Slash::Untaint);
     }
     match input.strip_prefix("/compact") {
         Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => Some(

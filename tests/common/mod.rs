@@ -6,10 +6,54 @@
 //! allowed for the whole module.
 #![allow(dead_code)]
 
+use clanker::agent::Output;
+use clanker::tools::ApprovalGate;
+use clanker::tools::ApprovalMode;
+use clanker::tools::Decision;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+
+/// A gate whose answers come from `answers`, in order, with no terminal
+/// involved. An exhausted list answers `Block`.
+///
+/// The handle resolves to the commands the gate asked, in order, once every
+/// clone of the gate is dropped: a test that drops the gate it was given can
+/// `await` it to learn what was asked.
+pub fn gate_answering(answers: Vec<Decision>) -> (ApprovalGate, JoinHandle<Vec<String>>) {
+    gate_answering_in(ApprovalMode::Ask, answers)
+}
+
+/// A yolo gate with a terminal: yolo answers do not ask, taint does. The
+/// tainted-gate tests need a question that only taint triggers.
+pub fn gate_answering_yolo(answers: Vec<Decision>) -> (ApprovalGate, JoinHandle<Vec<String>>) {
+    gate_answering_in(ApprovalMode::Yolo, answers)
+}
+
+fn gate_answering_in(
+    mode: ApprovalMode,
+    answers: Vec<Decision>,
+) -> (ApprovalGate, JoinHandle<Vec<String>>) {
+    let (tx, mut rx) = mpsc::channel(8);
+    let handle = tokio::spawn(async move {
+        let mut answers = std::collections::VecDeque::from(answers);
+        let mut asked = Vec::new();
+        while let Some(output) = rx.recv().await {
+            if let Output::Approval { command, reply, .. } = output {
+                let answer = answers.pop_front().unwrap_or(Decision::Block);
+                let _ = reply.send(answer);
+                asked.push(command);
+            }
+        }
+        asked
+    });
+    (
+        ApprovalGate::new(Some(tx), mode, Default::default()),
+        handle,
+    )
+}
 
 /// Serve `bodies`, one per connection. Returns the client URL and the handle
 /// that resolves to the request bodies the server read.
@@ -140,6 +184,112 @@ async fn read_request_body(socket: &mut TcpStream) -> anyhow::Result<Vec<u8>> {
         let body_start = header_end + 4;
         if buf.len() >= body_start + length {
             return Ok(buf[body_start..body_start + length].to_vec());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The web fakes: canned HTTP responses for the web tool tests, with the raw
+// request text recorded so a test can assert the query and the body the tool
+// sent.
+// ---------------------------------------------------------------------------
+
+/// One canned HTTP response: status line, content type, extra headers, body.
+pub struct WebResponse {
+    pub status: &'static str,
+    pub content_type: &'static str,
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Vec<u8>,
+}
+
+impl WebResponse {
+    /// A 200 response with a body.
+    pub fn new(content_type: &'static str, body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status: "200 OK",
+            content_type,
+            headers: Vec::new(),
+            body: body.into(),
+        }
+    }
+
+    /// A 200 response with a string body.
+    pub fn text(content_type: &'static str, body: &str) -> Self {
+        Self::new(content_type, body.as_bytes().to_vec())
+    }
+
+    /// A redirection with a `Location` header.
+    pub fn redirect(location: impl Into<String>) -> Self {
+        Self {
+            status: "302 Found",
+            content_type: "text/plain",
+            headers: vec![("location", location.into())],
+            body: Vec::new(),
+        }
+    }
+
+    /// Set one extra header.
+    #[must_use]
+    pub fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        self.headers.push((name, value.into()));
+        self
+    }
+}
+
+/// A local HTTP server that answers each connection from an ordered queue of
+/// canned responses and records the raw request text (request line, headers,
+/// body). Returns the client URL and the handle that resolves to the requests
+/// the server read.
+pub async fn fake_web_server(
+    responses: Vec<WebResponse>,
+) -> anyhow::Result<(String, JoinHandle<anyhow::Result<Vec<String>>>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let handle = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for response in responses {
+            let (mut socket, _) = listener.accept().await?;
+            requests.push(read_web_request(&mut socket).await?);
+            let mut head = format!(
+                "HTTP/1.1 {}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n",
+                response.status,
+                response.content_type,
+                response.body.len()
+            );
+            for (name, value) in &response.headers {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
+            head.push_str("\r\n");
+            socket.write_all(head.as_bytes()).await?;
+            socket.write_all(&response.body).await?;
+            socket.shutdown().await?;
+        }
+        Ok(requests)
+    });
+    Ok((url, handle))
+}
+
+/// Read one full HTTP request (headers and body) from a socket, as text.
+async fn read_web_request(socket: &mut TcpStream) -> anyhow::Result<String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = socket.read(&mut chunk).await?;
+        anyhow::ensure!(n > 0, "connection closed before the request ended");
+        buf.extend_from_slice(&chunk[..n]);
+        let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+        let length: usize = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .map(|value| value.trim().parse())
+            .transpose()?
+            .unwrap_or(0);
+        let body_start = header_end + 4;
+        if buf.len() >= body_start + length {
+            return Ok(String::from_utf8_lossy(&buf).into_owned());
         }
     }
 }

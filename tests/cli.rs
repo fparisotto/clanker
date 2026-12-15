@@ -39,6 +39,10 @@ fn options() -> Options {
         yolo: false,
         skills: Vec::new(),
         no_skills: false,
+        searxng_url: None,
+        crawl4ai_url: None,
+        crawl4ai_token: None,
+        allow_local_fetch: false,
         request: RequestOptions::default(),
     }
 }
@@ -55,6 +59,8 @@ fn test_parse_slash_command() {
         Some(Slash::Compact(Some("spaced".to_owned())))
     );
     assert_eq!(parse_slash_command("/dump"), Some(Slash::Dump));
+    assert_eq!(parse_slash_command("/untaint"), Some(Slash::Untaint));
+    assert_eq!(parse_slash_command("/untaint now"), None);
     // The quirk pinned: `/compactor` is not a command, the model reads it.
     assert_eq!(parse_slash_command("/compactor"), None);
     assert_eq!(parse_slash_command("/compactx"), None);

@@ -43,7 +43,6 @@ use serde_json::json;
 use tokio::time::timeout;
 
 use crate::llamacpp_client::ChatCompletionTool;
-use crate::tools::ApprovalGate;
 use crate::tools::SchemaMode;
 use crate::tools::TOOL_BASH;
 use crate::tools::TOOL_CODEMODE;
@@ -51,7 +50,10 @@ use crate::tools::TOOL_EDIT_FILE;
 use crate::tools::TOOL_GREP;
 use crate::tools::TOOL_LIST_DIR;
 use crate::tools::TOOL_READ_FILE;
+use crate::tools::TOOL_WEB_FETCH;
+use crate::tools::TOOL_WEB_SEARCH;
 use crate::tools::TOOL_WRITE_FILE;
+use crate::tools::ToolContext;
 use crate::tools::ToolOutput;
 use crate::tools::ToolPolicy;
 use crate::tools::handle_tool_call;
@@ -237,6 +239,16 @@ fn host_functions(policy: ToolPolicy) -> Vec<HostFn> {
             target: HostTarget::Tool(TOOL_GREP),
         },
         HostFn {
+            name: TOOL_WEB_SEARCH,
+            params: &["query", "num_results", "recency_filter", "domain_filter"],
+            target: HostTarget::Tool(TOOL_WEB_SEARCH),
+        },
+        HostFn {
+            name: TOOL_WEB_FETCH,
+            params: &["url"],
+            target: HostTarget::Tool(TOOL_WEB_FETCH),
+        },
+        HostFn {
             name: TOOL_WRITE_FILE,
             params: &["path", "content"],
             target: HostTarget::Tool(TOOL_WRITE_FILE),
@@ -299,8 +311,7 @@ struct Dispatch<'a> {
     policy: ToolPolicy,
     mode: SchemaMode,
     root_dir: &'a Path,
-    gate: &'a ApprovalGate,
-    store: &'a CodemodeStore,
+    ctx: &'a ToolContext<'a>,
 }
 
 /// The state one run carries between suspensions.
@@ -369,8 +380,7 @@ pub async fn run(
     policy: ToolPolicy,
     mode: SchemaMode,
     root_dir: &Path,
-    gate: &ApprovalGate,
-    store: &CodemodeStore,
+    ctx: &ToolContext<'_>,
     limits: &RunLimits,
 ) -> Result<ToolOutput, String> {
     let functions = host_functions(policy);
@@ -433,8 +443,7 @@ pub async fn run(
                 policy,
                 mode,
                 root_dir,
-                gate,
-                store,
+                ctx,
             },
             limits,
             &mut state,
@@ -454,7 +463,7 @@ pub async fn run(
 
     match outcome {
         Ok(value) => {
-            store.apply(&state.writes);
+            ctx.store.apply(&state.writes);
             Ok(ToolOutput {
                 text: shape_success(&value, &state, started.elapsed()),
                 data: None,
@@ -610,8 +619,7 @@ async fn drive_function_call(
         dispatch.root_dir,
         tool_name,
         &raw_args,
-        dispatch.gate,
-        dispatch.store,
+        dispatch.ctx,
     )
     .await;
     answer(call, state, result)
@@ -673,7 +681,7 @@ fn drive_store(
                 ),
             );
         }
-        let mut prospective = dispatch.store.snapshot();
+        let mut prospective = dispatch.ctx.store.snapshot();
         apply_writes(&mut prospective, state.writes.iter());
         apply_writes(
             &mut prospective,
@@ -744,7 +752,7 @@ fn drive_load(
     let value = match state.writes.get(key) {
         Some(Some(value)) => Some(value.clone()),
         Some(None) => None,
-        None => dispatch.store.get(key),
+        None => dispatch.ctx.store.get(key),
     };
     let result = match value {
         Some(value) => value_to_monty(&value, 0),

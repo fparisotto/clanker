@@ -15,10 +15,10 @@ use clanker::llamacpp_client::{
     ChatMessage, LlamaCppClient, Model, Object, ReasoningEffort, RequestOptions, Usage,
 };
 use clanker::skills::{Skill, SkillRegistry, SkillScope};
-use clanker::tools::test_support::gate_answering;
 use clanker::tools::{
-    ApprovalGate, ApprovalMode, BLOCKED, Decision, INTERRUPTED, SchemaMode, ToolPolicy,
+    ApprovalGate, ApprovalMode, BLOCKED, Decision, INTERRUPTED, SchemaMode, ToolPolicy, WebConfig,
 };
+use common::gate_answering;
 use common::{fake_server, fake_server_with_responses, fake_status_server, summary_body, usage};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -126,6 +126,7 @@ async fn test_execute_parallel_tool_calls() -> anyhow::Result<()> {
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await?;
 
@@ -219,6 +220,7 @@ async fn test_execute_stops_on_length() -> anyhow::Result<()> {
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await
     .expect_err("cut off");
@@ -268,6 +270,7 @@ async fn test_execute_stops_at_max_loop() -> anyhow::Result<()> {
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await
     .expect_err("max loop");
@@ -320,6 +323,7 @@ async fn test_execute_synthesizes_missing_tool_call_id() -> anyhow::Result<()> {
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await?;
 
@@ -376,6 +380,7 @@ async fn test_execute_ignores_tool_call_delta_without_index() -> anyhow::Result<
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await?;
 
@@ -410,6 +415,7 @@ async fn test_execute_reports_chat_request_failure() -> anyhow::Result<()> {
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await
     .expect_err("request failed");
@@ -441,6 +447,7 @@ async fn test_execute_reports_stream_failure() -> anyhow::Result<()> {
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await
     .expect_err("stream failed");
@@ -493,6 +500,7 @@ async fn test_execute_recovers_from_context_overflow() -> anyhow::Result<()> {
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await?;
 
@@ -558,6 +566,7 @@ async fn test_execute_overflow_recovery_runs_once() -> anyhow::Result<()> {
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await
     .expect_err("the second overflow is terminal");
@@ -584,6 +593,7 @@ async fn test_execute_overflow_without_cut_point_keeps_the_error() -> anyhow::Re
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await
     .expect_err("nothing to compact");
@@ -611,6 +621,7 @@ async fn test_execute_sends_summary_event() -> anyhow::Result<()> {
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await?;
 
@@ -650,6 +661,7 @@ async fn test_execute_without_usage_sends_no_summary() -> anyhow::Result<()> {
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await?;
 
@@ -738,6 +750,7 @@ async fn test_execute_compacts_before_request() -> anyhow::Result<()> {
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await?;
 
@@ -960,6 +973,7 @@ async fn test_execute_skips_compaction_when_auto_is_off() -> anyhow::Result<()> 
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await?;
 
@@ -1112,6 +1126,7 @@ async fn test_read_only_request_advertises_read_tools() -> anyhow::Result<()> {
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await?;
 
@@ -1122,7 +1137,17 @@ async fn test_read_only_request_advertises_read_tools() -> anyhow::Result<()> {
         .iter()
         .map(|tool| tool["function"]["name"].as_str().expect("name").to_owned())
         .collect();
-    assert_eq!(names, ["read_file", "list_dir", "grep", "codemode"]);
+    assert_eq!(
+        names,
+        [
+            "read_file",
+            "list_dir",
+            "grep",
+            "codemode",
+            "web_search",
+            "web_fetch"
+        ]
+    );
     Ok(())
 }
 
@@ -1153,6 +1178,7 @@ async fn test_read_only_refuses_write_tool_calls() -> anyhow::Result<()> {
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await?;
 
@@ -1262,6 +1288,7 @@ async fn test_execute_rejects_invalid_tool_call_args() -> anyhow::Result<()> {
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await?;
 
@@ -1340,6 +1367,7 @@ async fn test_execute_rejects_unknown_tool_name() -> anyhow::Result<()> {
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await?;
 
@@ -1360,7 +1388,7 @@ async fn test_execute_rejects_unknown_tool_name() -> anyhow::Result<()> {
     assert_eq!(
         content,
         "Unknown tool 'drop_table'. Available tools: bash, codemode, edit_file, grep, list_dir, \
-        read_file, write_file"
+        read_file, web_fetch, web_search, write_file"
     );
     server.await??;
     Ok(())
@@ -1401,6 +1429,7 @@ async fn test_execute_runs_the_valid_call_next_to_an_invalid_one() -> anyhow::Re
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await?;
 
@@ -1463,12 +1492,13 @@ async fn test_execute_advertises_the_strict_schemas() -> anyhow::Result<()> {
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await?;
 
     let requests = server.await??;
     let tools = advertised_tools(&requests[0]);
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 9);
     for tool in &tools {
         assert_eq!(tool["function"]["strict"], json!(true), "{tool}");
     }
@@ -1503,6 +1533,7 @@ async fn test_execute_advertises_the_standard_schemas() -> anyhow::Result<()> {
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await?;
 
@@ -1510,8 +1541,8 @@ async fn test_execute_advertises_the_standard_schemas() -> anyhow::Result<()> {
     let tools = advertised_tools(&requests[0]);
     assert_eq!(
         tools.len(),
-        4,
-        "the read-only policy advertises its 4 tools"
+        6,
+        "the read-only policy advertises its 6 tools"
     );
     for tool in &tools {
         assert_eq!(tool["function"]["strict"], json!(null), "{tool}");
@@ -1542,7 +1573,15 @@ async fn test_execute_blocked_command_is_a_tool_failure() -> anyhow::Result<()> 
     let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
     let (gate, asked) = gate_answering(vec![Decision::Block]);
     let (tx, mut rx) = mpsc::channel(100);
-    execute(state.clone(), &client, tx, gate, &CodemodeStore::default()).await?;
+    execute(
+        state.clone(),
+        &client,
+        tx,
+        gate,
+        &CodemodeStore::default(),
+        &WebConfig::default(),
+    )
+    .await?;
 
     let mut refused = None;
     while let Ok(output) = rx.try_recv() {
@@ -1600,6 +1639,7 @@ async fn test_execute_yolo_gate_runs_the_bash_command() -> anyhow::Result<()> {
         tx,
         ApprovalGate::yolo(),
         &CodemodeStore::default(),
+        &WebConfig::default(),
     )
     .await?;
 
@@ -1959,6 +1999,7 @@ async fn test_interrupt_cut_turn_leaves_no_unanswered_tool_call() -> anyhow::Res
                 tx,
                 ApprovalGate::yolo(),
                 &CodemodeStore::default(),
+                &WebConfig::default(),
             )
             .await
         }
@@ -2035,6 +2076,7 @@ async fn test_cut_turn_history_keeps_every_tool_call_answered() -> anyhow::Resul
                 tx,
                 ApprovalGate::yolo(),
                 &CodemodeStore::default(),
+                &WebConfig::default(),
             )
             .await
         }
@@ -2092,6 +2134,7 @@ async fn test_interrupt_kills_the_running_command() -> anyhow::Result<()> {
                 tx,
                 ApprovalGate::yolo(),
                 &CodemodeStore::default(),
+                &WebConfig::default(),
             )
             .await
         }
