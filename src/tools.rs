@@ -279,21 +279,6 @@ pub enum Decision {
     Block,
 }
 
-impl Decision {
-    /// The answer of one terminal line. `a`/`y` allow once, `s` allows the whole
-    /// session, `b`/`n` block. Empty input and an unknown word block: the safe
-    /// default is the one that does not run the command. Case-insensitive, and
-    /// surrounding whitespace ignored, so a trailing `\r` from a terminal in an
-    /// odd line-ending mode does not turn an allow into a block.
-    pub fn from_input(input: &str) -> Self {
-        match input.trim().to_ascii_lowercase().as_str() {
-            "a" | "allow" | "y" | "yes" => Self::Allow,
-            "s" | "session" => Self::AllowSession,
-            _ => Self::Block,
-        }
-    }
-}
-
 /// The session's web-taint flag: set when any `web_search` or `web_fetch`
 /// result enters the history (or a script fetches, through the shared flag),
 /// read by the bash gate. Whole session and monotone: compaction re-summarizes

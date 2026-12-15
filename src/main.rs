@@ -11,13 +11,14 @@ use clanker::cli::{
     Options, Slash, compaction_settings, expand_skill_command, parse_slash_command, pick_model,
 };
 use clanker::codemode::CodemodeStore;
+use clanker::editor::LineEditor;
 use clanker::llamacpp_client::{ChatMessage, DEFAULT_READ_TIMEOUT_SECS, LlamaCppClient, Model};
 use clanker::skills::SkillScope;
 use clanker::tools::{ApprovalGate, ApprovalMode, INTERRUPTED, NO_BASH, WebConfig, bash_program};
-use clanker::ui::{Terminal, Ui, render};
+use clanker::ui::{self, Terminal, Ui, render};
 use clap::{Parser, Subcommand};
 use reqwest::Url;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -139,6 +140,8 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
     } = boot_session(&client, &options, model).await?;
 
     let mut term = Terminal::new();
+    let mut editor = LineEditor::new();
+    let marker = ui.input_marker();
     let session = Arc::new(AtomicBool::new(false));
     let store = CodemodeStore::default();
     let turn = Turn {
@@ -154,10 +157,7 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
             let state = state.lock().await;
             ui.prompt(state.context_tokens(), state.context_window())
         };
-        print!("{prompt}");
-        io::stdout().flush()?;
-
-        let Some(input) = term.read_line().await? else {
+        let Some(input) = ui::read_input(&mut term, &mut editor, &prompt, &marker).await? else {
             println!("exit");
             return Ok(());
         };

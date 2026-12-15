@@ -5,7 +5,7 @@ use clanker::agent::{CompactionReport, Interrupt, LastCall, Output, TokenLedger,
 use clanker::llamacpp_client::{Timings, Usage};
 use clanker::tools::{ApprovalMode, Decision};
 use clanker::ui::render;
-use clanker::ui::{Terminal, Ui, clip};
+use clanker::ui::{PromptView, Terminal, Ui, clip};
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::io::Cursor;
@@ -179,8 +179,8 @@ fn test_token_report_empty_ledger() {
 #[test]
 fn test_prompt() {
     let ui = plain();
-    assert_eq!(ui.prompt(12_345, 65_536), "[12.3k/65.5k 18%] ❯ ");
-    assert_eq!(ui.prompt(10, 0), "[0.0k/0.0k 0%] ❯ ");
+    assert_eq!(ui.prompt(12_345, 65_536), "[12.3k/65.5k 18%]");
+    assert_eq!(ui.prompt(10, 0), "[0.0k/0.0k 0%]");
     let ui = ui.with_ansi(true);
     assert!(
         ui.prompt(60_000, 65_536)
@@ -189,10 +189,20 @@ fn test_prompt() {
     assert!(ui.prompt(40_000, 65_536).starts_with("\x1b[33m"));
 }
 
+// The cursor marker heads the input line below the prompt badge.
+#[test]
+fn test_input_marker() {
+    assert_eq!(plain().input_marker(), "❯ ");
+    assert_eq!(
+        plain().with_ansi(true).input_marker(),
+        "\x1b[1;35m❯\x1b[0m "
+    );
+}
+
 #[test]
 fn test_prompt_read_only_badge() {
     let ui = Ui::new(false, false, true).with_ansi(false);
-    assert_eq!(ui.prompt(10, 0), "[0.0k/0.0k 0%] read-only ❯ ");
+    assert_eq!(ui.prompt(10, 0), "[0.0k/0.0k 0%] read-only");
 }
 
 #[test]
@@ -274,10 +284,10 @@ fn test_approval_lines() {
 #[test]
 fn test_prompt_yolo_badge() {
     let ui = plain().with_approval(ApprovalMode::Yolo);
-    assert_eq!(ui.prompt(10, 0), "[0.0k/0.0k 0%] yolo ❯ ");
+    assert_eq!(ui.prompt(10, 0), "[0.0k/0.0k 0%] yolo");
     // Ask mode, the default, adds no badge: the prompt reads like a normal prompt
     // and the question comes with the first command.
-    assert_eq!(plain().prompt(10, 0), "[0.0k/0.0k 0%] ❯ ");
+    assert_eq!(plain().prompt(10, 0), "[0.0k/0.0k 0%]");
 }
 
 /// One approval question through the renderer, answered by `input`: the shape of
@@ -324,6 +334,116 @@ async fn test_render_answers_the_approval_question() -> anyhow::Result<()> {
     assert_eq!(render_one_approval("b\n").await, Decision::Block);
     // End of input answers the safe decision: the command does not run.
     assert_eq!(render_one_approval("").await, Decision::Block);
+    Ok(())
+}
+
+// The prompt is drawn while raw mode is on, where the tty does not translate
+// `\n`: every newline in the draw must carry its own carriage return, or the
+// input lands shifted right by the prompt's width and wraps in the wrong place.
+#[test]
+fn test_prompt_view_writes_carriage_return_before_every_newline() {
+    let mut view = PromptView::new();
+    let mut out = Vec::new();
+    // Width 10, indent 2: the wrapped line holds 8 characters.
+    // The buffer holds `\n` only: paste normalizes `\r\n`, Alt+Enter inserts
+    // `\n`.
+    view.draw(&mut out, "PROMPT", "❯ ", "abcdefghij\nz", 12, 10)
+        .expect("draw");
+    let drawn = String::from_utf8(out).expect("utf8");
+    assert_eq!(drawn, "PROMPT\r\n❯ abcdefgh\r\n  ij\r\n  z");
+}
+
+// An empty buffer still puts the cursor on the input line, and a redraw never
+// moves up by 0: xterm-compatible terminals read a 0 parameter as 1, which
+// would climb into the transcript line above and erase it with the clear.
+#[test]
+fn test_empty_buffer_keeps_the_cursor_on_the_input_line() {
+    let mut view = PromptView::new();
+    let mut out = Vec::new();
+    view.draw(&mut out, "P", "❯ ", "", 0, 80).expect("draw");
+    let first = String::from_utf8(out.clone()).expect("utf8");
+    assert_eq!(first, "P\r\n❯ ");
+
+    out.clear();
+    view.draw(&mut out, "P", "❯ ", "", 0, 80).expect("redraw");
+    let redraw = String::from_utf8(out).expect("utf8");
+    assert_eq!(redraw, "\x1b[1A\r\x1b[JP\r\n❯ ");
+}
+
+// Redraw clears the previously drawn region before repainting.
+#[test]
+fn test_prompt_view_repaint_clears_the_previous_region() {
+    let mut view = PromptView::new();
+    let mut out = Vec::new();
+    view.draw(&mut out, "P", "❯ ", "ab", 2, 80).expect("draw");
+    out.clear();
+    view.draw(&mut out, "P", "❯ ", "abc", 3, 80)
+        .expect("redraw");
+    let drawn = String::from_utf8(out).expect("utf8");
+    assert_eq!(drawn, "\x1b[1A\r\x1b[JP\r\n❯ abc");
+}
+
+// The caret moves with the editor cursor: the draw places the terminal caret
+// on `cursor`, and the next redraw clears from the caret's row, not the region
+// end, so it never climbs into the transcript above the prompt.
+#[test]
+fn test_prompt_view_places_the_caret_and_clears_from_its_row() {
+    let mut view = PromptView::new();
+    let mut out = Vec::new();
+    // Width 4, indent 2: "abcdef" wraps as "❯ ab" / "  cd" / "  ef".
+    // Cursor 1 sits between "a" and "b": column 3 (marker "❯ " is 2 wide).
+    view.draw(&mut out, "P", "❯ ", "abcdef", 1, 4)
+        .expect("draw");
+    let drawn = String::from_utf8(out.clone()).expect("utf8");
+    assert_eq!(drawn, "P\r\n❯ ab\r\n  cd\r\n  ef\x1b[2A\r\x1b[3C");
+
+    // Redraw from the caret's row: up 1 to the prompt line, not up 3.
+    out.clear();
+    view.draw(&mut out, "P", "❯ ", "abcdefg", 0, 4)
+        .expect("redraw");
+    let redraw = String::from_utf8(out).expect("utf8");
+    assert_eq!(
+        redraw,
+        "\x1b[1A\r\x1b[JP\r\n❯ ab\r\n  cd\r\n  ef\r\n  g\x1b[3A\r\x1b[2C"
+    );
+}
+
+// The answer is a single keypress: no Enter, and keys that are not answers are
+// ignored until one arrives.
+#[tokio::test]
+async fn test_render_answers_the_approval_question_without_enter() -> anyhow::Result<()> {
+    assert_eq!(render_one_approval("a").await, Decision::Allow);
+    assert_eq!(render_one_approval("s").await, Decision::AllowSession);
+    assert_eq!(render_one_approval("b").await, Decision::Block);
+    assert_eq!(render_one_approval("xyzab").await, Decision::Allow);
+    Ok(())
+}
+
+// In raw mode Ctrl-C is the byte 0x03, not a signal: it blocks the command and
+// ends the turn.
+#[tokio::test]
+async fn test_render_ctrl_c_byte_blocks_the_question() -> anyhow::Result<()> {
+    let (tx, rx) = mpsc::channel(10);
+    let (reply, answer) = oneshot::channel();
+    tx.send(Output::Approval {
+        command: "cargo test".to_owned(),
+        reason: None,
+        reply,
+    })
+    .await
+    .expect("question");
+    drop(tx);
+
+    let mut term = Terminal::from_reader(BufReader::new(Cursor::new(b"\x03".to_vec())));
+    let turn = render(rx, plain(), &mut term, Interrupt::new())
+        .await
+        .expect("render");
+    assert!(turn.is_interrupted(), "Ctrl-C ends the turn");
+    assert_eq!(
+        answer.await.expect("answer"),
+        Decision::Block,
+        "an interrupted command does not run"
+    );
     Ok(())
 }
 
@@ -419,4 +539,39 @@ async fn test_interrupt_blocks_a_pending_question() -> anyhow::Result<()> {
         "an interrupted command does not run"
     );
     Ok(())
+}
+
+// The caret may sit mid-region when a draw places it on the editor cursor.
+// settle moves it to the region bottom before the submitted newline, or the
+// transcript would overwrite stale input lines.
+#[test]
+fn test_settle_moves_the_caret_below_the_region() {
+    let mut view = PromptView::new();
+    let mut out = Vec::new();
+    // Cursor 5 is the `\n`: caret at the end of "first", one row above the
+    // region bottom.
+    view.draw(&mut out, "P", "❯ ", "first\nsecond", 5, 80)
+        .expect("draw");
+    let drawn = String::from_utf8(out.clone()).expect("utf8");
+    assert_eq!(drawn, "P\r\n❯ first\r\n  second\x1b[1A\r\x1b[7C");
+
+    out.clear();
+    view.settle(&mut out).expect("settle");
+    let settled = String::from_utf8(out).expect("utf8");
+    assert_eq!(settled, "\x1b[1B\r");
+}
+
+// The input marker is style-painted: its escape sequences consume no columns.
+// Counting its characters instead of its visible width would place the caret
+// 11 columns right of where it belongs and wrap the input 11 columns early.
+#[test]
+fn test_styled_marker_counts_visible_columns_only() {
+    let mut view = PromptView::new();
+    let mut out = Vec::new();
+    let marker = "\x1b[1;95m❯\x1b[0m ";
+    // Cursor 0: the caret lands on column 2, the marker's visible width.
+    view.draw(&mut out, "P", marker, "abc", 0, 80)
+        .expect("draw");
+    let drawn = String::from_utf8(out).expect("utf8");
+    assert_eq!(drawn, format!("P\r\n{marker}abc\r\x1b[2C"));
 }

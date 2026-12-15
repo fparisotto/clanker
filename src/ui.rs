@@ -14,6 +14,7 @@ use tracing::debug;
 use crate::agent::{
     CompactionReport, Interrupt, LastCall, Output, TokenLedger, TokenReason, TokenRow,
 };
+use crate::editor::{Event, LineEditor};
 use crate::tools::{ApprovalMode, Decision, TOOL_BASH, clip_chars};
 
 const RESET: &str = "\x1b[0m";
@@ -72,8 +73,8 @@ impl Ui {
         paint(self.ansi, style, text)
     }
 
-    /// The chat prompt line: context usage badge, read-only badge, yolo badge,
-    /// cursor.
+    /// The chat prompt line: context usage badge, read-only badge, yolo badge.
+    /// The cursor marker lives on the input line below, see [`Ui::input_marker`].
     pub fn prompt(&self, tokens: usize, window: usize) -> String {
         let percent = (tokens * 100).checked_div(window).unwrap_or(0);
         let usage = format!(
@@ -88,17 +89,19 @@ impl Ui {
         };
         let mut badge = String::new();
         if self.read_only {
-            badge.push_str(&format!("{} ", self.paint(DIM, "read-only")));
+            badge.push_str(&format!(" {}", self.paint(DIM, "read-only")));
         }
         if self.approval == ApprovalMode::Yolo {
-            badge.push_str(&format!("{} ", self.paint(DIM, "yolo")));
+            badge.push_str(&format!(" {}", self.paint(DIM, "yolo")));
         }
-        format!(
-            "{} {}{} ",
-            self.paint(color, &usage),
-            badge,
-            self.paint(BOLD_MAGENTA, "❯")
-        )
+        format!("{}{}", self.paint(color, &usage), badge)
+    }
+
+    /// The marker at the head of the input line, right before the text: the
+    /// cursor character. Its width should match [`INDENT`] so wrapped
+    /// continuation lines align under the first.
+    pub fn input_marker(&self) -> String {
+        format!("{} ", self.paint(BOLD_MAGENTA, "❯"))
     }
 
     /// One line announcing a compaction call about to run: the context it
@@ -347,6 +350,34 @@ fn paint(ansi: bool, style: &str, text: &str) -> String {
     }
 }
 
+/// The characters `s` adds to the screen: CSI escape sequences consume no
+/// columns. The input marker is style-painted, and the caret column and the
+/// wrap point are counted from this, not from `s.chars().count()`.
+///
+/// Counts characters, not wide-character columns: an emoji or CJK glyph in
+/// `s` overcounts by one per wide character.
+fn visible_len(s: &str) -> usize {
+    let mut cols = 0;
+    let mut rest = s;
+    while let Some(i) = rest.find('\x1b') {
+        cols += rest[..i].chars().count();
+        rest = &rest[i..];
+        // A CSI sequence ends at its final byte, 0x40..=0x7e, and the final
+        // byte is part of the sequence, not of the visible text.
+        if let Some(after) = rest.strip_prefix("\x1b[") {
+            match after.find(|c: char| ('@'..='~').contains(&c)) {
+                Some(end) => rest = &after[end + 1..],
+                // Unterminated: the rest of the string is the sequence.
+                None => rest = "",
+            }
+        } else {
+            // A lone or non-CSI escape: skip the ESC byte itself.
+            rest = &rest[1..];
+        }
+    }
+    cols + rest.chars().count()
+}
+
 /// Token counts read as thousands above 1000, like the prompt badge.
 fn fmt_tokens(tokens: u64) -> String {
     if tokens < 1000 {
@@ -525,6 +556,12 @@ impl Renderer<'_> {
     /// the only writer of stdout and the only reader of the terminal while a turn
     /// runs, so the question cannot interleave with the transcript.
     ///
+    /// The answer is a single keypress, read in raw mode: `a`/`y` allow, `s`
+    /// allows the session (the gate downgrades it on a tainted question),
+    /// `b`/`n` block. Any other key is ignored. Ctrl-C arrives as the byte
+    /// `\x03` while raw mode is on, because `ISIG` is off: it blocks the command
+    /// and ends the turn, the same as the interrupt signal path.
+    ///
     /// Ctrl-C answers a question that is still waiting: the command does not run,
     /// and the turn ends with the interrupt.
     async fn answer(
@@ -546,15 +583,31 @@ impl Renderer<'_> {
         self.write(&question)?;
         self.out.flush()?;
 
-        let decision = tokio::select! {
-            line = self.term.read_line() => match line? {
-                Some(line) => Decision::from_input(&line),
-                // End of input: nobody answered, the command does not run.
-                None => Decision::Block,
-            },
-            _ = self.interrupt.wait() => {
-                self.interrupted = true;
-                Decision::Block
+        // Raw mode lives only for the question: the guard is dropped before the
+        // turn continues, so SIGINT works again for the rest of it.
+        let decision = {
+            let _raw = RawGuard::enable(self.term.is_tty())?;
+            loop {
+                let byte = tokio::select! {
+                    byte = self.term.read_byte() => byte?,
+                    _ = self.interrupt.wait() => {
+                        self.interrupted = true;
+                        break Decision::Block;
+                    }
+                };
+                match byte {
+                    Some(b'a') | Some(b'y') => break Decision::Allow,
+                    Some(b's') => break Decision::AllowSession,
+                    Some(b'b') | Some(b'n') => break Decision::Block,
+                    Some(0x03) => {
+                        self.interrupted = true;
+                        break Decision::Block;
+                    }
+                    // End of input: nobody answered, the command does not run.
+                    None => break Decision::Block,
+                    // A key that is not an answer: keep waiting.
+                    Some(_) => continue,
+                }
             }
         };
         self.write(&format!("{}\n", self.ui.approval_decision(decision)))?;
@@ -574,12 +627,16 @@ impl Renderer<'_> {
 /// while the agent waits for an answer.
 pub struct Terminal {
     lines: Box<dyn AsyncBufRead + Unpin>,
+    /// Whether this terminal is the process's stdin terminal: raw mode is only
+    /// ever turned on for a real terminal, never for the reader a test injects.
+    tty: bool,
 }
 
 impl Terminal {
     pub fn new() -> Self {
         Self {
             lines: Box::new(BufReader::new(tokio::io::stdin())),
+            tty: io::stdin().is_terminal(),
         }
     }
 
@@ -589,22 +646,261 @@ impl Terminal {
     pub fn from_reader(reader: impl AsyncBufRead + Unpin + 'static) -> Self {
         Self {
             lines: Box::new(reader),
+            tty: false,
         }
     }
 
-    /// One input line, `None` at end of input.
-    pub async fn read_line(&mut self) -> io::Result<Option<String>> {
-        let mut line = String::new();
-        if self.lines.read_line(&mut line).await? == 0 {
+    /// Whether the input is a real terminal.
+    pub fn is_tty(&self) -> bool {
+        self.tty
+    }
+
+    /// One input byte, `None` at end of input. The prompt editor and the approval
+    /// reader read bytes: in raw mode keys arrive without line buffering.
+    pub async fn read_byte(&mut self) -> io::Result<Option<u8>> {
+        let buf = self.lines.fill_buf().await?;
+        if buf.is_empty() {
             return Ok(None);
         }
-        Ok(Some(line))
+        let byte = buf[0];
+        self.lines.consume(1);
+        Ok(Some(byte))
     }
 }
 
 impl Default for Terminal {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Raw mode for the duration of one interactive read: keys arrive as bytes, the
+/// terminal stops echoing, and `ISIG` turns off, so Ctrl-C is the byte `\x03`
+/// instead of a signal. Restored on every exit path, including panic. A
+/// terminal that is not a real tty gets a no-op guard.
+pub struct RawGuard {
+    active: bool,
+}
+
+impl RawGuard {
+    pub fn enable(tty: bool) -> io::Result<Self> {
+        if tty {
+            crossterm::terminal::enable_raw_mode()?;
+        }
+        Ok(Self { active: tty })
+    }
+}
+
+impl Drop for RawGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+}
+
+/// Bracketed paste mode (`DECSET 2004`) for the duration of one interactive
+/// read: the terminal wraps a paste in `\x1b[200~ ... \x1b[201~`, so pasted
+/// newlines insert into the buffer instead of submitting. A write that fails is
+/// ignored: the worst case is the pre-bracketed-paste behaviour.
+pub struct PasteGuard {
+    active: bool,
+}
+
+impl PasteGuard {
+    pub fn enable(tty: bool) -> Self {
+        let active = tty;
+        if active {
+            let _ = io::stdout().write_all(b"\x1b[?2004h");
+        }
+        Self { active }
+    }
+}
+
+impl Drop for PasteGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = io::stdout().write_all(b"\x1b[?2004l");
+        }
+    }
+}
+
+/// The repaintable region of the chat prompt: the badge line and the input
+/// below it. Every draw clears the region it drew last and repaints, so the
+/// input can grow, wrap, and shrink without leaving stale characters.
+pub struct PromptView {
+    rows: usize,
+    /// Region row the caret was placed on by the last draw.
+    cursor_row: usize,
+}
+
+/// The indent of the input lines below the prompt.
+const INDENT: &str = "  ";
+
+impl PromptView {
+    pub fn new() -> Self {
+        Self {
+            rows: 0,
+            cursor_row: 0,
+        }
+    }
+
+    /// Repaint the prompt, the input line and `text`, then place the terminal
+    /// caret on `text`'s char index `cursor`. `width` is the terminal width in
+    /// columns; lines wrap at it. The input line is always drawn, even
+    /// when the buffer is empty, so the cursor (after `marker`) always blinks
+    /// on its own line below the prompt.
+    ///
+    /// Newlines are written as `\r\n`: drawing runs in raw mode, where the tty
+    /// does not translate `\n` to a carriage return plus line feed.
+    ///
+    /// Wrapping counts characters, not display columns: a wide character
+    /// (CJK) can push its line one column past the edge.
+    pub fn draw(
+        &mut self,
+        out: &mut impl Write,
+        prompt: &str,
+        marker: &str,
+        text: &str,
+        cursor: usize,
+        width: usize,
+    ) -> io::Result<()> {
+        // The move-up parameter must never be 0: xterm-compatible terminals
+        // read 0 as 1 and would climb into the transcript line above, which
+        // the clear below then erases. The caret is never on the prompt line,
+        // so `cursor_row - 1` is at least 1 once something was drawn. With
+        // the input line always drawn the region is at least two rows, so the
+        // guard only covers the first draw, where there is nothing to move
+        // over. The move-up counts from the caret's row, not the region end:
+        // the last draw may have left the caret mid-region.
+        if self.rows > 1 {
+            write!(out, "\x1b[{}A\r\x1b[J", self.cursor_row - 1)?;
+        }
+        write!(out, "{prompt}")?;
+        write!(out, "\r\n{marker}")?;
+        let mut rows = 2;
+        let mut col = visible_len(marker);
+        let mut caret_row = rows;
+        let mut caret_col = col;
+        let mut index = 0;
+        for ch in text.chars() {
+            if index == cursor {
+                caret_row = rows;
+                caret_col = col;
+            }
+            index += 1;
+            if ch == '\n' || col >= width {
+                write!(out, "\r\n{INDENT}")?;
+                rows += 1;
+                col = INDENT.chars().count();
+                if ch == '\n' {
+                    continue;
+                }
+            }
+            write!(out, "{ch}")?;
+            col += 1;
+        }
+        if cursor >= index {
+            caret_row = rows;
+            caret_col = col;
+        }
+        self.rows = rows;
+        self.cursor_row = caret_row;
+        // Place the terminal caret on the editor cursor. Skip the movement
+        // when it is already where the text left it, at the end of the draw.
+        if caret_row != rows || caret_col != col {
+            let up = rows - caret_row;
+            if up > 0 {
+                write!(out, "\x1b[{up}A")?;
+            }
+            write!(out, "\r")?;
+            if caret_col > 0 {
+                write!(out, "\x1b[{caret_col}C")?;
+            }
+        }
+        out.flush()
+    }
+
+    /// Move the terminal caret to the row right below the last drawn line and
+    /// return it to column 0. The caret may sit mid-region after a draw
+    /// placed it on the editor cursor; a newline written from there would
+    /// leave stale input lines behind for the transcript to overwrite.
+    pub fn settle(&self, out: &mut impl Write) -> io::Result<()> {
+        let down = self.rows.saturating_sub(self.cursor_row);
+        if down > 0 {
+            write!(out, "\x1b[{down}B")?;
+        }
+        write!(out, "\r")?;
+        out.flush()
+    }
+}
+
+impl Default for PromptView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The terminal width in columns: queried fresh, 80 when the input is not a
+/// tty or the query fails. Every draw asks again, so a resize during typing
+/// is picked up by the next repaint instead of wrapping at a stale width.
+fn terminal_width(term: &Terminal) -> usize {
+    if term.is_tty() {
+        crossterm::terminal::size()
+            .map(|(cols, _)| cols as usize)
+            .unwrap_or(80)
+    } else {
+        80
+    }
+}
+
+/// Read one prompt submission from `term` with `editor` (which keeps the
+/// history across calls): raw mode and bracketed paste while it is read, the
+/// prompt and the input repainted on every edit. `marker` heads the input
+/// line. Ctrl-C cancels the input line and reads on; Ctrl-D on an empty
+/// buffer, and end of input, return `None`.
+///
+/// The submitted text ends with a newline on stdout, so the turn that follows
+/// starts at the beginning of a line.
+pub async fn read_input(
+    term: &mut Terminal,
+    editor: &mut LineEditor,
+    prompt: &str,
+    marker: &str,
+) -> io::Result<Option<String>> {
+    let _raw = RawGuard::enable(term.is_tty())?;
+    let _paste = PasteGuard::enable(term.is_tty());
+    let mut view = PromptView::new();
+    let mut out = io::stdout();
+    view.draw(&mut out, prompt, marker, "", 0, terminal_width(term))?;
+    loop {
+        let Some(byte) = term.read_byte().await? else {
+            return Ok(None);
+        };
+        let width = terminal_width(term);
+        for event in editor.feed(&[byte]) {
+            match event {
+                Event::Changed | Event::Cancelled => view.draw(
+                    &mut out,
+                    prompt,
+                    marker,
+                    &editor.buffer(),
+                    editor.cursor(),
+                    width,
+                )?,
+                Event::Submitted(text) => {
+                    // Still in raw mode here: the newline needs its carriage
+                    // return so the next turn starts at column 0. Settle the
+                    // caret at the region bottom first: the last draw may
+                    // have left it mid-region.
+                    view.settle(&mut out)?;
+                    out.write_all(b"\r\n")?;
+                    out.flush()?;
+                    return Ok(Some(text));
+                }
+                Event::Eof => return Ok(None),
+            }
+        }
     }
 }
 

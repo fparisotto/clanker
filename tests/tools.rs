@@ -2365,24 +2365,6 @@ async fn test_gate_a_missing_renderer_blocks_the_command() {
     assert_eq!(gate.check("ls", false).await, Decision::Block);
 }
 
-#[test]
-fn test_decision_from_input() {
-    for input in ["a", "A", " a ", "allow", "y", "YES"] {
-        assert_eq!(Decision::from_input(input), Decision::Allow, "{input}");
-    }
-    for input in ["s", "S", "session"] {
-        assert_eq!(
-            Decision::from_input(input),
-            Decision::AllowSession,
-            "{input}"
-        );
-    }
-    // Empty input and an unknown word are the safe answer: no command.
-    for input in ["", "  \r\n", "b", "block", "n", "no", "allow all"] {
-        assert_eq!(Decision::from_input(input), Decision::Block, "{input}");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The structured shapes: `data` pinned against the declared OutputSchema docs
 // (CODEMODE_V2_PLAN section 3). A format change is a deliberate edit here and

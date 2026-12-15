@@ -12,6 +12,7 @@ pub mod agent;
 pub mod cli;
 pub mod codemode;
 pub mod compaction;
+pub mod editor;
 pub mod llamacpp_client;
 pub mod skills;
 pub mod ssrf;
