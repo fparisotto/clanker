@@ -116,8 +116,10 @@ async fn fetch_internal(
             .user_agent(USER_AGENT)
             .timeout(limits.timeout);
         // DNS pinning: connect to the exact validated addresses. An IP-literal
-        // host needs no pin: there is no name to re-resolve.
-        if host.parse::<std::net::IpAddr>().is_err() {
+        // host needs no pin: there is no name to re-resolve. No addresses means
+        // a proxy intercepts the URL: the client connects to the proxy, so the
+        // target has no connection here to pin.
+        if !addrs.is_empty() && host.parse::<std::net::IpAddr>().is_err() {
             builder = builder.resolve_to_addrs(&host, &addrs);
         }
         let client = builder

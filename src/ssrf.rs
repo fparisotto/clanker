@@ -17,6 +17,13 @@
 //! `allow_local` (`--allow-local-fetch`) lifts step 2 for the user's explicit
 //! opt-in; steps 1, 3 and 4 always apply.
 //!
+//! Proxies lift steps 2 and 3 by routing: when the environment's proxy
+//! variables intercept a URL, the HTTP client connects to the proxy, and the
+//! proxy resolves the target on its own network. The target's addresses are
+//! never dialed from here, so resolving and checking them guards nothing.
+//! The detection uses the same matcher the client builds by default, so the
+//! guard cannot claim "proxied" where the client connects directly.
+//!
 //! Out of scope: exfiltration to a public host the attacker controls, and
 //! injected text entering the context in the first place. The guard stops the
 //! fetch primitive, not injection.
@@ -26,6 +33,8 @@ use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use std::net::SocketAddr;
 
+use http::Uri;
+use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::Url;
 use tokio::net::lookup_host;
 
@@ -108,10 +117,16 @@ pub async fn resolve(host: &str, port: u16, allow_local: bool) -> Result<Vec<Soc
     Ok(addrs)
 }
 
-/// Validate a URL for fetching: the scheme allowlist, then resolve the host
-/// and check every address. The returned addresses pin the connection.
+/// Validate a URL for fetching: the scheme allowlist, then the proxy check,
+/// then resolve the host and check every address. The returned addresses pin
+/// the connection. The list is empty when a proxy intercepts the URL: the
+/// client connects to the proxy, never to the URL's own host, so there is no
+/// direct connection to pin and no addresses of ours to check.
 pub async fn validate(url: &Url, allow_local: bool) -> Result<Vec<SocketAddr>, String> {
     check_scheme(url)?;
+    if proxy_intercepts(url) {
+        return Ok(Vec::new());
+    }
     let host = url
         .host_str()
         .ok_or_else(|| format!("Refusing to fetch '{url}': the URL has no host"))?;
@@ -119,4 +134,19 @@ pub async fn validate(url: &Url, allow_local: bool) -> Result<Vec<SocketAddr>, S
         .port_or_known_default()
         .ok_or_else(|| format!("Refusing to fetch '{url}': no default port for its scheme"))?;
     resolve(host, port, allow_local).await
+}
+
+/// True when the environment routes `url` through a proxy: the `HTTP_PROXY`,
+/// `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` variables, matched exactly the
+/// way the HTTP client matches them.
+pub fn proxy_intercepts(url: &Url) -> bool {
+    intercepts(&Matcher::from_system(), url)
+}
+
+/// [`proxy_intercepts`] against a given matcher, for tests that pin the
+/// routing rules without touching the process environment.
+pub fn intercepts(matcher: &Matcher, url: &Url) -> bool {
+    url.as_str()
+        .parse::<Uri>()
+        .is_ok_and(|uri| matcher.intercept(&uri).is_some())
 }
