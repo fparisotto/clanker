@@ -44,7 +44,7 @@ clanker [OPTIONS] <COMMAND>
 | `--reserve-tokens` | window/8, min 4096 | Tokens kept free of the window for the answer. |
 | `--keep-recent-tokens` | window/4 | Newest tokens kept verbatim when compacting. |
 | `--no-auto-compact` | off | Never compact automatically; use `/compact`. |
-| `--read-only` | env `CLANKER_READ_ONLY`, off | Only the read tools are permitted. |
+| `--profile` | env `CLANKER_PROFILE`, `full` | Tool profile: `full` carries every tool, `read-only` drops write_file, edit_file and bash, `offline` drops the web tools. |
 | `--tool-strict` | env `CLANKER_TOOL_STRICT`, off | Advertise the strict tool schemas, `strict: true` on every tool. |
 | `--yolo` | env `CLANKER_YOLO`, off | Run bash commands without asking. Off means: ask for every command. |
 | `--skills <path>` | none | Load skills from this path, repeatable. A path may be a skills directory or a single `.md` file. |
@@ -71,7 +71,7 @@ clanker [OPTIONS] <COMMAND>
 | `RUST_LOG` | tracing filter, default `info`. |
 | `NO_COLOR` | disable ANSI colors. |
 | `CLANKER_API_KEY` | default for `--api-key`. |
-| `CLANKER_READ_ONLY` | default for `--read-only`. |
+| `CLANKER_PROFILE` | default for `--profile`. |
 | `CLANKER_TOOL_STRICT` | default for `--tool-strict`. |
 | `CLANKER_YOLO` | default for `--yolo`. |
 | `CLANKER_NO_SKILLS` | default for `--no-skills`. |
@@ -87,14 +87,14 @@ clanker [OPTIONS] <COMMAND>
 | `read_file` | read | Numbered lines, 50 KiB per call, `offset`/`limit` paging. Lines over 4 KiB are cut at a character boundary. |
 | `list_dir` | read | One directory level, `.git` and gitignored entries skipped. |
 | `grep` | read | Regex over a glob, at most 200 matching lines. |
-| `codemode` | read + write | Runs a Python script in a sandbox. The script calls the other tools as async functions, batches with `asyncio.gather`, and filters large output before it reaches the conversation. `bash` inside a script passes the same approval gate, and is not available under `--read-only`. |
+| `codemode` | read + write | Runs a Python script in a sandbox. The script calls the other tools as async functions, batches with `asyncio.gather`, and filters large output before it reaches the conversation. `bash` inside a script passes the same approval gate, and is not available under the read-only profile. |
 | `write_file` | write | Create or overwrite, parent directories created. |
 | `edit_file` | write | Exact, non-overlapping text replacements. |
 | `bash` | write | `bash -c`, 120 s default timeout, keeps the output tail. Needs the user's approval, see below. |
 | `web_search` | read | Search a SearXNG instance (`--searxng-url`): ranked results with title, URL and a snippet capped at 500 characters, plus any engine-provided answers. |
 | `web_fetch` | read | Fetch a URL as markdown: article extraction, sanitizing and markdown for HTML; plain text, JSON and markdown pass through. Non-public addresses are refused, see below. |
 
-`write_file` and `edit_file` refuse paths outside the working directory. The read tools have no path restriction, so the model can read dependency sources outside the repository. `--read-only` advertises only the read tools and refuses the others at dispatch.
+`write_file` and `edit_file` refuse paths outside the working directory. The read tools have no path restriction, so the model can read dependency sources outside the repository. The profile gates the rest: `read-only` advertises only the read and web tools, `offline` drops the web tools, and a gated tool is refused at dispatch.
 
 ### Command approval
 
@@ -111,7 +111,7 @@ bash · /bin/bash
 
 One letter, Enter. `a` runs the command, `b` does not, `s` runs it and stops asking for the rest of the session. An empty line or an unknown word blocks. A blocked command never runs, and the model reads it as a tool failure with the instruction to report it and not retry it. The question has no timeout: the turn waits as long as you think. Ctrl-C answers a waiting question as a block.
 
-`--yolo` (env `CLANKER_YOLO`) skips the questions and runs every command. `prompt` with no terminal to read an answer from refuses to start when it can run commands: pass `--read-only` (no bash tool, nothing to ask), pass `--yolo`, or run `clanker chat`.
+`--yolo` (env `CLANKER_YOLO`) skips the questions and runs every command. `prompt` with no terminal to read an answer from refuses to start when it can run commands: pass `--profile read-only` (no bash tool, nothing to ask), pass `--yolo`, or run `clanker chat`.
 
 An `AGENTS.md` in the working directory is injected into the system prompt as project instructions.
 

@@ -14,7 +14,9 @@ use clanker::codemode::CodemodeStore;
 use clanker::editor::LineEditor;
 use clanker::llamacpp_client::{ChatMessage, DEFAULT_READ_TIMEOUT_SECS, LlamaCppClient, Model};
 use clanker::skills::SkillScope;
-use clanker::tools::{ApprovalGate, ApprovalMode, INTERRUPTED, NO_BASH, WebConfig, bash_program};
+use clanker::tools::{
+    ApprovalGate, ApprovalMode, INTERRUPTED, NO_BASH, ToolPolicy, WebConfig, bash_program,
+};
 use clanker::ui::{self, Terminal, Ui, render};
 use clap::{Parser, Subcommand};
 use reqwest::Url;
@@ -92,11 +94,14 @@ async fn main() -> anyhow::Result<()> {
             // the turn runs: a session with no terminal cannot answer an approval
             // question. A read-only session offers no bash command, so it has
             // nothing to answer. Say it before the provider is contacted.
-            if !args.options.yolo && !args.options.read_only && !io::stdin().is_terminal() {
+            if !args.options.yolo
+                && args.options.profile != ToolPolicy::ReadOnly
+                && !io::stdin().is_terminal()
+            {
                 anyhow::bail!(
                     "'prompt' has no terminal to ask in, and ask-mode approval needs one. Run \
-                     'clanker chat', pass --read-only, or pass --yolo to run commands without \
-                     asking."
+                     'clanker chat', pass --profile read-only, or pass --yolo to run commands \
+                     without asking."
                 );
             }
             let model = load_model(&client, args.options.model.clone()).await?;
@@ -327,7 +332,7 @@ async fn boot_session(
     let ui = Ui::new(
         options.show_reasoning,
         options.show_summary,
-        options.read_only,
+        options.profile,
     )
     .with_approval(approval);
     // The bash program of the whole session, named once, before the first

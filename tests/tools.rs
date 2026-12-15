@@ -118,7 +118,7 @@ async fn read_file(path: &Path, limit: Option<u32>, offset: Option<u32>) -> Stri
     if let Some(offset) = offset {
         obj.insert("offset".to_owned(), json!(offset));
     }
-    call(ToolPolicy::ReadWrite, Path::new("/"), TOOL_READ_FILE, args)
+    call(ToolPolicy::Full, Path::new("/"), TOOL_READ_FILE, args)
         .await
         .expect("read file")
 }
@@ -145,7 +145,7 @@ for i in range(1, 101):
     tokio::fs::write(&target, content).await?;
 
     let args = json!({"path": target, "edits": [{"oldText": "FizBuz", "newText": "FizzBuzz"}]});
-    let result = call(ToolPolicy::ReadWrite, tempdir.path(), TOOL_EDIT_FILE, args)
+    let result = call(ToolPolicy::Full, tempdir.path(), TOOL_EDIT_FILE, args)
         .await
         .expect("edit");
     assert_eq!(
@@ -177,7 +177,7 @@ async fn test_tool_call_list_dir() -> anyhow::Result<()> {
     tokio::fs::write(tempdir.path().join("file2.txt"), "echo").await?;
 
     let args = json!({"path": tempdir.path()});
-    let result = call(ToolPolicy::ReadWrite, tempdir.path(), TOOL_LIST_DIR, args)
+    let result = call(ToolPolicy::Full, tempdir.path(), TOOL_LIST_DIR, args)
         .await
         .expect("list dir");
     let mut lines: Vec<_> = result.lines().collect();
@@ -275,7 +275,7 @@ async fn test_tool_call_grep() -> anyhow::Result<()> {
     let base_path = tempdir.path().to_str().expect("valid path").to_owned();
 
     let args = json!({"root": tempdir.path(), "glob": "**/*.txt", "regex": needle});
-    let result = call(ToolPolicy::ReadWrite, tempdir.path(), TOOL_GREP, args)
+    let result = call(ToolPolicy::Full, tempdir.path(), TOOL_GREP, args)
         .await
         .expect("grep");
     // The walker order depends on the file system, so compare the per-file blocks sorted.
@@ -306,7 +306,7 @@ async fn test_tool_call_grep_reports_read_errors() -> anyhow::Result<()> {
     tokio::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).await?;
 
     let result = call(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         tempdir.path(),
         TOOL_GREP,
         grep_args(tempdir.path()),
@@ -329,7 +329,7 @@ async fn run_edit_file_value(
     tokio::fs::write(&target, content).await?;
 
     let args = json!({"path": target, "edits": edits});
-    let result = call(ToolPolicy::ReadWrite, tempdir.path(), TOOL_EDIT_FILE, args).await;
+    let result = call(ToolPolicy::Full, tempdir.path(), TOOL_EDIT_FILE, args).await;
     let new_content = tokio::fs::read_to_string(&target).await?;
     Ok((result, new_content))
 }
@@ -441,7 +441,7 @@ async fn test_tool_call_edit_file_ambiguous_match() -> anyhow::Result<()> {
 async fn test_tool_call_edit_file_requires_path() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let args = json!({"edits": [{"oldText": "a", "newText": "b"}]});
-    let err = call(ToolPolicy::ReadWrite, root.path(), TOOL_EDIT_FILE, args)
+    let err = call(ToolPolicy::Full, root.path(), TOOL_EDIT_FILE, args)
         .await
         .expect_err("missing path");
     assert_eq!(
@@ -454,7 +454,7 @@ async fn test_tool_call_edit_file_requires_path() -> anyhow::Result<()> {
 
 #[test]
 fn test_bash_tool_default_timeout() {
-    let bash_tool = ToolPolicy::ReadWrite
+    let bash_tool = ToolPolicy::Full
         .schemas(SchemaMode::Standard)
         .into_iter()
         .find(|tool| {
@@ -474,7 +474,7 @@ async fn test_tool_call_write_file_new_path() -> anyhow::Result<()> {
     let target = tempdir.path().join("new_dir").join("new_file.txt");
 
     let args = json!({"path": target, "content": "hello"});
-    let result = call(ToolPolicy::ReadWrite, tempdir.path(), TOOL_WRITE_FILE, args)
+    let result = call(ToolPolicy::Full, tempdir.path(), TOOL_WRITE_FILE, args)
         .await
         .expect("write file");
     assert_eq!(
@@ -487,7 +487,7 @@ async fn test_tool_call_write_file_new_path() -> anyhow::Result<()> {
     let outside_target = outside.path().join("outside.txt");
     let args = json!({"path": outside_target, "content": "hello"});
     assert!(
-        call(ToolPolicy::ReadWrite, tempdir.path(), TOOL_WRITE_FILE, args)
+        call(ToolPolicy::Full, tempdir.path(), TOOL_WRITE_FILE, args)
             .await
             .is_err()
     );
@@ -498,7 +498,7 @@ async fn test_tool_call_write_file_new_path() -> anyhow::Result<()> {
     // The ancestor `missing` does not exist, so the write itself fails here. The resolved
     // check is covered by test_tool_call_write_file_refuses_parent_escape.
     assert!(
-        call(ToolPolicy::ReadWrite, tempdir.path(), TOOL_WRITE_FILE, args)
+        call(ToolPolicy::Full, tempdir.path(), TOOL_WRITE_FILE, args)
             .await
             .is_err()
     );
@@ -514,7 +514,7 @@ async fn test_tool_call_write_file_refuses_parent_escape() -> anyhow::Result<()>
     // An existing intermediate directory: the '..' tail resolves outside the root.
     let escape = root.path().join("a/../../escape.txt");
     let args = json!({"path": escape, "content": "x"});
-    let err = call(ToolPolicy::ReadWrite, root.path(), TOOL_WRITE_FILE, args)
+    let err = call(ToolPolicy::Full, root.path(), TOOL_WRITE_FILE, args)
         .await
         .expect_err("parent escape");
     assert!(err.contains("is not a child of root dir"), "{err}");
@@ -527,7 +527,7 @@ async fn test_tool_call_write_file_refuses_parent_escape() -> anyhow::Result<()>
 
     // The same shape, staying inside the root, is the normal case.
     let args = json!({"path": inner.join("../b/ok.txt"), "content": "x"});
-    call(ToolPolicy::ReadWrite, root.path(), TOOL_WRITE_FILE, args)
+    call(ToolPolicy::Full, root.path(), TOOL_WRITE_FILE, args)
         .await
         .expect("inside root");
     assert_eq!(
@@ -548,7 +548,7 @@ async fn test_tool_call_write_file_refuses_symlink_escape() -> anyhow::Result<()
 
     // `root/link` points outside: canonicalize follows it, so the write is refused.
     let args = json!({"path": root.path().join("link/x.txt"), "content": "x"});
-    let err = call(ToolPolicy::ReadWrite, root.path(), TOOL_WRITE_FILE, args)
+    let err = call(ToolPolicy::Full, root.path(), TOOL_WRITE_FILE, args)
         .await
         .expect_err("symlink escape");
     assert!(err.contains("is not a child of root dir"), "{err}");
@@ -556,7 +556,7 @@ async fn test_tool_call_write_file_refuses_symlink_escape() -> anyhow::Result<()
 
     // A link that stays inside the root is a normal write.
     let args = json!({"path": root.path().join("inner_link/ok.txt"), "content": "x"});
-    call(ToolPolicy::ReadWrite, root.path(), TOOL_WRITE_FILE, args)
+    call(ToolPolicy::Full, root.path(), TOOL_WRITE_FILE, args)
         .await
         .expect("inside link");
     assert_eq!(tokio::fs::read_to_string(inner.join("ok.txt")).await?, "x");
@@ -712,14 +712,9 @@ async fn test_tool_call_read_file_total_is_a_lower_bound() -> anyhow::Result<()>
 async fn test_tool_call_write_file_argument_errors() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
 
-    let err = call(
-        ToolPolicy::ReadWrite,
-        root.path(),
-        TOOL_WRITE_FILE,
-        json!({}),
-    )
-    .await
-    .expect_err("missing path");
+    let err = call(ToolPolicy::Full, root.path(), TOOL_WRITE_FILE, json!({}))
+        .await
+        .expect_err("missing path");
     assert_eq!(
         err,
         "Invalid arguments for tool 'write_file': missing required property \"path\"; missing \
@@ -728,7 +723,7 @@ async fn test_tool_call_write_file_argument_errors() -> anyhow::Result<()> {
 
     let path = root.path().join("f.txt");
     let err = call(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         TOOL_WRITE_FILE,
         json!({"path": path}),
@@ -743,7 +738,7 @@ async fn test_tool_call_write_file_argument_errors() -> anyhow::Result<()> {
 
     // A content the model sent as a number is rejected before the file is written.
     let err = call(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         TOOL_WRITE_FILE,
         json!({"path": path, "content": 7}),
@@ -761,14 +756,9 @@ async fn test_tool_call_write_file_argument_errors() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_tool_call_read_file_requires_path() -> anyhow::Result<()> {
-    let err = call(
-        ToolPolicy::ReadWrite,
-        Path::new("/"),
-        TOOL_READ_FILE,
-        json!({}),
-    )
-    .await
-    .expect_err("missing path");
+    let err = call(ToolPolicy::Full, Path::new("/"), TOOL_READ_FILE, json!({}))
+        .await
+        .expect_err("missing path");
     assert_eq!(
         err,
         "Invalid arguments for tool 'read_file': missing required property \"path\". Expected: \
@@ -776,7 +766,7 @@ async fn test_tool_call_read_file_requires_path() -> anyhow::Result<()> {
     );
 
     let err = call(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         Path::new("/"),
         TOOL_READ_FILE,
         json!({"path": 7}),
@@ -797,7 +787,7 @@ async fn test_tool_call_bash_failure_output() -> anyhow::Result<()> {
     // A failed command is a value, not an error: the model reads the FAILED
     // text, a script reads `exit_code` (the flip of CODEMODE_V2_PLAN 2.3).
     let output = handle_tool_call(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         SchemaMode::Standard,
         Path::new("/"),
         TOOL_BASH,
@@ -824,7 +814,7 @@ async fn test_tool_call_bash_failure_output() -> anyhow::Result<()> {
 #[tokio::test]
 async fn test_tool_call_bash_truncates_output() -> anyhow::Result<()> {
     let args = json!({"command": "seq 1 1000"});
-    let output = call(ToolPolicy::ReadWrite, Path::new("/"), TOOL_BASH, args)
+    let output = call(ToolPolicy::Full, Path::new("/"), TOOL_BASH, args)
         .await
         .expect("command succeeds");
     assert!(
@@ -840,7 +830,7 @@ async fn test_tool_call_bash_truncates_output() -> anyhow::Result<()> {
 async fn test_tool_call_bash_timeout_kills_command() -> anyhow::Result<()> {
     let args = json!({"command": "sleep 5", "timeout": 1});
     let start = Instant::now();
-    let err = call(ToolPolicy::ReadWrite, Path::new("/"), TOOL_BASH, args)
+    let err = call(ToolPolicy::Full, Path::new("/"), TOOL_BASH, args)
         .await
         .expect_err("timeout");
     assert!(err.contains("and was killed"), "{err}");
@@ -857,13 +847,13 @@ async fn test_tool_call_bash_timeout_kills_command() -> anyhow::Result<()> {
 async fn test_tool_call_bash_timeout_string() -> anyhow::Result<()> {
     // A timeout the model sent as a numeric string is accepted.
     let args = json!({"command": "sleep 0.2", "timeout": "5"});
-    call(ToolPolicy::ReadWrite, Path::new("/"), TOOL_BASH, args)
+    call(ToolPolicy::Full, Path::new("/"), TOOL_BASH, args)
         .await
         .expect("numeric string timeout");
 
     // A non-numeric string is rejected by the schema, before the command runs.
     let args = json!({"command": "sleep 1", "timeout": "soon"});
-    let err = call(ToolPolicy::ReadWrite, Path::new("/"), TOOL_BASH, args)
+    let err = call(ToolPolicy::Full, Path::new("/"), TOOL_BASH, args)
         .await
         .expect_err("bad timeout");
     assert_eq!(
@@ -888,14 +878,9 @@ async fn test_tool_call_bash_requires_command() -> anyhow::Result<()> {
         (json!({}), "missing required property \"command\""),
     ];
     for (args, expected) in cases {
-        let err = call(
-            ToolPolicy::ReadWrite,
-            Path::new("/"),
-            TOOL_BASH,
-            args.clone(),
-        )
-        .await
-        .expect_err("no command");
+        let err = call(ToolPolicy::Full, Path::new("/"), TOOL_BASH, args.clone())
+            .await
+            .expect_err("no command");
         assert!(
             err.starts_with(&format!("Invalid arguments for tool 'bash': {expected}")),
             "{args}: {err}"
@@ -911,19 +896,14 @@ async fn test_tool_call_list_dir_errors() -> anyhow::Result<()> {
     let file = root.join("file.txt");
     tokio::fs::write(&file, "x").await?;
 
-    let err = call(
-        ToolPolicy::ReadWrite,
-        root,
-        TOOL_LIST_DIR,
-        json!({"path": file}),
-    )
-    .await
-    .expect_err("not a dir");
+    let err = call(ToolPolicy::Full, root, TOOL_LIST_DIR, json!({"path": file}))
+        .await
+        .expect_err("not a dir");
     assert_eq!(err, format!("Not a directory: {}", file.display()));
 
     let missing = root.join("missing");
     let err = call(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root,
         TOOL_LIST_DIR,
         json!({"path": missing}),
@@ -938,7 +918,7 @@ async fn test_tool_call_list_dir_errors() -> anyhow::Result<()> {
         "{err}"
     );
 
-    let err = call(ToolPolicy::ReadWrite, root, TOOL_LIST_DIR, json!({}))
+    let err = call(ToolPolicy::Full, root, TOOL_LIST_DIR, json!({}))
         .await
         .expect_err("no path");
     assert_eq!(
@@ -952,7 +932,7 @@ async fn test_tool_call_list_dir_errors() -> anyhow::Result<()> {
     tokio::fs::create_dir(&empty).await?;
     assert_eq!(
         call(
-            ToolPolicy::ReadWrite,
+            ToolPolicy::Full,
             root,
             TOOL_LIST_DIR,
             json!({"path": empty})
@@ -971,14 +951,14 @@ async fn test_tool_call_grep_argument_errors() -> anyhow::Result<()> {
 
     let mut args = grep_args(root).as_object_mut().expect("object").clone();
     args.insert("regex".to_owned(), json!("("));
-    let err = call(ToolPolicy::ReadWrite, root, TOOL_GREP, Value::Object(args))
+    let err = call(ToolPolicy::Full, root, TOOL_GREP, Value::Object(args))
         .await
         .expect_err("bad regex");
     assert!(err.starts_with("Invalid regex, error: "), "{err}");
 
     let mut args = grep_args(root).as_object_mut().expect("object").clone();
     args.insert("glob".to_owned(), json!("**/[a-z"));
-    let err = call(ToolPolicy::ReadWrite, root, TOOL_GREP, Value::Object(args))
+    let err = call(ToolPolicy::Full, root, TOOL_GREP, Value::Object(args))
         .await
         .expect_err("bad glob");
     assert!(err.starts_with("Invalid glob, error: "), "{err}");
@@ -986,7 +966,7 @@ async fn test_tool_call_grep_argument_errors() -> anyhow::Result<()> {
     for key in ["root", "glob", "regex"] {
         let mut args = grep_args(root).as_object_mut().expect("object").clone();
         args.remove(key);
-        let err = call(ToolPolicy::ReadWrite, root, TOOL_GREP, Value::Object(args))
+        let err = call(ToolPolicy::Full, root, TOOL_GREP, Value::Object(args))
             .await
             .expect_err("missing arg");
         assert_eq!(
@@ -1002,7 +982,7 @@ async fn test_tool_call_grep_argument_errors() -> anyhow::Result<()> {
     let mut args = grep_args(root).as_object_mut().expect("object").clone();
     args.insert("regex".to_owned(), json!("nothing-here"));
     assert_eq!(
-        call(ToolPolicy::ReadWrite, root, TOOL_GREP, Value::Object(args))
+        call(ToolPolicy::Full, root, TOOL_GREP, Value::Object(args))
             .await
             .expect("grep"),
         ""
@@ -1010,7 +990,7 @@ async fn test_tool_call_grep_argument_errors() -> anyhow::Result<()> {
 
     // A root that does not exist is reported in the result, the call succeeds.
     let missing = root.join("missing");
-    let result = call(ToolPolicy::ReadWrite, root, TOOL_GREP, grep_args(&missing))
+    let result = call(ToolPolicy::Full, root, TOOL_GREP, grep_args(&missing))
         .await
         .expect("grep");
     assert!(result.starts_with("Errors:\n"), "{result}");
@@ -1024,7 +1004,7 @@ async fn test_tool_call_grep_match_limit() -> anyhow::Result<()> {
     tokio::fs::write(tempdir.path().join("many.txt"), many).await?;
 
     let result = call(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         tempdir.path(),
         TOOL_GREP,
         grep_args(tempdir.path()),
@@ -1049,7 +1029,7 @@ async fn test_tool_call_grep_cuts_long_lines() -> anyhow::Result<()> {
     tokio::fs::write(tempdir.path().join("long.txt"), &long).await?;
 
     let result = call(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         tempdir.path(),
         TOOL_GREP,
         grep_args(tempdir.path()),
@@ -1076,14 +1056,9 @@ async fn test_tool_call_list_dir_filters() -> anyhow::Result<()> {
         tokio::fs::create_dir(root.join(dir)).await?;
     }
 
-    let result = call(
-        ToolPolicy::ReadWrite,
-        root,
-        TOOL_LIST_DIR,
-        json!({"path": root}),
-    )
-    .await
-    .expect("list dir");
+    let result = call(ToolPolicy::Full, root, TOOL_LIST_DIR, json!({"path": root}))
+        .await
+        .expect("list dir");
     let prefix = format!("{}/", root.display());
     let names: Vec<_> = result
         .lines()
@@ -1099,7 +1074,7 @@ async fn test_tool_call_read_file_binary() -> anyhow::Result<()> {
     let path = tempdir.path().join("nul.bin");
     tokio::fs::write(&path, b"abc\0def").await?;
     let err = call(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         Path::new("/"),
         TOOL_READ_FILE,
         json!({"path": path}),
@@ -1156,7 +1131,7 @@ fn test_tool_policy_schemas() {
         ]
     );
     assert_eq!(
-        tool_names(ToolPolicy::ReadWrite, SchemaMode::Standard),
+        tool_names(ToolPolicy::Full, SchemaMode::Standard),
         [
             TOOL_READ_FILE,
             TOOL_LIST_DIR,
@@ -1181,7 +1156,7 @@ fn test_tool_policy_schemas() {
         ]
     );
     assert_eq!(
-        tool_names(ToolPolicy::ReadWrite, SchemaMode::Strict),
+        tool_names(ToolPolicy::Full, SchemaMode::Strict),
         [
             TOOL_READ_FILE,
             TOOL_LIST_DIR,
@@ -1200,7 +1175,7 @@ fn test_tool_policy_schemas() {
     assert!(!ToolPolicy::ReadOnly.allows(TOOL_BASH));
     assert!(!ToolPolicy::ReadOnly.allows(TOOL_WRITE_FILE));
     assert!(!ToolPolicy::ReadOnly.allows(TOOL_EDIT_FILE));
-    assert!(ToolPolicy::ReadWrite.allows(TOOL_BASH));
+    assert!(ToolPolicy::Full.allows(TOOL_BASH));
 }
 
 #[tokio::test]
@@ -1276,7 +1251,7 @@ async fn test_handle_tool_call_rejects_invalid_args() -> anyhow::Result<()> {
     ];
     for (args, expected) in cases {
         let err = handle_tool_call(
-            ToolPolicy::ReadWrite,
+            ToolPolicy::Full,
             SchemaMode::Standard,
             root.path(),
             TOOL_BASH,
@@ -1300,7 +1275,7 @@ async fn test_handle_tool_call_rejects_unknown_tool() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     // A name outside the tool list passes the policy check and reaches the schema lookup.
     let err = handle_tool_call(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         SchemaMode::Standard,
         root.path(),
         "drop_table",
@@ -1351,7 +1326,7 @@ async fn test_handle_tool_call_rejects_a_bad_call_without_running_the_tool() -> 
 
     // The command asks for a side effect. A rejected call must not spawn it.
     let args = json!({"command": format!("touch {}", marker.display()), "timeout": "soon"});
-    let err = call(ToolPolicy::ReadWrite, root.path(), TOOL_BASH, args)
+    let err = call(ToolPolicy::Full, root.path(), TOOL_BASH, args)
         .await
         .expect_err("bad timeout");
     assert!(
@@ -1361,7 +1336,7 @@ async fn test_handle_tool_call_rejects_a_bad_call_without_running_the_tool() -> 
     assert!(!tokio::fs::try_exists(&marker).await?);
 
     let args = json!({"path": target, "content": null});
-    let err = call(ToolPolicy::ReadWrite, root.path(), TOOL_WRITE_FILE, args)
+    let err = call(ToolPolicy::Full, root.path(), TOOL_WRITE_FILE, args)
         .await
         .expect_err("bad content");
     assert!(
@@ -1437,7 +1412,7 @@ fn test_keep_tail() {
 
 /// The schema the ReadWrite policy advertises for one tool in the standard mode.
 fn schema_of(tool: &str) -> Value {
-    schema_of_in(ToolPolicy::ReadWrite, SchemaMode::Standard, tool)
+    schema_of_in(ToolPolicy::Full, SchemaMode::Standard, tool)
 }
 
 fn schema_of_in(policy: ToolPolicy, mode: SchemaMode, tool: &str) -> Value {
@@ -1467,7 +1442,7 @@ fn advertised(policy: ToolPolicy, mode: SchemaMode, tool: &str) -> FunctionTool 
 
 #[test]
 fn test_advertised_schemas_are_validatable() {
-    for policy in [ToolPolicy::ReadOnly, ToolPolicy::ReadWrite] {
+    for policy in [ToolPolicy::ReadOnly, ToolPolicy::Full] {
         for mode in [SchemaMode::Standard, SchemaMode::Strict] {
             for tool in policy.schemas(mode) {
                 let ChatCompletionTool::Function { function } = tool else {
@@ -1786,7 +1761,7 @@ fn required_of(schema: &Value) -> Vec<String> {
 
 #[test]
 fn test_strict_flag_of_the_advertised_tools() {
-    for policy in [ToolPolicy::ReadOnly, ToolPolicy::ReadWrite] {
+    for policy in [ToolPolicy::ReadOnly, ToolPolicy::Full] {
         for name in tool_names(policy, SchemaMode::Strict) {
             let standard = advertised(policy, SchemaMode::Standard, &name);
             assert_eq!(standard.strict, None, "{name} in standard mode");
@@ -1807,7 +1782,7 @@ fn test_strict_schema_requires_every_property() {
         (TOOL_BASH, &["command", "timeout"]),
     ];
     for (name, expected) in cases {
-        let schema = schema_of_in(ToolPolicy::ReadWrite, SchemaMode::Strict, name);
+        let schema = schema_of_in(ToolPolicy::Full, SchemaMode::Strict, name);
         assert_eq!(
             required_of(&schema),
             expected,
@@ -1825,7 +1800,7 @@ fn test_strict_schema_requires_every_property() {
     }
     // The nested edit object gets the same shape: a grammar builder reads the
     // same shape at every level.
-    let schema = schema_of_in(ToolPolicy::ReadWrite, SchemaMode::Strict, TOOL_EDIT_FILE);
+    let schema = schema_of_in(ToolPolicy::Full, SchemaMode::Strict, TOOL_EDIT_FILE);
     let items = &schema["properties"]["edits"]["items"];
     assert_eq!(required_of(items), ["newText", "oldText"]);
     assert_eq!(items["additionalProperties"], json!(false));
@@ -1833,7 +1808,7 @@ fn test_strict_schema_requires_every_property() {
 
 #[test]
 fn test_strict_schema_keeps_the_optional_fields_nullable() {
-    let schema = schema_of_in(ToolPolicy::ReadWrite, SchemaMode::Strict, TOOL_READ_FILE);
+    let schema = schema_of_in(ToolPolicy::Full, SchemaMode::Strict, TOOL_READ_FILE);
     assert_eq!(
         schema["properties"]["offset"]["type"],
         json!(["integer", "null"]),
@@ -1857,7 +1832,7 @@ fn test_strict_schema_keeps_the_optional_fields_nullable() {
 
 #[test]
 fn test_validate_against_the_strict_schema() {
-    let schema = schema_of_in(ToolPolicy::ReadWrite, SchemaMode::Strict, TOOL_READ_FILE);
+    let schema = schema_of_in(ToolPolicy::Full, SchemaMode::Strict, TOOL_READ_FILE);
     // The grammar sends every property, the optional ones as null: that is the
     // strict-mode form of "not set", not a type error.
     validate_tool_args(
@@ -1919,7 +1894,7 @@ fn test_expected_shape_of_the_strict_schema() {
         ),
     ];
     for (tool, shape) in expected {
-        let schema = schema_of_in(ToolPolicy::ReadWrite, SchemaMode::Strict, tool);
+        let schema = schema_of_in(ToolPolicy::Full, SchemaMode::Strict, tool);
         assert_eq!(expected_shape(&schema), shape, "{tool}");
     }
 }
@@ -1935,7 +1910,7 @@ async fn test_dispatch_runs_a_strict_call() -> anyhow::Result<()> {
     let args = json!({"path": target, "offset": null, "limit": null});
     let result = call_in(
         SchemaMode::Strict,
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         tempdir.path(),
         TOOL_READ_FILE,
         args,
@@ -1950,7 +1925,7 @@ async fn test_dispatch_runs_a_strict_call() -> anyhow::Result<()> {
     let args = json!({"path": target, "offset": 2, "limit": null});
     let result = call_in(
         SchemaMode::Strict,
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         tempdir.path(),
         TOOL_READ_FILE,
         args,
@@ -1965,7 +1940,7 @@ async fn test_dispatch_runs_a_strict_call() -> anyhow::Result<()> {
     let args = json!({"command": "echo bravo", "timeout": null});
     let result = call_in(
         SchemaMode::Strict,
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         tempdir.path(),
         TOOL_BASH,
         args,
@@ -1978,7 +1953,7 @@ async fn test_dispatch_runs_a_strict_call() -> anyhow::Result<()> {
     let args = json!({"path": target, "offset": -1, "limit": null});
     let err = call_in(
         SchemaMode::Strict,
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         tempdir.path(),
         TOOL_READ_FILE,
         args,
@@ -2007,7 +1982,7 @@ async fn test_dispatch_refuses_strict_mode_write_tools() -> anyhow::Result<()> {
     .await
     .expect_err("read-only refuses the write tool");
     assert!(
-        err.starts_with("Tool 'write_file' is not permitted in this session (read-only mode)"),
+        err.starts_with("Tool 'write_file' is not permitted in this session (read-only profile)"),
         "{err}"
     );
     Ok(())
@@ -2061,7 +2036,7 @@ async fn test_bash_tool_runs_commands_under_bash() -> anyhow::Result<()> {
     // environment `$SHELL` of whoever ran the session; now it is the bash the tool
     // resolved, passed as an absolute path, so the last component is the claim.
     let out = call(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         TOOL_BASH,
         json!({"command": "echo 0=$0"}),
@@ -2083,7 +2058,7 @@ async fn test_bash_tool_runs_commands_under_bash() -> anyhow::Result<()> {
 
 #[test]
 fn test_bash_tool_description_names_bash() {
-    let tool = ToolPolicy::ReadWrite
+    let tool = ToolPolicy::Full
         .schemas(SchemaMode::Standard)
         .into_iter()
         .find(|tool| {
@@ -2107,7 +2082,7 @@ async fn test_ask_gate_allow_runs_the_command() -> anyhow::Result<()> {
     let marker = root.path().join("marker");
     let args = json!({"command": format!("touch {}", marker.display())});
     handle_tool_call(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         SchemaMode::Standard,
         root.path(),
         TOOL_BASH,
@@ -2131,7 +2106,7 @@ async fn test_ask_gate_block_does_not_run_the_command() -> anyhow::Result<()> {
     let marker = root.path().join("marker");
     let args = json!({"command": format!("touch {}", marker.display())});
     let err = handle_tool_call(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         SchemaMode::Standard,
         root.path(),
         TOOL_BASH,
@@ -2160,7 +2135,7 @@ async fn test_a_rejected_bash_call_never_asks_the_user() -> anyhow::Result<()> {
     let marker = root.path().join("marker");
     let args = json!({"command": format!("touch {}", marker.display()), "timeout": "soon"});
     let err = handle_tool_call(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         SchemaMode::Standard,
         root.path(),
         TOOL_BASH,
@@ -2204,7 +2179,7 @@ async fn test_read_only_refuses_bash_without_asking_the_user() -> anyhow::Result
     .await
     .expect_err("read-only refuses the tool");
     assert!(
-        err.starts_with("Tool 'bash' is not permitted in this session (read-only mode)"),
+        err.starts_with("Tool 'bash' is not permitted in this session (read-only profile)"),
         "{err}"
     );
     drop(gate);
@@ -2386,7 +2361,7 @@ async fn test_output_schema_read_file_shape() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
     tokio::fs::write(tempdir.path().join("f.txt"), "alpha\nbeta\n").await?;
     let data = data_of(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         tempdir.path(),
         TOOL_READ_FILE,
         json!({"path": tempdir.path().join("f.txt")}),
@@ -2422,7 +2397,7 @@ async fn test_output_schema_list_dir_shape() -> anyhow::Result<()> {
     tokio::fs::write(tempdir.path().join("f.txt"), "x").await?;
     tokio::fs::create_dir(tempdir.path().join("sub")).await?;
     let data = data_of(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         tempdir.path(),
         TOOL_LIST_DIR,
         json!({"path": tempdir.path()}),
@@ -2442,7 +2417,7 @@ async fn test_output_schema_grep_shape() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
     tokio::fs::write(tempdir.path().join("f.txt"), "needle\nnope\nneedle\n").await?;
     let data = data_of(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         tempdir.path(),
         TOOL_GREP,
         json!({"root": tempdir.path(), "glob": "**/*.txt", "regex": "needle"}),
@@ -2470,7 +2445,7 @@ async fn test_output_schema_grep_shape() -> anyhow::Result<()> {
 async fn test_output_schema_write_file_shape() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
     let data = data_of(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         tempdir.path(),
         TOOL_WRITE_FILE,
         json!({"path": tempdir.path().join("f.txt"), "content": "hello"}),
@@ -2489,7 +2464,7 @@ async fn test_output_schema_edit_file_shape() -> anyhow::Result<()> {
     let target = tempdir.path().join("f.txt");
     tokio::fs::write(&target, "hello world\n").await?;
     let data = data_of(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         tempdir.path(),
         TOOL_EDIT_FILE,
         json!({"path": target, "edits": [{"oldText": "hello", "newText": "hi"}]}),
@@ -2505,7 +2480,7 @@ async fn test_output_schema_edit_file_shape() -> anyhow::Result<()> {
 #[tokio::test]
 async fn test_output_schema_bash_shape() -> anyhow::Result<()> {
     let data = data_of(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         Path::new("/"),
         TOOL_BASH,
         json!({"command": "echo out; echo err >&2; exit 0"}),
@@ -2523,7 +2498,7 @@ async fn test_output_schema_bash_shape() -> anyhow::Result<()> {
 fn test_descriptions_carry_the_declared_shapes() {
     // The description line and the schema table come from one source, so the
     // prompt text and the declared shape cannot drift.
-    for tool in ToolPolicy::ReadWrite.schemas(SchemaMode::Standard) {
+    for tool in ToolPolicy::Full.schemas(SchemaMode::Standard) {
         let ChatCompletionTool::Function { function } = tool else {
             continue;
         };
@@ -2537,4 +2512,65 @@ fn test_descriptions_carry_the_declared_shapes() {
             function.name
         );
     }
+}
+
+#[tokio::test]
+async fn test_offline_profile_refuses_the_web_tools() {
+    let err = call(
+        ToolPolicy::Offline,
+        Path::new("/"),
+        TOOL_WEB_SEARCH,
+        json!({"query": "x"}),
+    )
+    .await
+    .expect_err("offline refuses web_search");
+    assert!(
+        err.contains("not permitted in this session (offline profile)"),
+        "{err}"
+    );
+    let err = call(
+        ToolPolicy::Offline,
+        Path::new("/"),
+        TOOL_WEB_FETCH,
+        json!({"url": "https://example.com"}),
+    )
+    .await
+    .expect_err("offline refuses web_fetch");
+    assert!(
+        err.contains("not permitted in this session (offline profile)"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn test_offline_profile_permits_the_write_tools() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let target = tempdir.path().join("w.txt");
+    let result = call(
+        ToolPolicy::Offline,
+        tempdir.path(),
+        TOOL_WRITE_FILE,
+        json!({"path": target, "content": "offline"}),
+    )
+    .await
+    .expect("offline permits write_file");
+    assert!(result.contains("Successfully wrote"), "{result}");
+    assert_eq!(tokio::fs::read_to_string(&target).await?, "offline");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_read_only_profile_permits_the_web_tools() {
+    // The unconfigured endpoint error proves the call passed the policy gate:
+    // a refused tool would say "not permitted", not "not configured".
+    let err = call(
+        ToolPolicy::ReadOnly,
+        Path::new("/"),
+        TOOL_WEB_SEARCH,
+        json!({"query": "x"}),
+    )
+    .await
+    .expect_err("unconfigured search fails");
+    assert!(err.contains("not configured"), "{err}");
+    assert!(!err.contains("not permitted"), "{err}");
 }

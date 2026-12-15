@@ -5,6 +5,7 @@
 use crate::agent::escape_attr;
 use crate::llamacpp_client::LlamaCppClient;
 use crate::skills::Skill;
+use crate::tools::ToolPolicy;
 use crate::{
     compaction::CompactionSettings,
     llamacpp_client::{Model, ModelsResponse, RequestOptions},
@@ -45,9 +46,10 @@ pub struct Options {
     #[arg(long, default_value = "false")]
     pub no_auto_compact: bool,
 
-    /// Read-only session: only read_file, list_dir, grep and codemode are permitted.
-    #[arg(long, default_value = "false", env = "CLANKER_READ_ONLY")]
-    pub read_only: bool,
+    /// The tool profile of the session: full carries every tool, read-only
+    /// drops write_file, edit_file and bash, offline drops the web tools.
+    #[arg(long, default_value = "full", env = "CLANKER_PROFILE")]
+    pub profile: ToolPolicy,
 
     /// Advertise the strict tool schemas and ask the server to build a grammar
     /// from them. Turn it on only for an engine you measured against them.

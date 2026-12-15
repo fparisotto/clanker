@@ -299,7 +299,7 @@ async fn script_calls_read_file_and_prints_a_slice() {
         "text = await read_file(path={}, limit=2)\nprint(text)",
         py_path(&root.path().join("fixture.txt"))
     );
-    let result = codemode(ToolPolicy::ReadWrite, root.path(), &code, &store())
+    let result = codemode(ToolPolicy::Full, root.path(), &code, &store())
         .await
         .expect("script must complete");
     assert!(result.contains("Script completed"), "{result}");
@@ -314,7 +314,7 @@ async fn script_batches_two_list_dir_calls() {
 
     let dir = py_path(root.path());
     let result = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         &format!(
             "import asyncio\na, b = await asyncio.gather(list_dir({dir}), list_dir({dir}))\n\
@@ -338,7 +338,7 @@ async fn gathered_read_file_calls_settle_and_return_both_results() {
     let two = py_path(&root.path().join("two.txt"));
     // read_file resolves to a dict; the gathered results keep their shape.
     let result = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         &format!(
             "import asyncio\na, b = await asyncio.gather(read_file({one}), read_file({two}))\n\
@@ -357,7 +357,7 @@ async fn read_file_returns_a_structured_dict() {
     fixture(root.path(), "fixture.txt", "alpha\nbeta\n");
     let file = py_path(&root.path().join("fixture.txt"));
     let result = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         &format!(
             "r = await read_file({file})\nprint(r['total_lines'], len(r['lines']), \
@@ -377,7 +377,7 @@ async fn list_dir_returns_a_structured_dict() {
     std::fs::create_dir(root.path().join("sub")).unwrap();
     let dir = py_path(root.path());
     let result = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         &format!("r = await list_dir({dir})\nprint(sorted(e['name'] for e in r['entries']))"),
         &store(),
@@ -408,7 +408,7 @@ async fn bash_inside_a_read_only_script_is_refused() {
 async fn nested_bash_runs_and_returns_a_structured_dict() {
     let root = tempfile::tempdir().unwrap();
     let result = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         "r = await bash('echo hi')\nprint(r['exit_code'], r['stdout'].strip())",
         &store(),
@@ -422,7 +422,7 @@ async fn nested_bash_runs_and_returns_a_structured_dict() {
 async fn nested_bash_failure_is_a_value_not_an_exception() {
     let root = tempfile::tempdir().unwrap();
     let result = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         "r = await bash('echo out; exit 3')\nprint(r['exit_code'], r['stdout'].strip())",
         &store(),
@@ -439,7 +439,7 @@ async fn nested_bash_blocked_by_the_gate_is_a_catchable_error() {
     // BLOCKED text as an exception.
     let (gate, _asked) = common::gate_answering(vec![Decision::Block]);
     let result = handle_tool_call(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         SchemaMode::Standard,
         root.path(),
         TOOL_CODEMODE,
@@ -470,7 +470,7 @@ async fn write_file_nested_call_returns_a_structured_dict() {
     // directory, so the script uses an absolute path.
     let target = py_path(&root.path().join("out.txt"));
     let result = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         &format!("r = await write_file({target}, 'hello')\nprint(r['bytes_written'])"),
         &store(),
@@ -498,7 +498,7 @@ async fn static_bash_commands_are_previewed() {
 async fn codemode_cannot_nest_itself() {
     let root = tempfile::tempdir().unwrap();
     let result = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         "try:\n    await codemode('x = 1')\nexcept RuntimeError as e:\n    print(str(e))",
         &store(),
@@ -511,7 +511,7 @@ async fn codemode_cannot_nest_itself() {
 #[tokio::test]
 async fn unknown_module_import_raises_inside_the_sandbox() {
     let root = tempfile::tempdir().unwrap();
-    let result = codemode(ToolPolicy::ReadWrite, root.path(), "import numpy", &store()).await;
+    let result = codemode(ToolPolicy::Full, root.path(), "import numpy", &store()).await;
     let err = result.expect_err("import must fail");
     assert!(err.contains("Script failed"), "{err}");
     assert!(err.contains("ModuleNotFoundError"), "{err}");
@@ -521,7 +521,7 @@ async fn unknown_module_import_raises_inside_the_sandbox() {
 async fn filesystem_access_inside_the_sandbox_is_refused() {
     let root = tempfile::tempdir().unwrap();
     let result = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         "open('/etc/passwd').read()",
         &store(),
@@ -546,7 +546,7 @@ async fn infinite_loop_hits_the_feed_duration_limit() {
     };
     let result = run(
         "while True:\n    pass",
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         SchemaMode::Standard,
         root.path(),
         &ToolContext {
@@ -569,7 +569,7 @@ async fn runaway_allocation_raises_memory_error_not_a_crash() {
     // A terabyte of characters: the soft limit pre-checks the repeat and
     // raises `MemoryError`; the run fails, the process lives.
     let result = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         "x = 'a' * (10**12)",
         &store(),
@@ -587,7 +587,7 @@ async fn suspension_cap_aborts_the_script() {
     // 250 awaited calls, the cap is 200: the run aborts at the 201st.
     let file = py_path(&root.path().join("fixture.txt"));
     let result = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         &format!(
             "total = 0\nfor i in range(250):\n    total += len(await read_file({file}))\nprint(total)"
@@ -607,7 +607,7 @@ async fn suspension_cap_aborts_the_script() {
 async fn output_overflow_spills_to_a_temp_file() {
     let root = tempfile::tempdir().unwrap();
     let result = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         "print('x' * 2_000_000)",
         &store(),
@@ -642,7 +642,7 @@ async fn failed_script_keeps_partial_output_and_the_call_summary() {
     fixture(root.path(), "one.txt", "1");
     let dir = py_path(root.path());
     let result = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         &format!("print('before')\nawait list_dir({dir})\nraise ValueError('boom')"),
         &store(),
@@ -670,7 +670,7 @@ async fn write_file_nested_call_is_refused_under_read_only() {
     .await
     .expect("script must complete");
     assert!(
-        result.contains("not permitted in this session (read-only mode)"),
+        result.contains("not permitted in this session (read-only profile)"),
         "{result}"
     );
     assert!(
@@ -680,11 +680,28 @@ async fn write_file_nested_call_is_refused_under_read_only() {
 }
 
 #[tokio::test]
+async fn web_search_nested_call_is_refused_under_offline() {
+    let root = tempfile::tempdir().unwrap();
+    let result = codemode(
+        ToolPolicy::Offline,
+        root.path(),
+        "try:\n    await web_search('x')\nexcept RuntimeError as e:\n    print(str(e))",
+        &store(),
+    )
+    .await
+    .expect("script must complete");
+    assert!(
+        result.contains("not permitted in this session (offline profile)"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
 async fn schema_errors_from_nested_calls_are_catchable_exceptions() {
     let root = tempfile::tempdir().unwrap();
     fixture(root.path(), "fixture.txt", "alpha\n");
     let result = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         "try:\n    await read_file()\nexcept RuntimeError as e:\n    print(str(e))",
         &store(),
@@ -703,7 +720,7 @@ async fn edit_file_accepts_tuples_and_converts_them() {
     fixture(root.path(), "fixture.txt", "hello world\n");
     let file = py_path(&root.path().join("fixture.txt"));
     let result = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         &format!(
             "r = await edit_file({file}, [('hello', 'hello there')])\nprint(r['blocks_replaced'])\n\
@@ -723,7 +740,7 @@ async fn edit_file_rejects_non_tuple_edits_before_dispatch() {
     fixture(root.path(), "fixture.txt", "alpha\n");
     let file = py_path(&root.path().join("fixture.txt"));
     let result = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         &format!(
             "try:\n    await edit_file({file}, ['nope'])\nexcept TypeError as e:\n    print(str(e))"
@@ -742,7 +759,7 @@ async fn edit_file_rejects_non_tuple_edits_before_dispatch() {
 async fn all_tools_lists_the_advertised_tools() {
     let root = tempfile::tempdir().unwrap();
     let result = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         "print(len(ALL_TOOLS))\nprint([t['name'] for t in ALL_TOOLS])",
         &store(),
@@ -768,12 +785,12 @@ async fn all_tools_lists_the_advertised_tools() {
 #[tokio::test]
 async fn final_value_comes_back_when_the_script_returns_one() {
     let root = tempfile::tempdir().unwrap();
-    let result = codemode(ToolPolicy::ReadWrite, root.path(), "40 + 2", &store()).await;
+    let result = codemode(ToolPolicy::Full, root.path(), "40 + 2", &store()).await;
     let output = result.expect("script must complete");
     assert!(output.contains("42"), "{output}");
 
     // A script that ends without a value has no result section.
-    let result = codemode(ToolPolicy::ReadWrite, root.path(), "x = 1", &store()).await;
+    let result = codemode(ToolPolicy::Full, root.path(), "x = 1", &store()).await;
     let output = result.expect("script must complete");
     assert!(output.ends_with("Output:\n"), "{output:?}");
 }
@@ -787,7 +804,7 @@ async fn store_in_one_script_loads_in_the_next() {
     let root = tempfile::tempdir().unwrap();
     let store = CodemodeStore::default();
     let first = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         "store('id', {'n': 7, 'tags': ['a', 'b']})\nstore('count', 3)\nprint('saved')",
         &store,
@@ -797,7 +814,7 @@ async fn store_in_one_script_loads_in_the_next() {
     assert!(first.contains("saved"), "{first}");
 
     let second = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         "d = load('id')\nprint(d['n'], d['tags'], load('count'))",
         &store,
@@ -813,7 +830,7 @@ async fn a_failed_scripts_writes_are_discarded() {
     let root = tempfile::tempdir().unwrap();
     let store = CodemodeStore::default();
     let first = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         "store('doomed', 1)\nraise ValueError('boom')",
         &store,
@@ -822,7 +839,7 @@ async fn a_failed_scripts_writes_are_discarded() {
     assert!(first.is_err(), "the script must fail");
 
     let second = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         "print(load('doomed'))",
         &store,
@@ -836,11 +853,11 @@ async fn a_failed_scripts_writes_are_discarded() {
 async fn store_none_deletes_and_load_of_a_missing_key_is_none() {
     let root = tempfile::tempdir().unwrap();
     let store = CodemodeStore::default();
-    codemode(ToolPolicy::ReadWrite, root.path(), "store('k', 1)", &store)
+    codemode(ToolPolicy::Full, root.path(), "store('k', 1)", &store)
         .await
         .expect("store");
     let deleted = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         "store('k', None)\nprint(load('k'))",
         &store,
@@ -850,7 +867,7 @@ async fn store_none_deletes_and_load_of_a_missing_key_is_none() {
     assert!(deleted.contains("None"), "{deleted}");
     // A missing key is None, not an exception.
     let missing = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         "print(load('never-stored'))",
         &store,
@@ -866,7 +883,7 @@ async fn load_sees_the_scripts_own_writes() {
     let store = CodemodeStore::default();
     // Read your own writes: the script loads what it stored, deletes included.
     let result = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         "store('k', 42)\nassert load('k') == 42\nstore('k', None)\nassert load('k') is None",
         &store,
@@ -881,7 +898,7 @@ async fn store_over_the_value_cap_raises_value_error() {
     let root = tempfile::tempdir().unwrap();
     // 300k characters exceeds the 256 KiB per-value cap.
     let result = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         "try:\n    store('big', 'x' * 300_000)\nexcept ValueError as e:\n    print('cap:', 'limit' in str(e))",
         &store(),
@@ -896,7 +913,7 @@ async fn store_over_the_total_cap_raises_value_error() {
     let root = tempfile::tempdir().unwrap();
     // Five 250k values exceed the 1 MiB total; each is under the per-value cap.
     let result = codemode(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         root.path(),
         "try:\n    for i in range(5):\n        store(f'k{i}', 'x' * 250_000)\nexcept ValueError as e:\n    print('total cap:', 'limit' in str(e))",
         &store(),

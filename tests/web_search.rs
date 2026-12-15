@@ -33,7 +33,7 @@ fn config(base: &str) -> WebConfig {
 /// One search through the public dispatch.
 async fn search(config: &WebConfig, args: Value) -> Result<clanker::tools::ToolOutput, String> {
     handle_tool_call(
-        clanker::tools::ToolPolicy::ReadWrite,
+        clanker::tools::ToolPolicy::Full,
         SchemaMode::Standard,
         Path::new("/"),
         TOOL_WEB_SEARCH,
@@ -288,7 +288,7 @@ async fn a_successful_search_sets_the_taint_flag() -> anyhow::Result<()> {
     // script taints the bash calls of the same script.
     let taint = Taint::default();
     handle_tool_call(
-        clanker::tools::ToolPolicy::ReadWrite,
+        clanker::tools::ToolPolicy::Full,
         SchemaMode::Standard,
         Path::new("/"),
         TOOL_WEB_SEARCH,

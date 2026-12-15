@@ -4,6 +4,8 @@ use clanker::cli::{
 use clanker::compaction::CompactionSettings;
 use clanker::llamacpp_client::{Model, ModelsResponse, Object, RequestOptions};
 use clanker::skills::{Skill, SkillScope};
+use clanker::tools::ToolPolicy;
+use clap::Parser;
 use pretty_assertions::assert_eq;
 
 fn model(id: &str) -> Model {
@@ -25,6 +27,22 @@ fn models(data: Vec<Model>) -> ModelsResponse {
     }
 }
 
+#[derive(clap::Parser)]
+struct Cli {
+    #[command(flatten)]
+    options: Options,
+}
+
+#[test]
+fn test_profile_flag() {
+    let cli = Cli::try_parse_from(["clanker", "--profile", "read-only"]).expect("parse");
+    assert_eq!(cli.options.profile, ToolPolicy::ReadOnly);
+    let cli = Cli::try_parse_from(["clanker", "--profile", "offline"]).expect("parse");
+    assert_eq!(cli.options.profile, ToolPolicy::Offline);
+    let cli = Cli::try_parse_from(["clanker"]).expect("parse");
+    assert_eq!(cli.options.profile, ToolPolicy::Full);
+}
+
 fn options() -> Options {
     Options {
         model: None,
@@ -34,7 +52,7 @@ fn options() -> Options {
         reserve_tokens: None,
         keep_recent_tokens: None,
         no_auto_compact: false,
-        read_only: false,
+        profile: ToolPolicy::Full,
         tool_strict: false,
         yolo: false,
         skills: Vec::new(),

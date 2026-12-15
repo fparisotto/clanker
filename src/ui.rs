@@ -17,7 +17,7 @@ use crate::agent::{
     CompactionReport, Interrupt, LastCall, Output, TokenLedger, TokenReason, TokenRow,
 };
 use crate::editor::{Event, LineEditor};
-use crate::tools::{ApprovalMode, Decision, TOOL_BASH, clip_chars};
+use crate::tools::{ApprovalMode, Decision, TOOL_BASH, ToolPolicy, clip_chars};
 
 const RESET: &str = "\x1b[0m";
 const CLEAR_LINE: &str = "\r\x1b[2K";
@@ -43,20 +43,20 @@ pub struct Ui {
     ansi: bool,
     show_reasoning: bool,
     show_summary: bool,
-    read_only: bool,
+    profile: ToolPolicy,
     approval: ApprovalMode,
 }
 
 impl Ui {
     /// Colors are on when stdout is a terminal and `NO_COLOR` is unset.
-    pub fn new(show_reasoning: bool, show_summary: bool, read_only: bool) -> Self {
+    pub fn new(show_reasoning: bool, show_summary: bool, profile: ToolPolicy) -> Self {
         let ansi = io::stdout().is_terminal()
             && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
         Self {
             ansi,
             show_reasoning,
             show_summary,
-            read_only,
+            profile,
             approval: ApprovalMode::Ask,
         }
     }
@@ -80,7 +80,7 @@ impl Ui {
         paint(self.ansi, style, text)
     }
 
-    /// The chat prompt line: context usage badge, read-only badge, yolo badge.
+    /// The chat prompt line: context usage badge, profile badge, yolo badge.
     /// The cursor marker lives on the input line below, see [`Ui::input_marker`].
     pub fn prompt(&self, tokens: usize, window: usize) -> String {
         let percent = (tokens * 100).checked_div(window).unwrap_or(0);
@@ -95,8 +95,8 @@ impl Ui {
             _ => RED,
         };
         let mut badge = String::new();
-        if self.read_only {
-            badge.push_str(&format!(" {}", self.paint(DIM, "read-only")));
+        if self.profile != ToolPolicy::Full {
+            badge.push_str(&format!(" {}", self.paint(DIM, self.profile.label())));
         }
         if self.approval == ApprovalMode::Yolo {
             badge.push_str(&format!(" {}", self.paint(DIM, "yolo")));

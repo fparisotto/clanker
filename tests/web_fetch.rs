@@ -43,7 +43,7 @@ fn config() -> WebConfig {
 /// One fetch through the public dispatch.
 async fn fetch_url(config: &WebConfig, url: &str) -> Result<ToolOutput, String> {
     handle_tool_call(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         SchemaMode::Standard,
         Path::new("/"),
         TOOL_WEB_FETCH,
@@ -348,7 +348,7 @@ async fn a_successful_fetch_sets_the_taint_flag() -> anyhow::Result<()> {
     let (url, _requests) = fake_web_server(vec![WebResponse::text("text/plain", "x")]).await?;
     let taint = Taint::default();
     handle_tool_call(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         SchemaMode::Standard,
         Path::new("/"),
         TOOL_WEB_FETCH,
@@ -380,7 +380,7 @@ async fn a_fetch_inside_a_script_taints_the_scripts_bash_call() -> anyhow::Resul
         "page = await web_fetch({url:?})\nawait bash('echo tainted')\nprint(page['content'])"
     );
     handle_tool_call(
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         SchemaMode::Standard,
         Path::new("/"),
         TOOL_CODEMODE,

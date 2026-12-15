@@ -118,7 +118,7 @@ async fn test_execute_parallel_tool_calls() -> anyhow::Result<()> {
     let (url, server) = fake_server(vec![first, second]).await?;
 
     let client = LlamaCppClient::new(url.as_str())?;
-    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
     let (tx, mut rx) = mpsc::channel(100);
     execute(
         state.clone(),
@@ -212,7 +212,7 @@ async fn test_execute_stops_on_length() -> anyhow::Result<()> {
     let (url, server) = fake_server(vec![body]).await?;
 
     let client = LlamaCppClient::new(url.as_str())?;
-    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
     let (tx, _rx) = mpsc::channel(100);
     let err = execute(
         state.clone(),
@@ -253,7 +253,7 @@ async fn test_execute_stops_at_max_loop() -> anyhow::Result<()> {
     let (url, server) = fake_server(vec![body; 201]).await?;
 
     let client = LlamaCppClient::new(url.as_str())?;
-    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
     let (tx, mut rx) = mpsc::channel(100);
     // Two events per turn, more than the channel holds, so they have to be
     // drained while the loop runs.
@@ -315,7 +315,7 @@ async fn test_execute_synthesizes_missing_tool_call_id() -> anyhow::Result<()> {
     let (url, server) = fake_server(vec![body, done]).await?;
 
     let client = LlamaCppClient::new(url.as_str())?;
-    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
     let (tx, mut rx) = mpsc::channel(100);
     execute(
         state.clone(),
@@ -372,7 +372,7 @@ async fn test_execute_ignores_tool_call_delta_without_index() -> anyhow::Result<
     let (url, server) = fake_server(vec![body]).await?;
 
     let client = LlamaCppClient::new(url.as_str())?;
-    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
     let (tx, mut rx) = mpsc::channel(100);
     execute(
         state.clone(),
@@ -407,7 +407,7 @@ async fn test_execute_reports_chat_request_failure() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
     let url = fake_status_server("500 Internal Server Error", r#"{"error":"no slots"}"#).await?;
     let client = LlamaCppClient::new(url.as_str())?;
-    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
     let (tx, _rx) = mpsc::channel(100);
     let err = execute(
         state.clone(),
@@ -439,7 +439,7 @@ async fn test_execute_reports_stream_failure() -> anyhow::Result<()> {
     let body = sse(&[json!({"error": {"message": "slot is busy"}})]);
     let (url, server) = fake_server(vec![body]).await?;
     let client = LlamaCppClient::new(url.as_str())?;
-    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
     let (tx, _rx) = mpsc::channel(100);
     let err = execute(
         state.clone(),
@@ -464,7 +464,7 @@ async fn test_execute_reports_stream_failure() -> anyhow::Result<()> {
 #[tokio::test]
 async fn test_execute_recovers_from_context_overflow() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
-    let mut state = small_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let mut state = small_state(tempdir.path(), ToolPolicy::Full);
     // Older messages for the recovery to summarize: together they pass the
     // keep budget so `plan_compaction` finds a cut, while no single message
     // trips the threshold check before the first request: only the server's
@@ -537,7 +537,7 @@ async fn test_execute_recovers_from_context_overflow() -> anyhow::Result<()> {
 #[tokio::test]
 async fn test_execute_overflow_recovery_runs_once() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
-    let mut state = small_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let mut state = small_state(tempdir.path(), ToolPolicy::Full);
     state.push_message(ChatMessage::user_message("a".repeat(120)));
     state.push_message(ChatMessage::assistant_response("b".repeat(120), None, []));
     state.push_message(ChatMessage::user_message("c".repeat(120)));
@@ -581,7 +581,7 @@ async fn test_execute_overflow_without_cut_point_keeps_the_error() -> anyhow::Re
     let tempdir = tempfile::tempdir()?;
     // The system prompt and one oversized user message: no cut point exists,
     // so compaction cannot help and the overflow error must reach the user.
-    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
     let overflow = r#"{"error":{"message":"the request exceeds the available context size","code":"context_length_exceeded"}}"#;
     let (url, server) =
         fake_server_with_responses(vec![("400 Bad Request", overflow.to_owned())]).await?;
@@ -613,7 +613,7 @@ async fn test_execute_sends_summary_event() -> anyhow::Result<()> {
     ]);
     let (url, server) = fake_server(vec![reply]).await?;
     let client = LlamaCppClient::new(url.as_str())?;
-    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
     let (tx, mut rx) = mpsc::channel(100);
     execute(
         state.clone(),
@@ -653,7 +653,7 @@ async fn test_execute_without_usage_sends_no_summary() -> anyhow::Result<()> {
     let reply = sse(&[delta(json!({"content": "done"}), Some("stop"))]);
     let (url, server) = fake_server(vec![reply]).await?;
     let client = LlamaCppClient::new(url.as_str())?;
-    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
     let (tx, mut rx) = mpsc::channel(100);
     execute(
         state.clone(),
@@ -725,7 +725,7 @@ fn contents(messages: &Value) -> Vec<String> {
 #[tokio::test]
 async fn test_execute_compacts_before_request() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
-    let mut state = small_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let mut state = small_state(tempdir.path(), ToolPolicy::Full);
     // 400 + 400 + 100 estimated tokens: above 1000 - 200.
     state.push_message(ChatMessage::user_message("a".repeat(1600)));
     state.push_message(ChatMessage::assistant_response("b".repeat(1600), None, []));
@@ -840,15 +840,15 @@ async fn test_execute_compacts_before_request() -> anyhow::Result<()> {
 fn test_can_compact_tracks_cut_point() {
     let tempdir = Path::new("/");
     // The system prompt is the only message: nothing to summarize.
-    let state = small_state(tempdir, ToolPolicy::ReadWrite);
+    let state = small_state(tempdir, ToolPolicy::Full);
     assert!(!state.can_compact());
     // One oversized message cannot be cut: a cut point must sit above the
     // start so the newest messages stay verbatim.
-    let mut state = small_state(tempdir, ToolPolicy::ReadWrite);
+    let mut state = small_state(tempdir, ToolPolicy::Full);
     state.push_message(ChatMessage::user_message("a".repeat(1600)));
     assert!(!state.can_compact());
     // Two oversized messages: the newest stays, the older one is summarized.
-    let mut state = small_state(tempdir, ToolPolicy::ReadWrite);
+    let mut state = small_state(tempdir, ToolPolicy::Full);
     state.push_message(ChatMessage::user_message("a".repeat(1600)));
     state.push_message(ChatMessage::assistant_response("b".repeat(1600), None, []));
     assert!(state.can_compact());
@@ -857,7 +857,7 @@ fn test_can_compact_tracks_cut_point() {
 #[tokio::test]
 async fn test_compact_updates_previous_summary() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
-    let mut state = small_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let mut state = small_state(tempdir.path(), ToolPolicy::Full);
     state.push_message(ChatMessage::user_message("first task"));
     state.push_message(ChatMessage::assistant_response(
         "",
@@ -910,10 +910,7 @@ async fn test_compact_updates_previous_summary() -> anyhow::Result<()> {
 #[tokio::test]
 async fn test_compact_returns_none_when_history_is_small() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
-    let state = Arc::new(Mutex::new(small_state(
-        tempdir.path(),
-        ToolPolicy::ReadWrite,
-    )));
+    let state = Arc::new(Mutex::new(small_state(tempdir.path(), ToolPolicy::Full)));
     // The fake server has no body queued, a request would hang the test.
     let (url, server) = fake_server(vec![]).await?;
     let client = LlamaCppClient::new(url.as_str())?;
@@ -927,7 +924,7 @@ async fn test_compact_returns_none_when_history_is_small() -> anyhow::Result<()>
 #[tokio::test]
 async fn test_compact_runs_when_auto_is_off() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
-    let mut state = small_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let mut state = small_state(tempdir.path(), ToolPolicy::Full);
     state.compaction.auto = false;
     state.push_message(ChatMessage::user_message("a".repeat(1600)));
     state.push_message(ChatMessage::assistant_response("b".repeat(1600), None, []));
@@ -952,7 +949,7 @@ async fn test_compact_runs_when_auto_is_off() -> anyhow::Result<()> {
 #[tokio::test]
 async fn test_execute_skips_compaction_when_auto_is_off() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
-    let mut state = small_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let mut state = small_state(tempdir.path(), ToolPolicy::Full);
     state.compaction.auto = false;
     // Same size as test_execute_compacts_before_request: over the threshold.
     state.push_message(ChatMessage::user_message("a".repeat(1600)));
@@ -997,7 +994,7 @@ async fn test_execute_skips_compaction_when_auto_is_off() -> anyhow::Result<()> 
 #[test]
 fn test_context_tokens_uses_server_usage() {
     let tempdir = Path::new("/");
-    let mut state = small_state(tempdir, ToolPolicy::ReadWrite);
+    let mut state = small_state(tempdir, ToolPolicy::Full);
     state.push_message(ChatMessage::user_message("hello"));
     assert_eq!(state.context_tokens(), 2 + 2);
     state.record_usage(&Usage {
@@ -1095,7 +1092,7 @@ fn test_token_ledger_total_tokens_fallback() {
 #[test]
 fn test_state_serializes_token_ledger() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
-    let mut state = small_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let mut state = small_state(tempdir.path(), ToolPolicy::Full);
     state.record_tokens(TokenReason::Agent, &server_usage(100, 20, Some(15), 80));
     state.record_tokens(TokenReason::Compaction, &server_usage(50, 5, Some(2), 0));
     let dump = serde_json::to_value(&state)?;
@@ -1146,6 +1143,49 @@ async fn test_read_only_request_advertises_read_tools() -> anyhow::Result<()> {
             "codemode",
             "web_search",
             "web_fetch"
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_offline_request_advertises_no_web_tools() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let reply = sse(&[
+        delta(json!({"content": "done"}), None),
+        delta(json!({}), Some("stop")),
+    ]);
+    let (url, server) = fake_server(vec![reply]).await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::Offline);
+    let (tx, _rx) = mpsc::channel(100);
+    execute(
+        state,
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+        &WebConfig::default(),
+    )
+    .await?;
+
+    let requests = server.await??;
+    let names: Vec<_> = requests[0]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().expect("name").to_owned())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "read_file",
+            "list_dir",
+            "grep",
+            "codemode",
+            "write_file",
+            "edit_file",
+            "bash"
         ]
     );
     Ok(())
@@ -1223,23 +1263,40 @@ async fn test_build_system_prompt_per_policy() -> anyhow::Result<()> {
     .await?;
     assert!(read_only.contains("You do not modify files or run commands"));
     assert!(read_only.contains("Read-only mode:"));
+    assert!(read_only.contains("web_search"));
     assert!(!read_only.contains("bash"));
     assert!(!read_only.contains("edit_file"));
     assert!(!read_only.contains("write_file"));
     assert!(!read_only.contains("executing commands"));
 
-    let read_write = build_system_prompt(
+    let offline = build_system_prompt(
         Path::new("/repo"),
         &[],
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Offline,
         ApprovalMode::Ask,
         &[],
     )
     .await?;
-    assert!(read_write.contains("executing commands, editing code"));
-    assert!(read_write.contains("- Use bash for file operations"));
-    assert!(read_write.contains("- Use write_file only for new files"));
-    assert!(!read_write.contains("Read-only mode"));
+    assert!(offline.contains("executing commands, editing code"));
+    assert!(offline.contains("Offline mode:"));
+    assert!(offline.contains("- Use bash for file operations"));
+    assert!(!offline.contains("- web_search:"));
+    assert!(!offline.contains("- Use web_search for current information"));
+
+    let full = build_system_prompt(
+        Path::new("/repo"),
+        &[],
+        ToolPolicy::Full,
+        ApprovalMode::Ask,
+        &[],
+    )
+    .await?;
+    assert!(full.contains("executing commands, editing code"));
+    assert!(full.contains("- Use bash for file operations"));
+    assert!(full.contains("- Use write_file only for new files"));
+    assert!(full.contains("- Use web_search for current information"));
+    assert!(!full.contains("Read-only mode"));
+    assert!(!full.contains("Offline mode"));
     Ok(())
 }
 
@@ -1280,7 +1337,7 @@ async fn test_execute_rejects_invalid_tool_call_args() -> anyhow::Result<()> {
     let (url, server) = fake_server(vec![first, second]).await?;
 
     let client = LlamaCppClient::new(url.as_str())?;
-    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
     let (tx, mut rx) = mpsc::channel(100);
     execute(
         state.clone(),
@@ -1359,7 +1416,7 @@ async fn test_execute_rejects_unknown_tool_name() -> anyhow::Result<()> {
     let (url, server) = fake_server(vec![first, second]).await?;
 
     let client = LlamaCppClient::new(url.as_str())?;
-    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
     let (tx, mut rx) = mpsc::channel(100);
     execute(
         state.clone(),
@@ -1421,7 +1478,7 @@ async fn test_execute_runs_the_valid_call_next_to_an_invalid_one() -> anyhow::Re
     let (url, server) = fake_server(vec![first, second]).await?;
 
     let client = LlamaCppClient::new(url.as_str())?;
-    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
     let (tx, mut rx) = mpsc::channel(100);
     execute(
         state.clone(),
@@ -1484,7 +1541,7 @@ async fn test_execute_advertises_the_strict_schemas() -> anyhow::Result<()> {
     let (url, server) = fake_server(vec![reply]).await?;
 
     let client = LlamaCppClient::new(url.as_str())?;
-    let state = new_state_in(tempdir.path(), ToolPolicy::ReadWrite, SchemaMode::Strict);
+    let state = new_state_in(tempdir.path(), ToolPolicy::Full, SchemaMode::Strict);
     let (tx, _rx) = mpsc::channel(100);
     execute(
         state,
@@ -1570,7 +1627,7 @@ async fn test_execute_blocked_command_is_a_tool_failure() -> anyhow::Result<()> 
     let (url, server) = fake_server(vec![first, second]).await?;
 
     let client = LlamaCppClient::new(url.as_str())?;
-    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
     let (gate, asked) = gate_answering(vec![Decision::Block]);
     let (tx, mut rx) = mpsc::channel(100);
     execute(
@@ -1631,7 +1688,7 @@ async fn test_execute_yolo_gate_runs_the_bash_command() -> anyhow::Result<()> {
     let (url, server) = fake_server(vec![first, second]).await?;
 
     let client = LlamaCppClient::new(url.as_str())?;
-    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
     let (tx, mut rx) = mpsc::channel(100);
     execute(
         state.clone(),
@@ -1667,7 +1724,7 @@ async fn test_build_system_prompt_ask_mode_carries_the_approval_note() -> anyhow
     let ask = build_system_prompt(
         Path::new("/repo"),
         &[],
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         ApprovalMode::Ask,
         &[],
     )
@@ -1680,7 +1737,7 @@ async fn test_build_system_prompt_ask_mode_carries_the_approval_note() -> anyhow
     let yolo = build_system_prompt(
         Path::new("/repo"),
         &[],
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         ApprovalMode::Yolo,
         &[],
     )
@@ -1715,7 +1772,7 @@ async fn test_skills_block_is_advertised() -> anyhow::Result<()> {
     let prompt = build_system_prompt(
         Path::new("/repo"),
         &[],
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         ApprovalMode::Ask,
         &skills,
     )
@@ -1754,7 +1811,7 @@ async fn test_manual_skill_is_not_advertised() -> anyhow::Result<()> {
     let prompt = build_system_prompt(
         Path::new("/repo"),
         &[],
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         ApprovalMode::Ask,
         &skills,
     )
@@ -1778,7 +1835,7 @@ async fn test_skills_block_escaped() -> anyhow::Result<()> {
     let prompt = build_system_prompt(
         Path::new("/repo"),
         &[],
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         ApprovalMode::Ask,
         &skills,
     )
@@ -1812,7 +1869,7 @@ async fn test_inserted_text_is_never_rescanned() -> anyhow::Result<()> {
     let prompt = build_system_prompt(
         Path::new("/repo"),
         &[agents],
-        ToolPolicy::ReadWrite,
+        ToolPolicy::Full,
         ApprovalMode::Ask,
         &skills,
     )
@@ -1848,7 +1905,7 @@ async fn test_prompt_rendering_combinations() -> anyhow::Result<()> {
         let prompt = build_system_prompt(
             Path::new("/repo"),
             &context,
-            ToolPolicy::ReadWrite,
+            ToolPolicy::Full,
             ApprovalMode::Ask,
             skills_slice,
         )
@@ -1914,7 +1971,7 @@ fn roles(messages: &[ChatMessage]) -> anyhow::Result<Vec<String>> {
 #[test]
 fn test_fill_unanswered_tool_calls_answers_only_the_missing_one() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
-    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
     {
         let mut state = state.blocking_lock();
         state.push_message(ChatMessage::assistant_response(
@@ -1985,7 +2042,7 @@ async fn test_interrupt_cut_turn_leaves_no_unanswered_tool_call() -> anyhow::Res
     // point of cutting it off.
     let (url, _server) = fake_server(vec![body]).await?;
     let client = LlamaCppClient::new(url.as_str())?;
-    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
 
     let interrupt = Interrupt::new();
     let (tx, mut rx) = mpsc::channel(100);
@@ -2062,7 +2119,7 @@ async fn test_cut_turn_history_keeps_every_tool_call_answered() -> anyhow::Resul
     ]);
     let (url, _server) = fake_server(vec![body]).await?;
     let client = LlamaCppClient::new(url.as_str())?;
-    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
 
     let interrupt = Interrupt::new();
     let (tx, mut rx) = mpsc::channel(100);
@@ -2120,7 +2177,7 @@ async fn test_interrupt_kills_the_running_command() -> anyhow::Result<()> {
     ]);
     let (url, _server) = fake_server(vec![body]).await?;
     let client = LlamaCppClient::new(url.as_str())?;
-    let state = new_state(tempdir.path(), ToolPolicy::ReadWrite);
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
 
     let interrupt = Interrupt::new();
     let (tx, mut rx) = mpsc::channel(100);

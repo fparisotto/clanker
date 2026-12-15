@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use anyhow::anyhow;
 use clanker::agent::{CompactionReport, Interrupt, LastCall, Output, TokenLedger, TokenReason};
 use clanker::llamacpp_client::{Timings, Usage};
-use clanker::tools::{ApprovalMode, Decision};
+use clanker::tools::{ApprovalMode, Decision, ToolPolicy};
 use clanker::ui::render;
 use clanker::ui::{MessageView, PromptView, Terminal, Ui, clip};
 use pretty_assertions::assert_eq;
@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 /// Colors pinned off: `Ui::new` reads the terminal state of stdout, which is
 /// true when `cargo test` runs on a tty, so the fixture overrides it.
 fn plain() -> Ui {
-    Ui::new(false, false, false).with_ansi(false)
+    Ui::new(false, false, ToolPolicy::Full).with_ansi(false)
 }
 
 fn usage(prompt: u64, completion: u64, reasoning: Option<u64>, cached: Option<u64>) -> Usage {
@@ -201,8 +201,14 @@ fn test_input_marker() {
 
 #[test]
 fn test_prompt_read_only_badge() {
-    let ui = Ui::new(false, false, true).with_ansi(false);
+    let ui = Ui::new(false, false, ToolPolicy::ReadOnly).with_ansi(false);
     assert_eq!(ui.prompt(10, 0), "[0.0k/0.0k 0%] read-only");
+}
+
+#[test]
+fn test_prompt_offline_badge() {
+    let ui = Ui::new(false, false, ToolPolicy::Offline).with_ansi(false);
+    assert_eq!(ui.prompt(10, 0), "[0.0k/0.0k 0%] offline");
 }
 
 #[test]

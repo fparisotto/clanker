@@ -172,38 +172,61 @@ pub fn output_shape_line(name: &str) -> String {
 }
 
 /// The set of tools the agent may use in a session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum ToolPolicy {
-    /// All tools, including write_file, edit_file and bash.
-    ReadWrite,
+    /// Every tool, including write_file, edit_file and bash.
+    Full,
     /// Only read_file, list_dir, grep, web_search, web_fetch and codemode.
     /// Write tools are refused at dispatch.
     ReadOnly,
+    /// Every tool except web_search and web_fetch.
+    Offline,
 }
 
 impl ToolPolicy {
     /// True when the policy permits dispatching this tool.
     pub fn allows(self, name: &str) -> bool {
         match self {
-            Self::ReadWrite => true,
-            Self::ReadOnly => {
-                matches!(
-                    name,
-                    TOOL_READ_FILE
-                        | TOOL_LIST_DIR
-                        | TOOL_GREP
-                        | TOOL_WEB_SEARCH
-                        | TOOL_WEB_FETCH
-                        | TOOL_CODEMODE
-                )
-            }
+            Self::Full => true,
+            Self::ReadOnly => matches!(
+                name,
+                TOOL_READ_FILE
+                    | TOOL_LIST_DIR
+                    | TOOL_GREP
+                    | TOOL_WEB_SEARCH
+                    | TOOL_WEB_FETCH
+                    | TOOL_CODEMODE
+            ),
+            Self::Offline => matches!(
+                name,
+                TOOL_READ_FILE
+                    | TOOL_LIST_DIR
+                    | TOOL_GREP
+                    | TOOL_CODEMODE
+                    | TOOL_WRITE_FILE
+                    | TOOL_EDIT_FILE
+                    | TOOL_BASH
+            ),
+        }
+    }
+
+    /// The profile name the refusal messages and the UI badge carry.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::ReadOnly => "read-only",
+            Self::Offline => "offline",
         }
     }
 
     /// The slot of this policy in the schema index.
     fn slot(self) -> usize {
-        usize::from(self == Self::ReadWrite)
+        match self {
+            Self::Full => 0,
+            Self::ReadOnly => 1,
+            Self::Offline => 2,
+        }
     }
 
     /// The tool schemas to advertise to the provider for this policy, in `mode`.
@@ -221,14 +244,16 @@ impl ToolPolicy {
             ChatCompletionTool::Function {
                 function: codemode_tool(mode, self),
             },
-            ChatCompletionTool::Function {
-                function: web_search_tool(mode),
-            },
-            ChatCompletionTool::Function {
-                function: web_fetch_tool(mode),
-            },
         ];
-        if self == Self::ReadWrite {
+        if self != Self::Offline {
+            tools.push(ChatCompletionTool::Function {
+                function: web_search_tool(mode),
+            });
+            tools.push(ChatCompletionTool::Function {
+                function: web_fetch_tool(mode),
+            });
+        }
+        if self != Self::ReadOnly {
             tools.push(ChatCompletionTool::Function {
                 function: write_file_tool(mode),
             });
@@ -571,18 +596,26 @@ where
         .map_err(|err| format!("Schema for tool '{name}' does not match its arguments: {err}"))
 }
 
-/// The tools only the read-write policy advertises. A read-only session refuses
-/// these by name; every other name is one the model invented.
-const WRITE_ONLY_TOOLS: &[&str] = &[TOOL_WRITE_FILE, TOOL_EDIT_FILE, TOOL_BASH];
+/// The tools one profile can gate: the write trio and the web pair. A known but
+/// gated name gets the profile refusal; every other name is one the model
+/// invented.
+const GATED_TOOLS: &[&str] = &[
+    TOOL_WRITE_FILE,
+    TOOL_EDIT_FILE,
+    TOOL_BASH,
+    TOOL_WEB_SEARCH,
+    TOOL_WEB_FETCH,
+];
 
-/// The refusal for a tool name this policy does not advertise. A write tool the
-/// policy gates gets the read-only refusal. A name no policy advertises is not a
-/// policy question, so it gets the list of names the session can use.
+/// The refusal for a tool name this policy does not advertise. A tool the policy
+/// gates gets the profile refusal. A name no policy advertises is not a policy
+/// question, so it gets the list of names the session can use.
 fn policy_refusal(policy: ToolPolicy, name: &str, schemas: &BTreeMap<String, Value>) -> String {
-    if !policy.allows(name) && WRITE_ONLY_TOOLS.contains(&name) {
+    if !policy.allows(name) && GATED_TOOLS.contains(&name) {
         format!(
-            "Tool '{name}' is not permitted in this session (read-only mode). Use only the tools \
-            listed in the system prompt."
+            "Tool '{name}' is not permitted in this session ({} profile). Use only the tools \
+            listed in the system prompt.",
+            policy.label()
         )
     } else {
         unknown_tool(name, schemas)
@@ -590,7 +623,7 @@ fn policy_refusal(policy: ToolPolicy, name: &str, schemas: &BTreeMap<String, Val
 }
 
 /// The refusal for a tool name the model was never given. Lists the names of
-/// this policy, so a name that exists in no policy does not get read-only advice.
+/// this policy, so a name that exists in no policy does not get profile advice.
 fn unknown_tool(name: &str, schemas: &BTreeMap<String, Value>) -> String {
     let available = schemas
         .keys()
@@ -679,17 +712,21 @@ fn schema_index(policy: ToolPolicy, mode: SchemaMode) -> BTreeMap<String, Value>
         .collect()
 }
 
-/// Every advertised schema: `[read-only, read-write][standard, strict]`,
+/// Every advertised schema: `[full, read-only, offline][standard, strict]`,
 /// computed at first use.
-static SCHEMAS: LazyLock<[[BTreeMap<String, Value>; 2]; 2]> = LazyLock::new(|| {
+static SCHEMAS: LazyLock<[[BTreeMap<String, Value>; 2]; 3]> = LazyLock::new(|| {
     [
+        [
+            schema_index(ToolPolicy::Full, SchemaMode::Standard),
+            schema_index(ToolPolicy::Full, SchemaMode::Strict),
+        ],
         [
             schema_index(ToolPolicy::ReadOnly, SchemaMode::Standard),
             schema_index(ToolPolicy::ReadOnly, SchemaMode::Strict),
         ],
         [
-            schema_index(ToolPolicy::ReadWrite, SchemaMode::Standard),
-            schema_index(ToolPolicy::ReadWrite, SchemaMode::Strict),
+            schema_index(ToolPolicy::Offline, SchemaMode::Standard),
+            schema_index(ToolPolicy::Offline, SchemaMode::Strict),
         ],
     ]
 });
@@ -1459,7 +1496,14 @@ fn codemode_tool(mode: SchemaMode, policy: ToolPolicy) -> FunctionTool {
             "recency_filter, domain_filter), web_fetch(url). They are async: await them, or ",
             "batch with asyncio.gather. Shell commands are not available in scripts."
         ),
-        ToolPolicy::ReadWrite => concat!(
+        ToolPolicy::Offline => concat!(
+            "Available in the script: read_file(path, offset=None, limit=None), ",
+            "list_dir(path), grep(root, glob, regex), write_file(path, content), ",
+            "edit_file(path, edits) with edits a list of (oldText, newText) tuples, and ",
+            "bash(command) whose commands pass the same checks as a direct ",
+            "bash call. They are async: await them, or batch with asyncio.gather."
+        ),
+        ToolPolicy::Full => concat!(
             "Available in the script: read_file(path, offset=None, limit=None), ",
             "list_dir(path), grep(root, glob, regex), web_search(query, num_results, ",
             "recency_filter, domain_filter), web_fetch(url), write_file(path, content), ",

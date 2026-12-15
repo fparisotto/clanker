@@ -4,9 +4,9 @@
 //!
 //! Nested calls flow through `handle_tool_call` unchanged: schema validation,
 //! policy refusal and the approval gate apply as to direct calls. `bash` is
-//! callable under the read-write policy (the approval gate serializes its
-//! questions and the script previews its static commands); `codemode` itself
-//! is bound but refused.
+//! callable under the full and offline policies (the approval gate serializes
+//! its questions and the script previews its static commands); `codemode`
+//! itself is bound but refused.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -217,8 +217,9 @@ struct HostFn {
 }
 
 /// Every tool, plus `bash` and `codemode`, which are refused so a script
-/// naming them gets a message instead of a `NameError`. Write tools are bound
-/// under every policy; the read-only refusal comes from `handle_tool_call`.
+/// naming them gets a message instead of a `NameError`. Tools are bound under
+/// every policy; the refusals of the ones a profile gates come from
+/// `handle_tool_call`.
 fn host_functions(policy: ToolPolicy) -> Vec<HostFn> {
     vec![
         HostFn {
@@ -260,8 +261,8 @@ fn host_functions(policy: ToolPolicy) -> Vec<HostFn> {
             name: TOOL_BASH,
             params: &["command", "timeout"],
             target: match policy {
-                ToolPolicy::ReadWrite => HostTarget::Tool(TOOL_BASH),
                 ToolPolicy::ReadOnly => HostTarget::Refuse(NO_BASH_READ_ONLY),
+                ToolPolicy::Full | ToolPolicy::Offline => HostTarget::Tool(TOOL_BASH),
             },
         },
         HostFn {
