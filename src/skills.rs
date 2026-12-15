@@ -482,7 +482,7 @@ fn parse_frontmatter(content: &str) -> Result<ParsedFrontmatter, String> {
         }
         if !CONSUMED_KEYS.contains(&key) {
             // Every key clanker does not read gets a warning naming it,
-            // `allowed-tools` included: parsed, not enforced in v1.
+            // `allowed-tools` included: parsed, not enforced.
             nested_keys.push(key.to_owned());
         }
         // First value of a key wins: a duplicate cannot override the field

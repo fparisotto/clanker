@@ -36,7 +36,7 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use crate::agent::Output;
-use crate::agent::escape_xml;
+use crate::agent::{escape_attr, escape_xml};
 use crate::cli::Options;
 use crate::codemode;
 use crate::codemode::CodemodeStore;
@@ -455,22 +455,16 @@ impl WebConfig {
     /// The configuration of a session, validating the base URLs once: an
     /// invalid endpoint fails at startup, not at the first tool call.
     pub fn from_options(options: &Options) -> anyhow::Result<Self> {
-        let searxng_url = match options.searxng_url.as_deref() {
-            Some(raw) => Some(normalize_base_url(
-                raw,
-                "--searxng-url",
-                "SEARXNG_BASE_URL",
-            )?),
-            None => None,
-        };
-        let crawl4ai_url = match options.crawl4ai_url.as_deref() {
-            Some(raw) => Some(normalize_base_url(
-                raw,
-                "--crawl4ai-url",
-                "CRAWL4AI_BASE_URL",
-            )?),
-            None => None,
-        };
+        let searxng_url = options
+            .searxng_url
+            .as_deref()
+            .map(|raw| normalize_base_url(raw, "--searxng-url", "SEARXNG_BASE_URL"))
+            .transpose()?;
+        let crawl4ai_url = options
+            .crawl4ai_url
+            .as_deref()
+            .map(|raw| normalize_base_url(raw, "--crawl4ai-url", "CRAWL4AI_BASE_URL"))
+            .transpose()?;
         Ok(Self {
             searxng_url,
             crawl4ai_url,
@@ -739,6 +733,14 @@ fn truncate(text: &str, max: usize) -> String {
         .find(|&i| text.is_char_boundary(i))
         .unwrap_or(0);
     format!("{}...", &text[..end])
+}
+
+/// The head of `text` up to `max_chars` characters, at a character boundary.
+pub fn clip_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((index, _)) => &text[..index],
+        None => text,
+    }
 }
 
 /// The type name of a JSON value, for the model-facing messages.
@@ -1176,10 +1178,13 @@ fn join_types(kinds: &[&str]) -> String {
     kinds
         .iter()
         .map(|kind| match *kind {
-            "integer" | "number" => "an integer",
+            "integer" => "an integer",
+            "number" => "a number",
             "string" => "a string",
             "boolean" => "a boolean",
             "null" => "null",
+            "object" => "an object",
+            "array" => "an array",
             other => other,
         })
         .collect::<Vec<&str>>()
@@ -2142,13 +2147,13 @@ async fn edit_file_output(root_dir: &Path, args: &EditFileArgs) -> Result<ToolOu
         if matches.is_empty() {
             return Err(format!(
                 "No match found in file content for target {}",
-                edit.old_text
+                truncate(&edit.old_text, 200)
             ));
         }
         if matches.len() > 1 {
             return Err(format!(
                 "More than one match for text '{}', refine your 'oldText' target",
-                edit.old_text
+                truncate(&edit.old_text, 200)
             ));
         }
         let start = matches[0].0;
@@ -2214,12 +2219,6 @@ fn wrap_untrusted(source: &str, attrs: &str, body: &str) -> String {
         "<untrusted_content source=\"{source}\" {attrs}>\n{}\n</untrusted_content>\n{UNTRUSTED_FOOTER}",
         escape_xml(body)
     )
-}
-
-/// Escape an attribute value of the wrapper: the URL or query of a call must
-/// not be able to close the attribute with a quote.
-fn escape_attr(text: &str) -> String {
-    escape_xml(text).replace('"', "&quot;")
 }
 
 /// The structured result of `web_search`: the ranked results, plus the

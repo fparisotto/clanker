@@ -1,7 +1,6 @@
 //! Summarize old chat history into a structured checkpoint so a long session
 //! fits back into the model context window.
 
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use serde::Serialize;
@@ -10,7 +9,7 @@ use serde_json::Value;
 use crate::llamacpp_client::{
     ChatMessage, ChatRequest, ChatRole, LlamaCppClient, RequestOptions, Usage,
 };
-use crate::tools::{TOOL_EDIT_FILE, TOOL_READ_FILE, TOOL_WRITE_FILE};
+use crate::tools::{TOOL_EDIT_FILE, TOOL_READ_FILE, TOOL_WRITE_FILE, clip_chars};
 
 const SUMMARY_TOOL_TEXT_MAX_CHARS: usize = 2000;
 
@@ -254,17 +253,13 @@ pub fn serialize_for_summary(messages: &[ChatMessage]) -> String {
     parts.join("\n\n")
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> Cow<'_, str> {
-    match text.char_indices().nth(max_chars) {
-        None => Cow::Borrowed(text),
-        Some((idx, _)) => {
-            let rest = text[idx..].chars().count();
-            Cow::Owned(format!(
-                "{}\n\n[... {rest} more characters truncated]",
-                &text[..idx]
-            ))
-        }
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let head = clip_chars(text, max_chars);
+    if head.len() == text.len() {
+        return text.to_owned();
     }
+    let rest = text[head.len()..].chars().count();
+    format!("{head}\n\n[... {rest} more characters truncated]")
 }
 
 /// The history message that carries a summary and the file lists.

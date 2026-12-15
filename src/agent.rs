@@ -640,6 +640,12 @@ pub fn escape_xml(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Escape the attribute value of an XML tag: a quote in the value must not be
+/// able to close the attribute it sits in.
+pub fn escape_attr(text: &str) -> String {
+    escape_xml(text).replace('"', "&quot;")
+}
+
 /// True when a failed model call reports a context overflow. The chars/4
 /// estimate under-counts content that tokenizes poorly, so the server can
 /// reject a request the harness believed fit; only compaction makes the next
@@ -692,8 +698,9 @@ pub async fn execute(
     loop {
         let compaction_start = {
             let state = state.lock().await;
-            (state.compaction.should_compact(state.context_tokens()) && state.can_compact())
-                .then(|| (state.context_tokens(), state.context_window()))
+            let context_tokens = state.context_tokens();
+            (state.compaction.should_compact(context_tokens) && state.can_compact())
+                .then(|| (context_tokens, state.context_window()))
         };
         if let Some((context_tokens, context_window)) = compaction_start {
             event_sender
@@ -707,10 +714,14 @@ pub async fn execute(
             }
         }
 
-        let request = state.lock().await.request();
-        let (root_dir, policy, schema_mode) = {
+        let (request, root_dir, policy, schema_mode) = {
             let state = state.lock().await;
-            (state.root_dir.clone(), state.policy, state.schema_mode)
+            (
+                state.request(),
+                state.root_dir.clone(),
+                state.policy,
+                state.schema_mode,
+            )
         };
 
         debug!(
@@ -730,8 +741,10 @@ pub async fn execute(
                     // The estimate under-counted the context; compaction is the
                     // only change that can make the request fit, so retry once.
                     overflow_recovered = true;
-                    let ctx_tokens = state.lock().await.context_tokens();
-                    let ctx_window = state.lock().await.context_window();
+                    let (ctx_tokens, ctx_window) = {
+                        let state = state.lock().await;
+                        (state.context_tokens(), state.context_window())
+                    };
                     event_sender
                         .send(Output::CompactionStart {
                             context_tokens: ctx_tokens,

@@ -12,7 +12,7 @@ use reqwest::redirect::Policy;
 use serde_json::Value;
 
 use crate::ssrf;
-use crate::tools::WebConfig;
+use crate::tools::{WebConfig, clip_chars};
 
 /// The most results one search returns.
 pub const MAX_NUM_RESULTS: u64 = 20;
@@ -133,12 +133,13 @@ pub async fn search(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned(),
-            snippet: cap_chars(
+            snippet: clip_chars(
                 item.get("content")
                     .and_then(Value::as_str)
                     .unwrap_or_default(),
                 MAX_SNIPPET_CHARS,
-            ),
+            )
+            .to_owned(),
             url,
         });
     }
@@ -173,12 +174,4 @@ fn matches_domains(url: &str, domains: &[String]) -> bool {
         return false;
     }
     !excludes.iter().any(|domain| matches(domain))
-}
-
-/// Keep the head of a text up to `max` characters, at a character boundary.
-fn cap_chars(text: &str, max: usize) -> String {
-    match text.char_indices().nth(max) {
-        Some((index, _)) => text[..index].to_owned(),
-        None => text.to_owned(),
-    }
 }

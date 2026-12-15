@@ -14,7 +14,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::ssrf;
-use crate::tools::WebConfig;
+use crate::tools::{WebConfig, clip_chars};
 
 /// The cleaned page below this many characters is thin: a configured
 /// Crawl4AI retries it before the result is returned.
@@ -376,9 +376,11 @@ fn parse_envelope(config: &WebConfig, target: &Url, text: &str) -> Result<FetchR
 /// short enough that a huge body does not drown the model.
 fn snippet(text: &str) -> String {
     let trimmed = text.trim();
-    match trimmed.char_indices().nth(200) {
-        Some((index, _)) => format!("{}...", &trimmed[..index]),
-        None => trimmed.to_owned(),
+    let head = clip_chars(trimmed, 200);
+    if head.len() == trimmed.len() {
+        trimmed.to_owned()
+    } else {
+        format!("{head}...")
     }
 }
 

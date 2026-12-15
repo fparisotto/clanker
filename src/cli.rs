@@ -2,6 +2,7 @@
 //! chat inputs the loop intercepts, and the choices the flags resolve into
 //! provider settings.
 
+use crate::agent::escape_attr;
 use crate::llamacpp_client::LlamaCppClient;
 use crate::skills::Skill;
 use crate::{
@@ -211,23 +212,13 @@ fn strip_frontmatter(content: &str) -> &str {
         .unwrap_or(&content[end..])
 }
 
-/// Escape the attribute value of the `<skill>` block: `&` first, then `"`
-/// and `<`, so an injected entity cannot smuggle a quote through.
-fn escape_attr(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
 /// The model to run: the requested id, or the provider's first model.
 pub fn pick_model(models: &ModelsResponse, target: Option<&str>) -> anyhow::Result<Model> {
     let result = match target {
         Some(target) => models.data.iter().find(|e| e.id == target),
         None => models.data.first(),
     };
-    let model = result.map(|e| e.to_owned()).context("Model not found")?;
-    Ok(model)
+    Ok(result.context("Model not found")?.clone())
 }
 
 /// The compaction defaults for a context window, with the CLI overrides applied.

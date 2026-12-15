@@ -127,30 +127,16 @@ async fn props(client: LlamaCppClient) -> anyhow::Result<()> {
 }
 
 async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow::Result<()> {
-    let approval = ApprovalMode::from_yolo(options.yolo);
-    let web = WebConfig::from_options(&options)?;
-    let state = AgentState::boot(
-        model,
-        &options,
-        compaction_settings(&client, &options).await?,
-        approval,
-    )
-    .await?;
-
-    let ui = Ui::new(
-        options.show_reasoning,
-        options.show_summary,
-        options.read_only,
-    )
-    .with_approval(approval);
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
         anyhow::bail!("Chat only supports terminal");
     }
-    // The bash program of the whole session, named once, before the first
-    // approval question. The tool resolves it the same way, once per process.
-    println!("{}", ui.notice(&bash_line()?));
-    print_skills(&state, &ui).await;
+    let Session {
+        approval,
+        web,
+        state,
+        ui,
+    } = boot_session(&client, &options, model).await?;
 
     let mut term = Terminal::new();
     let session = Arc::new(AtomicBool::new(false));
@@ -291,23 +277,12 @@ async fn prompt(
     model: Model,
     text: String,
 ) -> anyhow::Result<()> {
-    let approval = ApprovalMode::from_yolo(options.yolo);
-    let web = WebConfig::from_options(&options)?;
-    let state = AgentState::boot(
-        model,
-        &options,
-        compaction_settings(&client, &options).await?,
+    let Session {
         approval,
-    )
-    .await?;
-    let ui = Ui::new(
-        options.show_reasoning,
-        options.show_summary,
-        options.read_only,
-    )
-    .with_approval(approval);
-    println!("{}", ui.notice(&bash_line()?));
-    print_skills(&state, &ui).await;
+        web,
+        state,
+        ui,
+    } = boot_session(&client, &options, model).await?;
     let text = expand_prompt_text(&state, text, &ui).await;
     state
         .lock()
@@ -324,6 +299,47 @@ async fn prompt(
         interactive: false,
     };
     run_turn(&client, &state, ui, &turn, &mut term).await
+}
+
+/// The session `chat` and `prompt` share: the approval mode, the web config,
+/// the agent state and the renderer, with the startup lines already printed.
+struct Session {
+    approval: ApprovalMode,
+    web: WebConfig,
+    state: Arc<Mutex<AgentState>>,
+    ui: Ui,
+}
+
+async fn boot_session(
+    client: &LlamaCppClient,
+    options: &Options,
+    model: Model,
+) -> anyhow::Result<Session> {
+    let approval = ApprovalMode::from_yolo(options.yolo);
+    let web = WebConfig::from_options(options)?;
+    let state = AgentState::boot(
+        model,
+        options,
+        compaction_settings(client, options).await?,
+        approval,
+    )
+    .await?;
+    let ui = Ui::new(
+        options.show_reasoning,
+        options.show_summary,
+        options.read_only,
+    )
+    .with_approval(approval);
+    // The bash program of the whole session, named once, before the first
+    // approval question. The tool resolves it the same way, once per process.
+    println!("{}", ui.notice(&bash_line()?));
+    print_skills(&state, &ui).await;
+    Ok(Session {
+        approval,
+        web,
+        state,
+        ui,
+    })
 }
 
 /// The startup line naming the program that will run the commands.

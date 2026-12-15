@@ -480,22 +480,25 @@ async fn drive(
     state: &mut RunState,
 ) -> Result<MontyObject, MontyException> {
     loop {
+        // One suspension against the cap: past it the run aborts with the cap
+        // exception.
+        macro_rules! count_suspension {
+            ($suspension:expr) => {{
+                state.suspensions += 1;
+                if state.suspensions > limits.max_suspensions {
+                    let exc = cap_exception(limits);
+                    return Err(abort($suspension.abort(exc.clone(), state.writer()), &exc));
+                }
+            }};
+        }
         progress = match progress {
             RunProgress::Complete(value) => return Ok(value),
             RunProgress::FunctionCall(call) => {
-                state.suspensions += 1;
-                if state.suspensions > limits.max_suspensions {
-                    let exc = cap_exception(limits);
-                    return Err(abort(call.abort(exc.clone(), state.writer()), &exc));
-                }
+                count_suspension!(call);
                 drive_function_call(call, functions, dispatch, state).await?
             }
             RunProgress::OsCall(os) => {
-                state.suspensions += 1;
-                if state.suspensions > limits.max_suspensions {
-                    let exc = cap_exception(limits);
-                    return Err(abort(os.abort(exc.clone(), state.writer()), &exc));
-                }
+                count_suspension!(os);
                 // Imports get `ModuleNotFoundError` from `NotFound`; every
                 // other OS call gets a refusal. The sandbox has no filesystem,
                 // network or imports beyond its own modules.
@@ -517,11 +520,7 @@ async fn drive(
                 }
             }
             RunProgress::NameLookup(lookup) => {
-                state.suspensions += 1;
-                if state.suspensions > limits.max_suspensions {
-                    let exc = cap_exception(limits);
-                    return Err(abort(lookup.abort(exc.clone(), state.writer()), &exc));
-                }
+                count_suspension!(lookup);
                 // The bindings cover every tool name; an undefined name is a
                 // script bug and raises `NameError`.
                 match lookup.resume(NameLookupResult::Undefined, state.writer()) {
@@ -530,11 +529,7 @@ async fn drive(
                 }
             }
             RunProgress::ResolveFutures(waiting) => {
-                state.suspensions += 1;
-                if state.suspensions > limits.max_suspensions {
-                    let exc = cap_exception(limits);
-                    return Err(abort(waiting.abort(exc.clone(), state.writer()), &exc));
-                }
+                count_suspension!(waiting);
                 // v1 settles the recorded calls sequentially in arrival order.
                 let results: Vec<(u32, ExtFunctionResult)> = waiting
                     .pending_call_ids()
@@ -856,17 +851,11 @@ fn abort(outcome: Result<RunProgress, MontyException>, exc: &MontyException) -> 
 /// exception.
 fn to_ext_function_result(pending: PendingCall) -> ExtFunctionResult {
     if let Some(err) = pending.error {
-        return ExtFunctionResult::Error(MontyException::new(ExcType::RuntimeError, Some(err)));
+        return ExtFunctionResult::Error(runtime_error(err));
     }
     match pending.output {
-        Some(output) => match output.data {
-            Some(value) => ExtFunctionResult::Return(value_to_monty(&value, 0)),
-            None => ExtFunctionResult::Return(MontyObject::string(output.text)),
-        },
-        None => ExtFunctionResult::Error(MontyException::new(
-            ExcType::RuntimeError,
-            Some("internal: pending call lost".to_owned()),
-        )),
+        Some(output) => ExtFunctionResult::Return(output_to_monty(&output)),
+        None => ExtFunctionResult::Error(runtime_error("internal: pending call lost".to_owned())),
     }
 }
 
@@ -874,11 +863,21 @@ fn to_ext_function_result(pending: PendingCall) -> ExtFunctionResult {
 /// exception carrying the error text.
 fn to_py_result(result: Result<ToolOutput, String>) -> Result<MontyObject, MontyException> {
     result
-        .map(|output| match output.data {
-            Some(value) => value_to_monty(&value, 0),
-            None => MontyObject::string(output.text),
-        })
-        .map_err(|err| MontyException::new(ExcType::RuntimeError, Some(err)))
+        .map(|output| output_to_monty(&output))
+        .map_err(runtime_error)
+}
+
+/// The tool result as the value the sandbox sees: the structured value when
+/// the tool declares one, else the text.
+fn output_to_monty(output: &ToolOutput) -> MontyObject {
+    match &output.data {
+        Some(value) => value_to_monty(value, 0),
+        None => MontyObject::string(output.text.clone()),
+    }
+}
+
+fn runtime_error(message: String) -> MontyException {
+    MontyException::new(ExcType::RuntimeError, Some(message))
 }
 
 /// The number of arguments of the JSON the tool will receive.

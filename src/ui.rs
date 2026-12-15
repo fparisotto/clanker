@@ -14,7 +14,7 @@ use tracing::debug;
 use crate::agent::{
     CompactionReport, Interrupt, LastCall, Output, TokenLedger, TokenReason, TokenRow,
 };
-use crate::tools::{ApprovalMode, Decision, TOOL_BASH};
+use crate::tools::{ApprovalMode, Decision, TOOL_BASH, clip_chars};
 
 const RESET: &str = "\x1b[0m";
 const CLEAR_LINE: &str = "\r\x1b[2K";
@@ -226,8 +226,8 @@ impl Ui {
     }
 
     /// The line that tells the user project-scoped skills come from
-    /// directories they did not write: visibility is the only mitigation v1
-    /// offers for untrusted skill instructions.
+    /// directories they did not write: visibility is the only mitigation for
+    /// untrusted skill instructions.
     pub fn skills_untrusted(&self, count: usize) -> String {
         let skills = if count == 1 { "skill" } else { "skills" };
         self.paint(
@@ -331,9 +331,11 @@ fn tool_title(args: &str) -> String {
 
 /// One line of tool arguments, cut at `max_chars` with an ellipsis.
 pub fn clip(text: &str, max_chars: usize) -> String {
-    match text.char_indices().nth(max_chars) {
-        Some((idx, _)) => format!("{}…", &text[..idx]),
-        None => text.to_owned(),
+    let head = clip_chars(text, max_chars);
+    if head.len() == text.len() {
+        text.to_owned()
+    } else {
+        format!("{head}…")
     }
 }
 
