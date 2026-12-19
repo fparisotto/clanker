@@ -89,6 +89,24 @@ fn test_backspace_and_delete() {
     let events = editor.feed(b"\x1b[3~");
     assert_eq!(events, []);
     assert_eq!(editor.buffer(), "b");
+
+    // Backspace at the start is a no-op too: there is nothing before the cursor.
+    editor.feed(b"\x01"); // Ctrl-A: back to column 0
+    let events = editor.feed(b"\x7f");
+    assert_eq!(events, []);
+    assert_eq!(editor.buffer(), "b");
+}
+
+/// Tab inserts a literal tab rather than moving the cursor: the input is a
+/// prompt, not a field the terminal completes.
+#[test]
+fn test_tab_inserts_a_tab() {
+    let mut editor = LineEditor::new();
+    type_keys(&mut editor, "ab");
+    let events = editor.feed(b"\x09");
+    assert_eq!(events, [Event::Changed]);
+    assert_eq!(editor.buffer(), "ab\t");
+    assert_eq!(editor.cursor(), 3);
 }
 
 #[test]
@@ -274,6 +292,11 @@ fn test_ctrl_a_and_ctrl_e_move_within_the_line() {
     assert_eq!(editor.cursor(), 3);
     editor.feed(b"\x05"); // Ctrl-E: end of the second line
     assert_eq!(editor.cursor(), 5);
+    // Already at both ends: the moves are no-ops and report no change.
+    assert_eq!(editor.feed(b"\x05"), []);
+    editor.feed(b"\x01");
+    assert_eq!(editor.feed(b"\x01"), []);
+    assert_eq!(editor.cursor(), 3);
 }
 
 #[test]

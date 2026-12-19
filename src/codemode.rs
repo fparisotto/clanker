@@ -606,33 +606,23 @@ fn drive_store(
 ) -> Result<RunProgress, MontyException> {
     let args = match call_args_to_json(STORE_NAME, function.params, &call.args) {
         Ok(args) => args,
-        Err(err) => {
-            return answer_exception(
-                call,
-                state,
-                MontyException::new(ExcType::TypeError, Some(err)),
-            );
-        }
+        Err(err) => return settle_error(call, state, ExcType::TypeError, err),
     };
     let Some(key) = args.get("key").and_then(Value::as_str) else {
-        return answer_exception(
+        return settle_error(
             call,
             state,
-            MontyException::new(
-                ExcType::TypeError,
-                Some("store() key must be a string".into()),
-            ),
+            ExcType::TypeError,
+            "store() key must be a string".to_owned(),
         );
     };
     let key = key.to_owned();
     let Some(value) = args.get("value").cloned() else {
-        return answer_exception(
+        return settle_error(
             call,
             state,
-            MontyException::new(
-                ExcType::TypeError,
-                Some("store() takes a key and a value".into()),
-            ),
+            ExcType::TypeError,
+            "store() takes a key and a value".to_owned(),
         );
     };
 
@@ -700,22 +690,14 @@ fn drive_load(
 ) -> Result<RunProgress, MontyException> {
     let args = match call_args_to_json(LOAD_NAME, function.params, &call.args) {
         Ok(args) => args,
-        Err(err) => {
-            return answer_exception(
-                call,
-                state,
-                MontyException::new(ExcType::TypeError, Some(err)),
-            );
-        }
+        Err(err) => return settle_error(call, state, ExcType::TypeError, err),
     };
     let Some(key) = args.get("key").and_then(Value::as_str) else {
-        return answer_exception(
+        return settle_error(
             call,
             state,
-            MontyException::new(
-                ExcType::TypeError,
-                Some("load() key must be a string".into()),
-            ),
+            ExcType::TypeError,
+            "load() key must be a string".to_owned(),
         );
     };
     let value = match state.writes.get(key) {

@@ -276,6 +276,21 @@ fn test_parse_sse_line_no_chunk() {
     }
 }
 
+/// A chunk that is valid JSON but does not fit `ChatResponse` is skipped, not
+/// an error: one malformed chunk from the server must not end a turn that is
+/// otherwise fine.
+#[test]
+fn test_parse_sse_line_skips_a_chunk_that_does_not_deserialize() {
+    // `choices` is an array; a string here fails deserialization while the line
+    // itself parses.
+    let line = r#"data: {"choices": "not an array"}"#;
+    assert!(parse_sse_line(line).is_none(), "{line}");
+
+    // The stream keeps going: the next well-formed chunk still parses.
+    let good = r#"data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}"#;
+    assert!(parse_sse_line(good).expect("chunk").is_ok());
+}
+
 #[test]
 fn test_parse_usage_with_completion_details() {
     // Captured from the Strata 0.2.21 server.

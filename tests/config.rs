@@ -1,3 +1,5 @@
+mod common;
+
 use std::path::PathBuf;
 
 use clap::Parser;
@@ -5,9 +7,10 @@ use pretty_assertions::assert_eq;
 
 use clanker::cli::CliOptions;
 use clanker::compaction::CompactionSettings;
-use clanker::config::{self, Configuration, Overrides, resolve_settings};
-use clanker::llamacpp_client::{DEFAULT_READ_TIMEOUT_SECS, RequestOptions};
+use clanker::config::{self, Configuration, Overrides, compaction_settings, resolve_settings};
+use clanker::llamacpp_client::{DEFAULT_READ_TIMEOUT_SECS, LlamaCppClient, RequestOptions};
 use clanker::tools::ToolPolicy;
+use common::fake_status_server;
 
 #[derive(clap::Parser)]
 struct Cli {
@@ -173,4 +176,56 @@ fn test_resolve_settings() {
         resolve_settings(65_536, &opts),
         resolve_settings(65_536, &configuration())
     );
+}
+
+/// The `/props` body of a server that reports its context window.
+fn props_body(n_ctx: u32) -> String {
+    serde_json::json!({
+        "total_slots": 1,
+        "model_path": "/models/test.gguf",
+        "chat_template": "template",
+        "chat_template_caps": {},
+        "modalities": {},
+        "build_info": "b1234",
+        "is_sleeping": false,
+        "default_generation_settings": {"n_ctx": n_ctx, "params": {}},
+    })
+    .to_string()
+}
+
+/// `--context-window` is the whole question: set, the engine is not asked.
+/// Unset, `n_ctx` from `/props` is the context window. A `/props` that cannot be
+/// read names the flag, because that is the only way out.
+#[tokio::test]
+async fn test_compaction_settings_reads_the_window_from_props() -> anyhow::Result<()> {
+    // An unreachable provider still resolves: no request is made when the flag is
+    // set.
+    let client = LlamaCppClient::new("http://127.0.0.1:1")?;
+    let opts = Configuration {
+        context_window: Some(4_096),
+        ..configuration()
+    };
+    assert_eq!(
+        compaction_settings(&client, &opts).await?.context_window,
+        4_096
+    );
+
+    let url = fake_status_server("200 OK", &props_body(32_768)).await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    assert_eq!(
+        compaction_settings(&client, &configuration())
+            .await?
+            .context_window,
+        32_768
+    );
+
+    let url = fake_status_server("500 Internal Server Error", "{}").await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    let err = compaction_settings(&client, &configuration())
+        .await
+        .expect_err("props failed");
+    let text = format!("{err:#}");
+    assert!(text.contains("--context-window"), "{text}");
+    assert!(text.contains("500 Internal Server Error"), "{text}");
+    Ok(())
 }

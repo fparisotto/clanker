@@ -126,6 +126,22 @@ async fn plain_text_and_json_pass_through() -> anyhow::Result<()> {
             .expect("string"),
         "{\"a\":1}"
     );
+
+    // XML and a `+json` suffix are text too: both are read as documents, not
+    // refused as binary.
+    for (content_type, body) in [
+        ("application/xml", "<a>1</a>"),
+        ("application/ld+json", "{\"@type\":\"Thing\"}"),
+    ] {
+        let (url, _requests) = fake_web_server(vec![WebResponse::text(content_type, body)]).await?;
+        let output = fetch_url(&config(), &url).await.expect("fetch");
+        assert_eq!(
+            output.data.expect("data")["content"]
+                .as_str()
+                .expect("string"),
+            body
+        );
+    }
     Ok(())
 }
 
@@ -291,6 +307,116 @@ async fn redirects_are_followed_and_the_final_url_is_reported() -> anyhow::Resul
         format!("{url}/page2")
     );
     assert_eq!(data["content"].as_str().expect("string"), "landed");
+    Ok(())
+}
+
+/// A page that redirects to itself: the cap is the only thing that stops the
+/// loop, and without it the fetch hangs. The check is `hops > MAX_REDIRECTS`
+/// after incrementing, so the sixth redirect is the one refused; five would
+/// only exhaust the connection and produce an unrelated send error.
+#[tokio::test]
+async fn a_redirect_loop_is_cut_off() -> anyhow::Result<()> {
+    let responses: Vec<_> = (0..6).map(|_| WebResponse::redirect("/again")).collect();
+    let (url, _requests) = fake_web_server(responses).await?;
+    let err = fetch_url(&config(), &format!("{url}/start"))
+        .await
+        .expect_err("refused");
+    assert!(
+        err.contains("redirected more than 5 times, giving up"),
+        "{err}"
+    );
+    Ok(())
+}
+
+/// A non-2xx is the error the model reads, and it names the status: the body of
+/// an error page is not the page that was asked for.
+#[tokio::test]
+async fn a_non_success_status_names_itself() -> anyhow::Result<()> {
+    let (url, _requests) = fake_web_server(vec![WebResponse {
+        status: "404 Not Found",
+        ..WebResponse::text("text/plain", "nope")
+    }])
+    .await?;
+    let err = fetch_url(&config(), &url).await.expect_err("refused");
+    assert!(err.contains("failed: HTTP 404 Not Found"), "{err}");
+    Ok(())
+}
+
+/// The config of a session whose Crawl4AI endpoint is a fake server serving
+/// `responses`. Returns the config, with the endpoint already parsed.
+async fn crawl4ai_config(responses: Vec<WebResponse>) -> anyhow::Result<WebConfig> {
+    let (url, _requests) = fake_web_server(responses).await?;
+    Ok(WebConfig {
+        crawl4ai_url: Some(Url::parse(&url)?),
+        allow_local_fetch: true,
+        ..Default::default()
+    })
+}
+
+/// The endpoint's own failures are reported as they are: a non-2xx names its
+/// status, and a redirect loop is cut off by the same cap the internal loop
+/// uses.
+#[tokio::test]
+async fn the_crawl4ai_failure_paths_are_reported() -> anyhow::Result<()> {
+    let target = Url::parse("http://127.0.0.1:1/page")?;
+
+    let crawl = crawl4ai_config(vec![WebResponse {
+        status: "500 Internal Server Error",
+        ..WebResponse::text("application/json", "{}")
+    }])
+    .await?;
+    let err = clanker::web_fetch::crawl4ai_fetch(
+        &crawl,
+        &crawl.crawl4ai_url.clone().expect("endpoint"),
+        &target,
+        &web_fetch::Limits::default(),
+    )
+    .await
+    .expect_err("the endpoint failed");
+    assert!(
+        err.contains("failed: HTTP 500 Internal Server Error"),
+        "{err}"
+    );
+
+    let crawl = crawl4ai_config((0..6).map(|_| WebResponse::redirect("/md")).collect()).await?;
+    let err = clanker::web_fetch::crawl4ai_fetch(
+        &crawl,
+        &crawl.crawl4ai_url.clone().expect("endpoint"),
+        &target,
+        &web_fetch::Limits::default(),
+    )
+    .await
+    .expect_err("the loop is cut off");
+    assert!(
+        err.contains("Crawl4AI redirected more than 5 times, giving up"),
+        "{err}"
+    );
+
+    Ok(())
+}
+
+/// A 2xx whose body is not an envelope with markdown: the response is quoted
+/// back, so the model can see what the renderer actually returned.
+#[tokio::test]
+async fn a_crawl4ai_envelope_without_markdown_is_refused() -> anyhow::Result<()> {
+    let crawl = crawl4ai_config(vec![WebResponse::text(
+        "application/json",
+        &json!({ "success": true }).to_string(),
+    )])
+    .await?;
+    let err = clanker::web_fetch::crawl4ai_fetch(
+        &crawl,
+        &crawl.crawl4ai_url.clone().expect("endpoint"),
+        &Url::parse("http://127.0.0.1:1/page")?,
+        &web_fetch::Limits::default(),
+    )
+    .await
+    .expect_err("no markdown");
+    assert!(
+        err.contains("Crawl4AI response has no markdown string"),
+        "{err}"
+    );
+    assert!(err.contains("success"), "the body is quoted back: {err}");
     Ok(())
 }
 

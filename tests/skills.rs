@@ -410,6 +410,98 @@ fn test_loose_markdown_names() {
     assert_eq!(loaded[0].1, "d");
 }
 
+/// A `SKILL.md` with no `name` takes its directory's name. Two directories with
+/// the same base name in different parents stay distinct, which is the reason
+/// the fallback looks at the parent rather than the file.
+#[test]
+fn test_skill_md_without_a_name_takes_the_directory_name() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let root = tempdir.path().join("skills");
+    write(
+        &root.join("pdf-tools/SKILL.md"),
+        "---\ndescription: d\n---\n",
+    );
+    write(
+        &root.join("nested/deep/SKILL.md"),
+        "---\ndescription: d\n---\n",
+    );
+
+    let registry = load_roots(vec![(root, SkillScope::Project)]);
+    let mut names: Vec<&str> = registry.skills.iter().map(|s| s.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["deep", "pdf-tools"], "{:?}", registry.diagnostics);
+}
+
+/// Consecutive hyphens are the one name rule the other rules do not cover: the
+/// name is well-formed characters, not too long, and does not start or end with
+/// a hyphen.
+#[test]
+fn test_consecutive_hyphens_warn() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let root = tempdir.path().join("skills");
+    write(&root.join("a/SKILL.md"), &skill_md("pdf--tools", "d"));
+
+    let registry = load_roots(vec![(root, SkillScope::Project)]);
+    assert_eq!(registry.skills.len(), 1, "a bad name still loads");
+    let reason = registry
+        .diagnostics
+        .iter()
+        .find_map(|diagnostic| match &diagnostic.kind {
+            DiagnosticKind::BadName(reason) => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("the name is warned about");
+    assert_eq!(reason, "name must not contain consecutive hyphens");
+}
+
+/// The `Display` of a diagnostic is what `/skills` prints, so the text is the
+/// user-facing report and is asserted here rather than left to the reader.
+#[test]
+fn test_diagnostic_display_is_the_listed_text() {
+    let cases: Vec<(DiagnosticKind, String)> = vec![
+        (
+            DiagnosticKind::MissingDescription,
+            "no description, the skill is not loaded".to_owned(),
+        ),
+        (
+            DiagnosticKind::BadName("bad".to_owned()),
+            "bad name: bad".to_owned(),
+        ),
+        (
+            DiagnosticKind::BadDescription("long".to_owned()),
+            "bad description: long".to_owned(),
+        ),
+        (
+            DiagnosticKind::Frontmatter("skipped key".to_owned()),
+            "skipped key".to_owned(),
+        ),
+        (
+            DiagnosticKind::Read("permission denied".to_owned()),
+            "could not read the file: permission denied".to_owned(),
+        ),
+        (
+            DiagnosticKind::Collision {
+                winner: PathBuf::from("/skills/a/SKILL.md"),
+            },
+            "name collision, '/skills/a/SKILL.md' wins".to_owned(),
+        ),
+        (
+            DiagnosticKind::MissingPath,
+            "the path does not exist".to_owned(),
+        ),
+        (
+            DiagnosticKind::NotAMarkdownFile,
+            "not a markdown file".to_owned(),
+        ),
+    ];
+    for (kind, expected) in cases {
+        assert_eq!(kind.to_string(), expected);
+    }
+    assert_eq!(SkillScope::Cli.to_string(), "cli");
+    assert_eq!(SkillScope::Project.to_string(), "project");
+    assert_eq!(SkillScope::User.to_string(), "user");
+}
+
 /// `disable-model-invocation: true` reads correctly, in every spelling.
 #[test]
 fn test_disable_model_invocation_spellings() {

@@ -303,6 +303,144 @@ fn test_prompt_yolo_badge() {
     assert_eq!(plain().prompt(10, 0), "[0.0k/0.0k 0%]");
 }
 
+/// Every event of one turn through the renderer: the events arrive in order,
+/// the channel closes, and the turn ends. The terminal has no input, which is
+/// fine because none of these events asks a question.
+async fn render_events(ui: Ui, outputs: Vec<Output>) -> anyhow::Result<String> {
+    let (tx, rx) = mpsc::channel(outputs.len().max(1));
+    for output in outputs {
+        tx.send(output).await.expect("event");
+    }
+    drop(tx);
+    let (reader, _no_input) = tokio::io::duplex(16);
+    let mut term = Terminal::from_reader(BufReader::new(reader));
+    let mut out = Vec::new();
+    render(rx, ui, &mut term, Interrupt::new(), &mut out).await?;
+    Ok(String::from_utf8(out).expect("utf8"))
+}
+
+/// The reasoning stream is gated on `--show-reasoning`: with it off nothing is
+/// written, and with it on the tokens go out verbatim, unthrottled.
+#[tokio::test]
+async fn test_render_gates_reasoning_on_the_flag() -> anyhow::Result<()> {
+    let events = || vec![Output::ReasoningToken("thinking\u{2026}".to_owned())];
+    assert_eq!(
+        render_events(plain(), events()).await?.as_str(),
+        "",
+        "no flag, no reasoning"
+    );
+    assert_eq!(
+        render_events(
+            Ui::new(true, false, ToolPolicy::Full).with_ansi(false),
+            events()
+        )
+        .await?
+        .as_str(),
+        "thinking\u{2026}\n"
+    );
+    Ok(())
+}
+
+/// The two compaction lines and the token footer are written by the renderer,
+/// not only formatted by `Ui`: the wiring is what has never been exercised.
+#[tokio::test]
+async fn test_render_writes_the_compaction_lines() -> anyhow::Result<()> {
+    assert_eq!(
+        render_events(
+            plain(),
+            vec![Output::CompactionStart {
+                context_tokens: 62_300,
+                context_window: 128_000,
+            }],
+        )
+        .await?
+        .as_str(),
+        "\u{25c6} compacting \u{b7} ~62.3k/128.0k 48% \u{b7} summarizing\u{2026}\n"
+    );
+    assert_eq!(
+        render_events(
+            plain(),
+            vec![Output::Compaction(CompactionReport {
+                tokens_before: 60_000,
+                tokens_after: 12_000,
+                summarized_messages: 14,
+                usage: None,
+            })],
+        )
+        .await?
+        .as_str(),
+        "\u{25c6} compacted 14 messages \u{b7} ~60.0k \u{2192} ~12.0k tokens\n"
+    );
+    Ok(())
+}
+
+/// The token report is gated on `--show-summary`; the speed footer is not. The
+/// footer comes from the timings of the last call and is written even when the
+/// summary is off, so a test that expected silence there would be wrong.
+#[tokio::test]
+async fn test_render_gates_only_the_token_report() -> anyhow::Result<()> {
+    let call = LastCall {
+        reason: TokenReason::Agent,
+        usage: usage(100, 10, None, None),
+        timings: Some(Timings {
+            prompt_per_second: None,
+            draft_n: None,
+            draft_n_accepted: None,
+            prompt_ms: 1_300.0,
+            predicted_n: 149,
+            ..timings()
+        }),
+        finish_reason: Some("stop".to_owned()),
+    };
+    let events = || vec![Output::Summary(call.clone())];
+
+    assert_eq!(
+        render_events(plain(), events()).await?.as_str(),
+        "\n\u{23af} 149 tokens \u{b7} 63.2 tok/s\n",
+        "the footer prints without --show-summary"
+    );
+    let with_summary = render_events(
+        Ui::new(false, true, ToolPolicy::Full).with_ansi(false),
+        events(),
+    )
+    .await?;
+    assert!(
+        with_summary.starts_with("\u{25cf} agent \u{b7} in 100 \u{b7} out 10"),
+        "{with_summary}"
+    );
+    assert!(
+        with_summary.ends_with("\n\u{23af} 149 tokens \u{b7} 63.2 tok/s\n"),
+        "{with_summary}"
+    );
+    Ok(())
+}
+
+/// The startup and skill-injection lines: the summary of a scan, the warning
+/// that project skills come from directories the user did not write, and the
+/// line naming an expanded `/skill:name`.
+#[test]
+fn test_skills_startup_lines() {
+    let ui = plain();
+    assert_eq!(
+        ui.skills_summary(3, 1),
+        "\u{25c6} skills: 3 loaded \u{b7} 1 warnings"
+    );
+    // The plural is the point: a single untrusted skill still has to read as a
+    // thing to review.
+    assert_eq!(
+        ui.skills_untrusted(1),
+        "\u{25c6} 1 project skill from untrusted directories; review with /skills"
+    );
+    assert_eq!(
+        ui.skills_untrusted(2),
+        "\u{25c6} 2 project skills from untrusted directories; review with /skills"
+    );
+    assert_eq!(
+        ui.skill_invocation("pdf", 4_812),
+        "\u{25c6} skill pdf \u{b7} 4812 chars of instructions"
+    );
+}
+
 /// One approval question through the renderer, answered by `input`: the shape of
 /// a real turn, events and question on the one event channel, the answer back on
 /// a oneshot. `reason` names the taint provenance when the question is a

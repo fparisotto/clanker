@@ -2605,6 +2605,96 @@ async fn test_offline_profile_permits_the_write_tools() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The baseline `Configuration` of the boot tests. `Configuration` is not
+/// `Default`: every field is set from the CLI, the env and the config file, so
+/// the test starts from the resolved defaults and overrides the one field it
+/// exercises.
+fn boot() -> clanker::config::Configuration {
+    clanker::config::Overrides::default()
+        .resolve()
+        .expect("the defaults resolve")
+}
+
+/// The `WebConfig` the boot would produce from a `Configuration` carrying the
+/// given SearXNG URL.
+fn web_from(searxng_url: Option<&str>) -> anyhow::Result<WebConfig> {
+    let mut configuration = boot();
+    configuration.searxng_url = searxng_url.map(str::to_owned);
+    WebConfig::from_configuration(&configuration)
+}
+
+/// The endpoint is validated once at boot, so a bad URL fails before the model
+/// can call the tool: the error names both the flag and the env var.
+#[test]
+fn test_boot_rejects_an_endpoint_it_cannot_use() {
+    let err = web_from(Some("ftp://search.example")).unwrap_err();
+    let err = format!("{err:#}");
+    assert!(
+        err.contains("--searxng-url / SEARXNG_BASE_URL"),
+        "the error must name both knobs: {err}"
+    );
+    assert!(
+        err.contains("must be an HTTP(S) URL, got scheme 'ftp'"),
+        "{err}"
+    );
+
+    // Credentials in the URL are refused rather than forwarded: the URL is
+    // echoed back in tool errors, and a token in it would leak there.
+    let err = web_from(Some("http://user:pass@search.example")).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("must not carry userinfo (user:pass@)"),
+        "{err:#}"
+    );
+
+    let err = web_from(Some("not a url")).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("'not a url' is not a valid URL"),
+        "{err:#}"
+    );
+}
+
+/// A usable endpoint keeps its port and loses the parts the request builders
+/// would collide with: the query and fragment of a base URL are meaningless,
+/// and a trailing slash would double up in the joined path.
+#[test]
+fn test_boot_normalizes_the_endpoint() {
+    let config = web_from(Some("https://search.example:8100/base/q?f=1#frag")).expect("valid");
+    let url = config.searxng_url.expect("kept");
+    assert_eq!(url.as_str(), "https://search.example:8100/base/q");
+
+    // Trailing slashes are stripped. A host with no path keeps the root slash
+    // the URL serializer always writes: stripping to an empty path and
+    // re-parsing both land on the same URL.
+    let config = web_from(Some("http://search.example///")).expect("valid");
+    assert_eq!(
+        config.searxng_url.expect("kept").as_str(),
+        "http://search.example/"
+    );
+
+    // Nothing configured stays nothing: the tool reports it as unconfigured.
+    let config = web_from(None).expect("valid");
+    assert!(config.searxng_url.is_none());
+    assert!(config.crawl4ai_url.is_none());
+}
+
+/// The two fields that pass straight through are carried, not dropped: a lost
+/// token turns a working fallback into a 401 at the first call.
+#[test]
+fn test_boot_carries_the_token_and_the_escape_hatch() {
+    let mut configuration = boot();
+    configuration.crawl4ai_url = Some("http://crawl.example".to_owned());
+    configuration.crawl4ai_token = Some("sekret".to_owned());
+    configuration.allow_local_fetch = true;
+
+    let config = WebConfig::from_configuration(&configuration).expect("valid");
+    assert_eq!(
+        config.crawl4ai_url.expect("kept").as_str(),
+        "http://crawl.example/"
+    );
+    assert_eq!(config.crawl4ai_token.as_deref(), Some("sekret"));
+    assert!(config.allow_local_fetch);
+}
+
 #[tokio::test]
 async fn test_read_only_profile_permits_the_web_tools() {
     // The unconfigured endpoint error proves the call passed the policy gate:

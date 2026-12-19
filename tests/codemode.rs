@@ -755,6 +755,94 @@ async fn edit_file_rejects_non_tuple_edits_before_dispatch() {
     );
 }
 
+/// A tool called with the wrong number of arguments, or a keyword the schema
+/// does not have: the call never reaches the tool, and the `await` raises.
+#[tokio::test]
+async fn a_tool_call_with_the_wrong_shape_raises_at_the_await() {
+    let root = tempfile::tempdir().unwrap();
+    for (code, expected) in [
+        (
+            "await read_file('a', 1, 2, 3)",
+            "Tool 'read_file' takes at most 3 argument(s), got 4",
+        ),
+        (
+            "await read_file('a', bogus=1)",
+            "Tool 'read_file' has no parameter 'bogus'. Parameters: path, offset, limit",
+        ),
+    ] {
+        let result = codemode(
+            ToolPolicy::Full,
+            root.path(),
+            &format!("try:\n    {code}\nexcept TypeError as e:\n    print(str(e))"),
+            &store(),
+        )
+        .await
+        .expect("script must complete");
+        assert!(result.contains(expected), "{code}: {result}");
+    }
+}
+
+/// `store` and `load` are plain functions, so a script calls them without
+/// `await`. Their argument errors settle at the call site like every other
+/// outcome of those two functions: a bad key is catchable un-awaited, and the
+/// write does not happen.
+#[tokio::test]
+async fn store_and_load_argument_errors_are_catchable_without_await() {
+    let root = tempfile::tempdir().unwrap();
+    for (code, expected) in [
+        ("store(1, 'x')", "store() key must be a string"),
+        ("store('k')", "store() takes a key and a value"),
+        ("store()", "store() key must be a string"),
+        ("load(1)", "load() key must be a string"),
+    ] {
+        let result = codemode(
+            ToolPolicy::Full,
+            root.path(),
+            &format!("try:\n    {code}\nexcept TypeError as e:\n    print(str(e))"),
+            &store(),
+        )
+        .await
+        .expect("script must complete");
+        assert!(
+            result.contains(expected),
+            "{code} must raise '{expected}', got {result}"
+        );
+    }
+}
+
+/// The refused write leaves nothing behind: the call raised before the write
+/// was recorded, so the key is still absent rather than holding a partial
+/// value.
+#[tokio::test]
+async fn a_refused_store_call_records_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let result = codemode(
+        ToolPolicy::Full,
+        root.path(),
+        "try:\n    store(1, 'x')\nexcept TypeError:\n    pass\nprint(load('never'))",
+        &store(),
+    )
+    .await
+    .expect("script must complete");
+    assert!(result.contains("None"), "{result}");
+}
+
+/// A gathered call keeps its `TypeError`: settling at the call site rather than
+/// parking the exception must not change what the script catches.
+#[tokio::test]
+async fn a_gathered_store_call_raises_the_same_type() {
+    let root = tempfile::tempdir().unwrap();
+    let result = codemode(
+        ToolPolicy::Full,
+        root.path(),
+        "import asyncio\ntry:\n    await asyncio.gather(store(1, 'x'))\nexcept TypeError as e:\n    print(str(e))",
+        &store(),
+    )
+    .await
+    .expect("script must complete");
+    assert!(result.contains("store() key must be a string"), "{result}");
+}
+
 #[tokio::test]
 async fn all_tools_lists_the_advertised_tools() {
     let root = tempfile::tempdir().unwrap();
