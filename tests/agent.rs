@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clanker::agent::{
-    AgentState, Interrupt, Output, Startup, TokenLedger, TokenReason, TokenRow,
-    build_system_prompt, compact, execute,
+    AgentState, Interrupt, Output, Slash, Startup, TokenLedger, TokenReason, TokenRow,
+    build_system_prompt, compact, execute, parse_slash_command,
 };
 use clanker::codemode::CodemodeStore;
 use clanker::compaction::CompactionSettings;
@@ -2222,4 +2222,50 @@ async fn test_interrupt_kills_the_running_command() -> anyhow::Result<()> {
         "the sleep call is answered as interrupted"
     );
     Ok(())
+}
+
+#[test]
+fn test_parse_slash_command() {
+    assert_eq!(parse_slash_command("/compact"), Some(Slash::Compact(None)));
+    assert_eq!(
+        parse_slash_command("/compact focus text"),
+        Some(Slash::Compact(Some("focus text".to_owned())))
+    );
+    assert_eq!(
+        parse_slash_command("/compact   spaced"),
+        Some(Slash::Compact(Some("spaced".to_owned())))
+    );
+    assert_eq!(parse_slash_command("/dump"), Some(Slash::Dump));
+    assert_eq!(parse_slash_command("/untaint"), Some(Slash::Untaint));
+    assert_eq!(parse_slash_command("/untaint now"), None);
+    // The quirk pinned: `/compactor` is not a command, the model reads it.
+    assert_eq!(parse_slash_command("/compactor"), None);
+    assert_eq!(parse_slash_command("/compactx"), None);
+    assert_eq!(parse_slash_command("/dump extra"), None);
+    assert_eq!(parse_slash_command("hello /dump"), None);
+}
+
+#[test]
+fn test_parse_slash_skill_command() {
+    assert_eq!(
+        parse_slash_command("/skill:pdf-tools extract report.pdf"),
+        Some(Slash::Skill {
+            name: "pdf-tools".to_owned(),
+            args: Some("extract report.pdf".to_owned()),
+        })
+    );
+    assert_eq!(
+        parse_slash_command("/skill:pdf-tools"),
+        Some(Slash::Skill {
+            name: "pdf-tools".to_owned(),
+            args: None,
+        })
+    );
+    // A run of spaces between the name and the args is one separator.
+    // The `/compactor` quirk, pinned for the skill form.
+    assert_eq!(parse_slash_command("/skillx"), None);
+    assert_eq!(parse_slash_command("/skill:"), None);
+    assert_eq!(parse_slash_command("hello /skill:x"), None);
+    assert_eq!(parse_slash_command("/skills"), Some(Slash::Skills));
+    assert_eq!(parse_slash_command("/skill listing"), None);
 }

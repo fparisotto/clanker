@@ -1,5 +1,6 @@
 //! Skill support: discover `SKILL.md` files, parse their frontmatter, validate
-//! them, and keep the loaded set as a `SkillRegistry`.
+//! them, keep the loaded set as a `SkillRegistry`, and expand a `/skill:`
+//! invocation into the conversation.
 //!
 //! A skill is a directory with a `SKILL.md` (YAML frontmatter plus
 //! instructions) or a loose `.md` file directly under a scan root. Only the
@@ -19,6 +20,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use ignore::WalkBuilder;
 use serde::Serialize;
+
+use crate::agent::escape_attr;
 
 /// The spec limit of a skill name.
 pub const MAX_NAME_LENGTH: usize = 64;
@@ -503,4 +506,65 @@ fn unquote(value: &str) -> String {
         return value[1..value.len() - 1].to_owned();
     }
     value.to_owned()
+}
+
+/// Expand `/skill:name args` into the skill block and the args. The caller
+/// has already resolved the name with `skill_by_name`, so the expander only
+/// builds: it reads the skill file, strips its frontmatter, and wraps the
+/// body in the `<skill>` block whose `location` attribute names the file.
+/// The attribute values are escaped: a path containing `"` must not be able
+/// to close the attribute.
+pub async fn expand_skill_command(
+    skill: &Skill,
+    name: &str,
+    args: Option<&str>,
+) -> anyhow::Result<String> {
+    let content = tokio::fs::read_to_string(&skill.file_path)
+        .await
+        .map_err(|err| anyhow::anyhow!("{}: {err}", skill.file_path.display()))?;
+    let body = strip_frontmatter(&content).trim();
+    let location = escape_attr(&skill.file_path.display().to_string());
+    let name = escape_attr(name);
+    let block = format!(
+        "<skill name=\"{name}\" location=\"{location}\">\nReferences are relative to {}.\n\n{body}\n</skill>",
+        skill.base_dir.display()
+    );
+    Ok(match args {
+        Some(args) => format!("{block}\n\n{args}"),
+        None => block,
+    })
+}
+
+/// The text after the closing `---` of the frontmatter. A file without one
+/// keeps its whole text: unlike `parse_frontmatter`, which rejects an unclosed
+/// fence, the expansion never eats a loose `.md`.
+fn strip_frontmatter(content: &str) -> &str {
+    // Byte offsets into the original string: `str::lines()` drops `\r` and
+    // counts one byte short per CRLF line, which would leak the fence into
+    // the body.
+    let is_fence = |line: &str| line.trim_end_matches(['\n', '\r']).trim_end() == "---";
+    let mut lines = content.split_inclusive('\n');
+    let open = lines.next().unwrap_or("");
+    if !is_fence(open) {
+        return content.strip_prefix('\u{feff}').unwrap_or(content);
+    }
+    let mut offset = open.len();
+    let mut end = None;
+    for line in lines.by_ref() {
+        offset += line.len();
+        if is_fence(line) {
+            end = Some(offset);
+            break;
+        }
+    }
+    let Some(end) = end else {
+        // No closing fence: the frontmatter never ended, keep the whole file.
+        return content;
+    };
+    // The body starts after the closing fence line and keeps its inner shape;
+    // `trim()` at the call site cuts the blank line the fence leaves behind,
+    // not the structure of the instructions.
+    content[end..]
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&content[end..])
 }

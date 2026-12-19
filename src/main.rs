@@ -6,20 +6,18 @@
 
 use anyhow::Context;
 use chrono::Local;
-use clanker::agent::{self, AgentState, Interrupt};
-use clanker::cli::{
-    Options, Slash, compaction_settings, expand_skill_command, parse_slash_command, pick_model,
-};
+use clanker::agent::{self, AgentState, Interrupt, Slash, parse_slash_command};
+use clanker::cli::CliOptions;
 use clanker::codemode::CodemodeStore;
+use clanker::config::{Configuration, Overrides, compaction_settings, load};
 use clanker::editor::LineEditor;
-use clanker::llamacpp_client::{ChatMessage, DEFAULT_READ_TIMEOUT_SECS, LlamaCppClient, Model};
-use clanker::skills::SkillScope;
+use clanker::llamacpp_client::{ChatMessage, LlamaCppClient, Model, pick_model};
+use clanker::skills::{SkillScope, expand_skill_command};
 use clanker::tools::{
     ApprovalGate, ApprovalMode, INTERRUPTED, NO_BASH, ToolPolicy, WebConfig, bash_program,
 };
 use clanker::ui::{self, Terminal, Ui, render};
 use clap::{Parser, Subcommand};
-use reqwest::Url;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,21 +35,13 @@ use tracing_subscriber::util::SubscriberInitExt;
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct Args {
-    /// Base URL of the OpenAI-compatible inference server.
-    #[arg(long, default_value = "http://localhost:8100")]
-    provider_url: Url,
-
-    /// Bearer token for providers that require one.
-    #[arg(long, env = "CLANKER_API_KEY", hide_env_values = true)]
-    api_key: Option<String>,
-
-    /// Read timeout of a provider request, in seconds. Applies between
-    /// response chunks; the compaction call gets at least 1200 s.
-    #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_READ_TIMEOUT_SECS)]
-    read_timeout: u64,
+    /// Path of the config file, overriding the default location
+    /// ($XDG_CONFIG_HOME/clanker/config.toml).
+    #[arg(long, global = true, env = "CLANKER_CONFIG", value_name = "PATH")]
+    config: Option<PathBuf>,
 
     #[command(flatten)]
-    options: Options,
+    options: CliOptions,
 
     #[command(subcommand)]
     command: Commands,
@@ -81,9 +71,13 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    let mut client = LlamaCppClient::new(args.provider_url.clone())?
-        .with_read_timeout(Duration::from_secs(args.read_timeout))?;
-    if let Some(api_key) = &args.api_key {
+    let configuration = {
+        let file = load(args.config.as_deref())?;
+        Overrides::from(&args.options).merge(file).resolve()?
+    };
+    let mut client = LlamaCppClient::new(configuration.provider_url.clone())?
+        .with_read_timeout(Duration::from_secs(configuration.read_timeout))?;
+    if let Some(api_key) = &configuration.api_key {
         client = client.with_api_key(api_key)?;
     }
     match args.command {
@@ -94,8 +88,8 @@ async fn main() -> anyhow::Result<()> {
             // the turn runs: a session with no terminal cannot answer an approval
             // question. A read-only session offers no bash command, so it has
             // nothing to answer. Say it before the provider is contacted.
-            if !args.options.yolo
-                && args.options.profile != ToolPolicy::ReadOnly
+            if !configuration.yolo
+                && configuration.profile != ToolPolicy::ReadOnly
                 && !io::stdin().is_terminal()
             {
                 anyhow::bail!(
@@ -104,12 +98,12 @@ async fn main() -> anyhow::Result<()> {
                      without asking."
                 );
             }
-            let model = load_model(&client, args.options.model.clone()).await?;
-            prompt(client, args.options.clone(), model, text).await?
+            let model = load_model(&client, configuration.model.clone()).await?;
+            prompt(client, configuration, model, text).await?
         }
         Commands::Chat => {
-            let model = load_model(&client, args.options.model.clone()).await?;
-            chat(client, args.options.clone(), model).await?
+            let model = load_model(&client, configuration.model.clone()).await?;
+            chat(client, configuration, model).await?
         }
     }
     Ok(())
@@ -132,7 +126,11 @@ async fn props(client: LlamaCppClient) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow::Result<()> {
+async fn chat(
+    client: LlamaCppClient,
+    configuration: Configuration,
+    model: Model,
+) -> anyhow::Result<()> {
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
         anyhow::bail!("Chat only supports terminal");
@@ -142,7 +140,7 @@ async fn chat(client: LlamaCppClient, options: Options, model: Model) -> anyhow:
         web,
         state,
         ui,
-    } = boot_session(&client, &options, model).await?;
+    } = boot_session(&client, &configuration, model).await?;
 
     let mut term = Terminal::new();
     let mut editor = LineEditor::new();
@@ -278,7 +276,7 @@ async fn dump_state(state: &Mutex<AgentState>, store: &CodemodeStore) -> anyhow:
 
 async fn prompt(
     client: LlamaCppClient,
-    options: Options,
+    configuration: Configuration,
     model: Model,
     text: String,
 ) -> anyhow::Result<()> {
@@ -287,7 +285,7 @@ async fn prompt(
         web,
         state,
         ui,
-    } = boot_session(&client, &options, model).await?;
+    } = boot_session(&client, &configuration, model).await?;
     let text = expand_prompt_text(&state, text, &ui).await;
     state
         .lock()
@@ -317,26 +315,24 @@ struct Session {
 
 async fn boot_session(
     client: &LlamaCppClient,
-    options: &Options,
+    configuration: &Configuration,
     model: Model,
 ) -> anyhow::Result<Session> {
-    let approval = ApprovalMode::from_yolo(options.yolo);
-    let web = WebConfig::from_options(options)?;
+    let approval = ApprovalMode::from_yolo(configuration.yolo);
+    let web = WebConfig::from_configuration(configuration)?;
     let state = AgentState::boot(
         model,
-        options,
-        compaction_settings(client, options).await?,
+        configuration,
+        compaction_settings(client, configuration).await?,
         approval,
     )
     .await?;
     let ui = Ui::new(
-        options.show_reasoning,
-        options.show_summary,
-        options.profile,
+        configuration.show_reasoning,
+        configuration.show_summary,
+        configuration.profile,
     )
     .with_approval(approval);
-    // The bash program of the whole session, named once, before the first
-    // approval question. The tool resolves it the same way, once per process.
     println!("{}", ui.notice(&bash_line()?));
     print_skills(&state, &ui).await;
     Ok(Session {

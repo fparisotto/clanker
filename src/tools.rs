@@ -37,9 +37,9 @@ use tokio::time::timeout;
 
 use crate::agent::Output;
 use crate::agent::{escape_attr, escape_xml};
-use crate::cli::Options;
 use crate::codemode;
 use crate::codemode::CodemodeStore;
+use crate::config::Configuration;
 use crate::llamacpp_client::{ChatCompletionTool, FunctionTool};
 use crate::web_fetch;
 use crate::web_search;
@@ -444,8 +444,9 @@ pub const INTERRUPTED: &str = "Interrupted by the user. This call did not run. \
     Do not retry it, report the interruption to the user and ask what to do.";
 
 /// The web tool configuration: the provider endpoints and the local-address
-/// escape hatch. Built once at startup from the CLI flags and environment
-/// variables, then threaded into the session next to `root_dir`.
+/// escape hatch. Built once at startup from the CLI flags, the environment
+/// variables and the config file, then threaded into the session next to
+/// `root_dir`.
 #[derive(Debug, Clone, Default)]
 pub struct WebConfig {
     /// The SearXNG endpoint `web_search` queries. `None`: search reports the
@@ -464,13 +465,13 @@ pub struct WebConfig {
 impl WebConfig {
     /// The configuration of a session, validating the base URLs once: an
     /// invalid endpoint fails at startup, not at the first tool call.
-    pub fn from_options(options: &Options) -> anyhow::Result<Self> {
-        let searxng_url = options
+    pub fn from_configuration(configuration: &Configuration) -> anyhow::Result<Self> {
+        let searxng_url = configuration
             .searxng_url
             .as_deref()
             .map(|raw| normalize_base_url(raw, "--searxng-url", "SEARXNG_BASE_URL"))
             .transpose()?;
-        let crawl4ai_url = options
+        let crawl4ai_url = configuration
             .crawl4ai_url
             .as_deref()
             .map(|raw| normalize_base_url(raw, "--crawl4ai-url", "CRAWL4AI_BASE_URL"))
@@ -478,8 +479,8 @@ impl WebConfig {
         Ok(Self {
             searxng_url,
             crawl4ai_url,
-            crawl4ai_token: options.crawl4ai_token.clone(),
-            allow_local_fetch: options.allow_local_fetch,
+            crawl4ai_token: configuration.crawl4ai_token.clone(),
+            allow_local_fetch: configuration.allow_local_fetch,
         })
     }
 }

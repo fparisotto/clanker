@@ -3,15 +3,16 @@
 //! The agent loop is in `agent`, the provider client in `llamacpp_client`, the
 //! model-facing tools and their approval gate in `tools`, the sandboxed
 //! script tool in `codemode`, history summarization in `compaction`, the
-//! terminal renderer in `ui`, the web tools in `web_search`, `web_fetch` and
-//! their SSRF guard in `ssrf`, and the CLI plumbing in `cli`. The `clanker`
-//! binary wires them together. Tests drive the client against the fake server
-//! in `tests/common`.
+//! persisted configuration in `config`, the terminal renderer in `ui`, the
+//! web tools in `web_search`, `web_fetch` and their SSRF guard in `ssrf`, and
+//! the CLI plumbing in `cli`. The `clanker` binary wires them together. Tests
+//! drive the client against the fake server in `tests/common`.
 
 pub mod agent;
 pub mod cli;
 pub mod codemode;
 pub mod compaction;
+pub mod config;
 pub mod editor;
 pub mod llamacpp_client;
 pub mod skills;

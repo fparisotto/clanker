@@ -1,6 +1,7 @@
 //! The agent loop: build the system prompt, stream model calls, dispatch
 //! their tool calls, feed the results back, and keep the session state
-//! (history, compaction, token ledger).
+//! (history, compaction, token ledger). It also parses the chat's slash
+//! commands, the session operations the loop intercepts before the model.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -9,12 +10,12 @@ use std::sync::Arc;
 use anyhow::Context;
 use serde::Serialize;
 
-use crate::cli::Options;
 use crate::codemode;
 use crate::codemode::CodemodeStore;
 use crate::compaction::{
     self, CompactionSettings, FileOps, estimate_tokens, find_cut_point, summary_message,
 };
+use crate::config::Configuration;
 use crate::llamacpp_client::{
     ChatCompletionTool, ChatMessage, ChatRequest, LlamaCppClient, Model, RequestOptions,
     StreamOptions, Timings, Usage,
@@ -45,6 +46,64 @@ const OVERFLOW_MARKERS: [&str; 3] = [
     "context_length_exceeded",
     "maximum context length",
 ];
+
+/// A chat input the loop intercepts instead of sending to the model: one
+/// session operation per variant.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Slash {
+    /// Optional focus text: `/compact` or `/compact focus`.
+    Compact(Option<String>),
+    Dump,
+    /// A skill invocation: `/skill:name args`. An empty name (`/skill:`)
+    /// passes through as text, like `/compactor`.
+    Skill {
+        name: String,
+        args: Option<String>,
+    },
+    /// The loaded skills and the warnings.
+    Skills,
+    /// Clear the web-taint flag: bash approvals follow the session mode again.
+    Untaint,
+}
+
+/// The remainder of `/compact` must be empty or whitespace-prefixed, so
+/// `/compactor` goes to the model as text.
+pub fn parse_slash_command(input: &str) -> Option<Slash> {
+    if input == "/dump" {
+        return Some(Slash::Dump);
+    }
+    if input == "/skills" {
+        return Some(Slash::Skills);
+    }
+    if input == "/untaint" {
+        return Some(Slash::Untaint);
+    }
+    match input.strip_prefix("/compact") {
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => Some(
+            Slash::Compact((!rest.trim().is_empty()).then(|| rest.trim().to_owned())),
+        ),
+        _ => None,
+    }
+    .or_else(|| parse_skill_command(input))
+}
+
+/// `/skill:name args`: the name is the text up to the first space after
+/// `/skill:`, the rest is `args`. `/skill:` alone has an empty name and is
+/// not a command, it passes through as text.
+fn parse_skill_command(input: &str) -> Option<Slash> {
+    let rest = input.strip_prefix("/skill:")?;
+    let (name, args) = match rest.find(char::is_whitespace) {
+        Some(index) => (&rest[..index], rest[index..].trim()),
+        None => (rest, ""),
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some(Slash::Skill {
+        name: name.to_owned(),
+        args: (!args.is_empty()).then(|| args.to_owned()),
+    })
+}
 
 /// The note that follows the tool list.
 const PROMPT_TOOLS_NOTE: &str = "In addition to the tools above, you may have access to other custom tools depending on the project.";
@@ -327,17 +386,17 @@ impl AgentState {
     }
 
     /// Build the session for a binary start: derive the tool policy and schema
-    /// mode from the flags, read the working directory and `AGENTS.md` of the
-    /// current directory, scan the skill roots, fill the system prompt, and
-    /// wrap the state for the agent tasks.
+    /// mode from the configuration, read the working directory and `AGENTS.md`
+    /// of the current directory, scan the skill roots, fill the system prompt,
+    /// and wrap the state for the agent tasks.
     pub async fn boot(
         model: Model,
-        options: &Options,
+        configuration: &Configuration,
         compaction: CompactionSettings,
         approval: ApprovalMode,
     ) -> anyhow::Result<Arc<Mutex<Self>>> {
-        let policy = options.profile;
-        let schema_mode = if options.tool_strict {
+        let policy = configuration.profile;
+        let schema_mode = if configuration.tool_strict {
             SchemaMode::Strict
         } else {
             SchemaMode::Standard
@@ -350,8 +409,8 @@ impl AgentState {
         };
         let home = std::env::home_dir();
         let roots = skill_roots(
-            &options.skills,
-            options.no_skills,
+            &configuration.skills,
+            configuration.no_skills,
             &root_dir,
             home.as_deref(),
         );
@@ -368,7 +427,7 @@ impl AgentState {
             },
             policy,
             schema_mode,
-            options.request.clone(),
+            configuration.request.clone(),
             compaction,
             skills,
         ))))

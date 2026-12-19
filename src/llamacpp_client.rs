@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::time::Duration;
 
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use chrono::{DateTime, Utc};
 use futures_util::{Stream, StreamExt};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
@@ -271,6 +271,15 @@ pub struct Model {
     pub meta: BTreeMap<String, Value>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+/// The model to run: the requested id, or the provider's first model.
+pub fn pick_model(models: &ModelsResponse, target: Option<&str>) -> anyhow::Result<Model> {
+    let result = match target {
+        Some(target) => models.data.iter().find(|e| e.id == target),
+        None => models.data.first(),
+    };
+    Ok(result.context("Model not found")?.clone())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

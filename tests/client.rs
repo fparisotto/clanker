@@ -1,8 +1,8 @@
 mod common;
 
 use clanker::llamacpp_client::{
-    ChatMessage, ChatRequest, LlamaCppClient, Object, ReasoningEffort, RequestOptions,
-    compaction_read_timeout, parse_sse_line,
+    ChatMessage, ChatRequest, LlamaCppClient, Model, ModelsResponse, Object, ReasoningEffort,
+    RequestOptions, compaction_read_timeout, parse_sse_line, pick_model,
 };
 use clap::ValueEnum;
 use common::{fake_server, fake_status_server};
@@ -322,4 +322,35 @@ fn test_parse_sse_line_in_band_error() {
         let err = parse_sse_line(line).expect("error").expect_err("error");
         assert_eq!(err.to_string(), "Server error: context full");
     }
+}
+
+fn model(id: &str) -> Model {
+    Model {
+        id: id.to_owned(),
+        object: Some(Object::Model),
+        created: 0,
+        owned_by: None,
+        meta: Default::default(),
+        extra: Default::default(),
+    }
+}
+
+fn models(data: Vec<Model>) -> ModelsResponse {
+    ModelsResponse {
+        object: Some(Object::List),
+        data,
+        extra: Default::default(),
+    }
+}
+
+#[test]
+fn test_pick_model() {
+    let list = models(vec![model("a"), model("b")]);
+    assert_eq!(pick_model(&list, None).expect("first").id, "a");
+    assert_eq!(pick_model(&list, Some("b")).expect("target").id, "b");
+    let err = pick_model(&list, Some("missing")).expect_err("unknown id");
+    assert_eq!(err.to_string(), "Model not found");
+    let empty = models(vec![]);
+    let err = pick_model(&empty, None).expect_err("empty list");
+    assert_eq!(err.to_string(), "Model not found");
 }

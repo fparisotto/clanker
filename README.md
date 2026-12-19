@@ -34,8 +34,8 @@ clanker [OPTIONS] <COMMAND>
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--provider-url` | `http://localhost:8100` | Base URL of the OpenAI-compatible server. |
-| `--api-key` | env `CLANKER_API_KEY` | Sent as `Authorization: Bearer`. |
+| `--provider-url` | env `CLANKER_PROVIDER_URL`, else `http://localhost:8100` | Base URL of the OpenAI-compatible server. |
+| `--api-key` | env `CLANKER_PROVIDER_API_KEY` | Sent as `Authorization: Bearer`. |
 | `--read-timeout` | 300 | Read timeout of a provider request in seconds, counted between response chunks. The compaction call is never below 1200. |
 | `--model` | first model of the provider | Model id. |
 | `--show-reasoning` | off | Stream the reasoning block of reasoning models. |
@@ -56,6 +56,31 @@ clanker [OPTIONS] <COMMAND>
 | `--temperature` `--top-p` `--top-k` `--min-p` `--seed` `--max-tokens` | server default | Sampling, sent only when set. |
 | `--reasoning-effort` | server default | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
 
+### Configuration file
+
+Settings persist in `~/.config/clanker/config.toml` (or
+`$XDG_CONFIG_HOME/clanker/config.toml`); `--config PATH` / `CLANKER_CONFIG`
+points at another file. Precedence, highest first: CLI flag, env variable,
+config file, built-in default. A missing file means the defaults; a file that
+does not parse, or that carries an unknown key, is a startup error naming the
+path.
+
+```toml
+provider_url = "http://localhost:8100"
+model = "..."
+yolo = true
+skills = ["~/skills", "./skills"]
+
+[request]
+temperature = 0.7
+```
+
+Skill paths resolve inside the file: `~` is the home directory, a relative
+path is the config file's own directory; `--skills` paths on the command line
+stay relative to the working directory, and an explicit `--skills` replaces
+the file's list. `api_key` may live in the file; it is stored in plain text,
+so `chmod 600` it, or prefer `CLANKER_PROVIDER_API_KEY`.
+
 ### Chat commands
 
 - `/compact [focus]` — compact the history now; `focus` steers the summary.
@@ -70,7 +95,8 @@ clanker [OPTIONS] <COMMAND>
 | --- | --- |
 | `RUST_LOG` | tracing filter, default `info`. |
 | `NO_COLOR` | disable ANSI colors. |
-| `CLANKER_API_KEY` | default for `--api-key`. |
+| `CLANKER_PROVIDER_URL` | default for `--provider-url`. |
+| `CLANKER_PROVIDER_API_KEY` | default for `--api-key`. |
 | `CLANKER_PROFILE` | default for `--profile`. |
 | `CLANKER_TOOL_STRICT` | default for `--tool-strict`. |
 | `CLANKER_YOLO` | default for `--yolo`. |
@@ -79,6 +105,7 @@ clanker [OPTIONS] <COMMAND>
 | `CRAWL4AI_BASE_URL` | default for `--crawl4ai-url`. |
 | `CRAWL4AI_API_TOKEN` | default for `--crawl4ai-token`. |
 | `CLANKER_ALLOW_LOCAL_FETCH` | default for `--allow-local-fetch`. |
+| `CLANKER_CONFIG` | path of the config file, overriding the default location. |
 
 ## Tools
 
