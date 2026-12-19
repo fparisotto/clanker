@@ -2,24 +2,20 @@
 //! `crate::config` layers these flags over the config file and resolves the
 //! effective settings.
 
-use crate::llamacpp_client::RequestOptions;
-use crate::tools::ToolPolicy;
-use reqwest::Url;
 use std::path::PathBuf;
 
+use crate::llamacpp_client::RequestOptions;
+use crate::tools::ToolPolicy;
+
+use reqwest::Url;
 // No doc comment here: clap applies a flattened `Args` struct's doc comment as
 // the parent command's about.
 //
-// Every field is presence-aware: `None` means neither the flag nor its env
-// variable was given, so `crate::config` can layer the config file under it.
-// The built-in defaults live in `Overrides::resolve`, not here.
-//
-// A boolean flag is `Option<bool>` with `num_args = 0..=1`, a missing value
-// of `true`, and `require_equals`: `SetTrue` cannot express absence (it
-// carries an implicit `false` default), while this shape gives `None` when
-// absent, `Some(true)` for a bare `--flag`, and the parsed value for
-// `--flag=false` or the env variable. Without `require_equals`, a bare
-// `--flag` before a subcommand would swallow the subcommand as its value.
+// A boolean flag is `Option<bool>` with `num_args = 0..=1`, a missing value of
+// `true`, and `require_equals`: `SetTrue` cannot express absence, and without
+// `require_equals` a bare `--flag` before a subcommand would swallow the
+// subcommand as its value. `None` means neither the flag nor its env variable
+// was given, so the config file can fill it.
 #[derive(Debug, clap::Args, Clone)]
 pub struct CliOptions {
     /// Base URL of the OpenAI-compatible inference server.

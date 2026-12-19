@@ -7,13 +7,12 @@
 
 use std::time::Duration;
 
-use reqwest::Url;
-use reqwest::redirect::Policy;
-use serde_json::Value;
-
 use crate::ssrf;
 use crate::tools::{WebConfig, clip_chars};
 
+use reqwest::Url;
+use reqwest::redirect::Policy;
+use serde_json::Value;
 /// The most results one search returns.
 pub const MAX_NUM_RESULTS: u64 = 20;
 
@@ -34,13 +33,9 @@ pub struct SearchResult {
     pub snippet: String,
 }
 
-/// One search: the engine-provided answers, when any engine gave one, and
-/// the ranked results.
+/// One search: the engine-provided answers, when any, and the ranked results.
 #[derive(Debug, Clone)]
 pub struct SearchOutput {
-    /// The `answers[]` of the response, prepended as text when present. The
-    /// array is absent unless an engine provides an answer, so it stays
-    /// optional.
     pub answers: Vec<String>,
     pub results: Vec<SearchResult>,
 }
@@ -148,8 +143,7 @@ pub async fn search(
 
 /// The post-filter: a result stays when a kept domain matches its host (the
 /// host is the domain or a subdomain of it) and no excluded domain matches.
-/// A URL that does not parse cannot be checked against a filter, so a filter
-/// that is set drops it.
+/// A URL that does not parse is dropped when a filter is set.
 fn matches_domains(url: &str, domains: &[String]) -> bool {
     if domains.is_empty() {
         return true;

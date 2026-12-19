@@ -37,8 +37,7 @@ use http::Uri;
 use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::Url;
 use tokio::net::lookup_host;
-
-/// The hint the refusal carries: the escape hatch, by flag and by env var.
+/// The hint the refusal carries.
 const LOCAL_HINT: &str = "Pass --allow-local-fetch (or set CLANKER_ALLOW_LOCAL_FETCH=1) to \
     allow local and private addresses";
 
@@ -53,7 +52,7 @@ pub fn check_scheme(url: &Url) -> Result<(), String> {
 }
 
 /// True when the address is in a range the guard blocks. IPv4-mapped IPv6
-/// (`::ffff:127.0.0.1`) is checked as its IPv4 form: the two must not diverge.
+/// (`::ffff:127.0.0.1`) is checked as its IPv4 form.
 pub fn is_blocked(addr: IpAddr) -> bool {
     match addr {
         IpAddr::V4(v4) => blocked_v4(v4),
@@ -70,26 +69,9 @@ pub fn is_blocked(addr: IpAddr) -> bool {
     }
 }
 
-fn blocked_v4(v4: Ipv4Addr) -> bool {
-    // std's `is_private` covers 10/8, 172.16/12, 192.168/16, 169.254/16 and
-    // 100.64/10; the rest is explicit.
-    v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        || v4.is_unspecified()
-        || v4.is_multicast()
-        || v4.is_broadcast()
-}
-
-/// True when the leading bits of `v6` match `prefix` under `mask`.
-fn in_prefix(v6: &Ipv6Addr, prefix: u16, mask: u16) -> bool {
-    v6.segments()[0] & mask == prefix
-}
-
 /// Resolve `host` on `port` and check every returned address against the
 /// blocked ranges. Returns every resolved address so the caller can pin the
-/// connection to exactly them: one private answer among public ones is a
-/// refusal, not a coin flip.
+/// connection to exactly them.
 pub async fn resolve(host: &str, port: u16, allow_local: bool) -> Result<Vec<SocketAddr>, String> {
     let addrs: Vec<SocketAddr> = match host.parse::<IpAddr>() {
         Ok(ip) => vec![SocketAddr::new(ip, port)],
@@ -119,9 +101,7 @@ pub async fn resolve(host: &str, port: u16, allow_local: bool) -> Result<Vec<Soc
 
 /// Validate a URL for fetching: the scheme allowlist, then the proxy check,
 /// then resolve the host and check every address. The returned addresses pin
-/// the connection. The list is empty when a proxy intercepts the URL: the
-/// client connects to the proxy, never to the URL's own host, so there is no
-/// direct connection to pin and no addresses of ours to check.
+/// the connection; the list is empty when a proxy intercepts the URL.
 pub async fn validate(url: &Url, allow_local: bool) -> Result<Vec<SocketAddr>, String> {
     check_scheme(url)?;
     if proxy_intercepts(url) {
@@ -149,4 +129,20 @@ pub fn intercepts(matcher: &Matcher, url: &Url) -> bool {
     url.as_str()
         .parse::<Uri>()
         .is_ok_and(|uri| matcher.intercept(&uri).is_some())
+}
+
+fn blocked_v4(v4: Ipv4Addr) -> bool {
+    // std's `is_private` covers 10/8, 172.16/12, 192.168/16, 169.254/16 and
+    // 100.64/10; the rest is explicit.
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+}
+
+/// True when the leading bits of `v6` match `prefix` under `mask`.
+fn in_prefix(v6: &Ipv6Addr, prefix: u16, mask: u16) -> bool {
+    v6.segments()[0] & mask == prefix
 }

@@ -1,6 +1,24 @@
 //! The tools the model can call: the schemas advertised to the provider, the
 //! approval gate of the bash tool, and the dispatch that executes the calls.
 
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use crate::agent::Output;
+use crate::agent::{escape_attr, escape_xml};
+use crate::codemode;
+use crate::codemode::CodemodeStore;
+use crate::config::Configuration;
+use crate::llamacpp_client::{ChatCompletionTool, FunctionTool};
+use crate::web_fetch;
+use crate::web_search;
+
 use anyhow::Context;
 use chrono::Local;
 use grep_regex::RegexMatcher;
@@ -18,14 +36,6 @@ use serde::de::DeserializeOwned;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
-use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::Arc;
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 use tokio::fs::File;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncReadExt;
@@ -34,45 +44,62 @@ use tokio::process::Command;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
-
-use crate::agent::Output;
-use crate::agent::{escape_attr, escape_xml};
-use crate::codemode;
-use crate::codemode::CodemodeStore;
-use crate::config::Configuration;
-use crate::llamacpp_client::{ChatCompletionTool, FunctionTool};
-use crate::web_fetch;
-use crate::web_search;
-
+/// The name of the `read_file` tool.
 pub const TOOL_READ_FILE: &str = "read_file";
+
+/// The name of the `write_file` tool.
 pub const TOOL_WRITE_FILE: &str = "write_file";
+
+/// The name of the `edit_file` tool.
 pub const TOOL_EDIT_FILE: &str = "edit_file";
+
+/// The name of the `list_dir` tool.
 pub const TOOL_LIST_DIR: &str = "list_dir";
+
+/// The name of the `grep` tool.
 pub const TOOL_GREP: &str = "grep";
+
+/// The name of the `bash` tool.
 pub const TOOL_BASH: &str = "bash";
+
+/// The name of the `codemode` tool.
 pub const TOOL_CODEMODE: &str = "codemode";
+
+/// The name of the `web_search` tool.
 pub const TOOL_WEB_SEARCH: &str = "web_search";
+
+/// The name of the `web_fetch` tool.
 pub const TOOL_WEB_FETCH: &str = "web_fetch";
 
+/// The timeout of a `bash` call that names none.
 pub const BASH_DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 const READ_FILE_MAX_BYTES: usize = 50 * 1024;
+
 const READ_FILE_MAX_LINE_BYTES: usize = 4096;
+
 const READ_FILE_COUNT_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 const GREP_MAX_MATCHES: usize = 200;
+
 const GREP_MAX_LINE_CHARS: usize = 500;
+
 const BASH_MAX_OUTPUT_LINES: usize = 500;
+
 const BASH_MAX_OUTPUT_BYTES: usize = 30 * 1024;
 
 const WEB_FETCH_MAX_BYTES: usize = 50 * 1024;
 
+/// The error of a `bash` call on a host with no bash program.
 pub const NO_BASH: &str =
     "No bash program: install bash, or make it reachable as /bin/bash or in PATH";
 
+/// The error of a `web_search` call with no SearXNG endpoint configured.
 pub const SEARXNG_UNCONFIGURED: &str = "web_search is not configured: no SearXNG endpoint.\n\
 Set SEARXNG_BASE_URL or pass --searxng-url to an HTTP(S) SearXNG instance,\n\
 then restart the session.";
 
+/// The reason an approval question carries when the session is tainted.
 pub const TAINT_REASON: &str =
     "requested after web content was fetched; the command may originate from fetched content";
 
@@ -87,24 +114,125 @@ pub type ToolCallResult = Result<String, String>;
 /// receive as a native value when the tool has a structured shape.
 #[derive(Debug)]
 pub struct ToolOutput {
-    /// What the model sees: the formatted text of the result.
     pub text: String,
-    /// What codemode scripts see, when the tool declares a shape.
     pub data: Option<Value>,
 }
 
-/// The declared script-facing shape of one tool's structured result. The doc
-/// string is what the descriptions tell the model and what the shape tests
-/// pin, so prompt text and declared shape cannot drift.
+/// The declared script-facing shape of one tool's structured result.
 pub struct OutputSchema {
-    /// The shape, as a Python-expression-ish description of the dict.
     pub doc: &'static str,
 }
 
+/// The set of tools the agent may use in a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolPolicy {
+    /// Every tool, including write_file, edit_file and bash.
+    Full,
+
+    /// Only read_file, list_dir, grep, web_search, web_fetch and codemode.
+    ReadOnly,
+
+    /// Every tool except web_search and web_fetch.
+    Offline,
+}
+
+impl ToolPolicy {
+    /// True when the policy permits dispatching this tool.
+    pub fn allows(self, name: &str) -> bool {
+        match self {
+            Self::Full => true,
+            Self::ReadOnly => matches!(
+                name,
+                TOOL_READ_FILE
+                    | TOOL_LIST_DIR
+                    | TOOL_GREP
+                    | TOOL_WEB_SEARCH
+                    | TOOL_WEB_FETCH
+                    | TOOL_CODEMODE
+            ),
+            Self::Offline => matches!(
+                name,
+                TOOL_READ_FILE
+                    | TOOL_LIST_DIR
+                    | TOOL_GREP
+                    | TOOL_CODEMODE
+                    | TOOL_WRITE_FILE
+                    | TOOL_EDIT_FILE
+                    | TOOL_BASH
+            ),
+        }
+    }
+
+    /// The profile name the refusal messages and the UI badge carry.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::ReadOnly => "read-only",
+            Self::Offline => "offline",
+        }
+    }
+
+    fn slot(self) -> usize {
+        match self {
+            Self::Full => 0,
+            Self::ReadOnly => 1,
+            Self::Offline => 2,
+        }
+    }
+
+    /// The tool schemas to advertise to the provider for this policy, in `mode`.
+    pub fn schemas(self, mode: SchemaMode) -> Vec<ChatCompletionTool> {
+        let mut tools = vec![
+            ChatCompletionTool::Function {
+                function: read_file_tool(mode),
+            },
+            ChatCompletionTool::Function {
+                function: list_dir_tool(mode),
+            },
+            ChatCompletionTool::Function {
+                function: grep_tool(mode),
+            },
+            ChatCompletionTool::Function {
+                function: codemode_tool(mode, self),
+            },
+        ];
+        if self != Self::Offline {
+            tools.push(ChatCompletionTool::Function {
+                function: web_search_tool(mode),
+            });
+            tools.push(ChatCompletionTool::Function {
+                function: web_fetch_tool(mode),
+            });
+        }
+        if self != Self::ReadOnly {
+            tools.push(ChatCompletionTool::Function {
+                function: write_file_tool(mode),
+            });
+            tools.push(ChatCompletionTool::Function {
+                function: edit_file_tool(mode),
+            });
+            tools.push(ChatCompletionTool::Function {
+                function: bash_tool(mode),
+            });
+        }
+        tools
+    }
+}
+
+/// The script-facing shape line of one tool's description, empty when the
+/// tool declares no shape.
+pub fn output_shape_line(name: &str) -> String {
+    match output_schemas().get(name) {
+        Some(schema) => format!(
+            "\nIn codemode scripts, {name}(...) resolves to {}.",
+            schema.doc
+        ),
+        None => String::new(),
+    }
+}
+
 /// The structured shapes of the tools that have one, keyed by tool name.
-/// Codemode has none: it is the structured boundary itself. The seam is
-/// shaped for MCP: a tool that arrives with a real JSON output schema fills
-/// this table and the description line together.
 fn output_schemas() -> BTreeMap<&'static str, OutputSchema> {
     BTreeMap::from([
         (
@@ -159,115 +287,6 @@ total_exact, at_eof}",
     ])
 }
 
-/// The script-facing shape line of one tool's description, empty when the
-/// tool declares no shape.
-pub fn output_shape_line(name: &str) -> String {
-    match output_schemas().get(name) {
-        Some(schema) => format!(
-            "\nIn codemode scripts, {name}(...) resolves to {}.",
-            schema.doc
-        ),
-        None => String::new(),
-    }
-}
-
-/// The set of tools the agent may use in a session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "kebab-case")]
-pub enum ToolPolicy {
-    /// Every tool, including write_file, edit_file and bash.
-    Full,
-    /// Only read_file, list_dir, grep, web_search, web_fetch and codemode.
-    /// Write tools are refused at dispatch.
-    ReadOnly,
-    /// Every tool except web_search and web_fetch.
-    Offline,
-}
-
-impl ToolPolicy {
-    /// True when the policy permits dispatching this tool.
-    pub fn allows(self, name: &str) -> bool {
-        match self {
-            Self::Full => true,
-            Self::ReadOnly => matches!(
-                name,
-                TOOL_READ_FILE
-                    | TOOL_LIST_DIR
-                    | TOOL_GREP
-                    | TOOL_WEB_SEARCH
-                    | TOOL_WEB_FETCH
-                    | TOOL_CODEMODE
-            ),
-            Self::Offline => matches!(
-                name,
-                TOOL_READ_FILE
-                    | TOOL_LIST_DIR
-                    | TOOL_GREP
-                    | TOOL_CODEMODE
-                    | TOOL_WRITE_FILE
-                    | TOOL_EDIT_FILE
-                    | TOOL_BASH
-            ),
-        }
-    }
-
-    /// The profile name the refusal messages and the UI badge carry.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Full => "full",
-            Self::ReadOnly => "read-only",
-            Self::Offline => "offline",
-        }
-    }
-
-    /// The slot of this policy in the schema index.
-    fn slot(self) -> usize {
-        match self {
-            Self::Full => 0,
-            Self::ReadOnly => 1,
-            Self::Offline => 2,
-        }
-    }
-
-    /// The tool schemas to advertise to the provider for this policy, in `mode`.
-    pub fn schemas(self, mode: SchemaMode) -> Vec<ChatCompletionTool> {
-        let mut tools = vec![
-            ChatCompletionTool::Function {
-                function: read_file_tool(mode),
-            },
-            ChatCompletionTool::Function {
-                function: list_dir_tool(mode),
-            },
-            ChatCompletionTool::Function {
-                function: grep_tool(mode),
-            },
-            ChatCompletionTool::Function {
-                function: codemode_tool(mode, self),
-            },
-        ];
-        if self != Self::Offline {
-            tools.push(ChatCompletionTool::Function {
-                function: web_search_tool(mode),
-            });
-            tools.push(ChatCompletionTool::Function {
-                function: web_fetch_tool(mode),
-            });
-        }
-        if self != Self::ReadOnly {
-            tools.push(ChatCompletionTool::Function {
-                function: write_file_tool(mode),
-            });
-            tools.push(ChatCompletionTool::Function {
-                function: edit_file_tool(mode),
-            });
-            tools.push(ChatCompletionTool::Function {
-                function: bash_tool(mode),
-            });
-        }
-        tools
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Approval of a bash command
 //
@@ -276,47 +295,97 @@ impl ToolPolicy {
 // carries, so the `● bash <command>` line is printed before the question by
 // construction. There is no timeout.
 // ---------------------------------------------------------------------------
-
 /// Who decides that a `bash` command runs. `--yolo` and `CLANKER_YOLO` select
 /// `Yolo`, every other session starts in `Ask`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalMode {
     /// Every `bash` call is shown to the user and waits for an answer.
     Ask,
+
     /// `bash` calls run without a question.
     Yolo,
 }
 
-impl ApprovalMode {
-    pub fn from_yolo(yolo: bool) -> Self {
-        if yolo { Self::Yolo } else { Self::Ask }
-    }
-}
+/// The tool result the model reads when the user blocks a command.
+pub const BLOCKED: &str = "Command blocked by the user. The command did not run. \
+    Do not retry it, report it to the user and ask what to do.";
+
+/// The tool result the model reads for a call of an interrupted turn: the user
+/// stopped the turn with Ctrl-C, so the call was cut off and never ran.
+pub const INTERRUPTED: &str = "Interrupted by the user. This call did not run. \
+    Do not retry it, report the interruption to the user and ask what to do.";
+
+/// The tools one profile can gate: the write trio and the web pair.
+const GATED_TOOLS: &[&str] = &[
+    TOOL_WRITE_FILE,
+    TOOL_EDIT_FILE,
+    TOOL_BASH,
+    TOOL_WEB_SEARCH,
+    TOOL_WEB_FETCH,
+];
 
 /// The user's answer to one command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
-    /// Run this command.
     Allow,
-    /// Run this command, and stop asking for the rest of the session.
     AllowSession,
     /// Run this command, and clear the session's web-taint flag: the user has
     /// seen the provenance and vouches for what follows.
     AllowUntaint,
-    /// Do not run it.
     Block,
 }
 
 /// The session's web-taint flag: set when any `web_search` or `web_fetch`
-/// result enters the history (or a script fetches, through the shared flag),
-/// read by the bash gate. Whole session and monotone: compaction re-summarizes
-/// history but the taint survives, because the model can still be steered by
-/// whatever the summary preserved. `/untaint` clears it.
+/// result enters the history, read by the bash gate. Whole session and
+/// monotone: compaction re-summarizes history but the taint survives, because
+/// the model can still be steered by whatever the summary preserved.
+/// `/untaint` clears it.
 ///
-/// Not session data a dumped session can restore any more than the gate is:
-/// `Serialize` renders it as the bool it is.
+/// Not session data a dumped session can restore: `Serialize` renders it as
+/// the bool it is.
 #[derive(Debug, Clone, Default)]
 pub struct Taint(Arc<AtomicBool>);
+
+/// The gate a `bash` command passes through. `Clone`, and the `session` flag
+/// of every clone is the same `Arc`: a session creates it once, above its turn
+/// loop, so "allow all this session" outlives the turn that granted it.
+#[derive(Debug, Clone)]
+pub struct ApprovalGate {
+    events: Option<Sender<Output>>,
+    mode: ApprovalMode,
+    session: Arc<AtomicBool>,
+    /// Serializes the questions: two questions on screen at once are
+    /// unanswerable.
+    ask_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// The web tool configuration: the provider endpoints and the local-address
+/// escape hatch. Built once at startup, then threaded into the session next
+/// to `root_dir`.
+#[derive(Debug, Clone, Default)]
+pub struct WebConfig {
+    pub searxng_url: Option<Url>,
+    pub crawl4ai_url: Option<Url>,
+    pub crawl4ai_token: Option<String>,
+    pub allow_local_fetch: bool,
+}
+
+/// The session plumbing every tool dispatch carries: the approval gate, the
+/// codemode store, the web config and the session's taint flag.
+#[derive(Debug)]
+pub struct ToolContext<'a> {
+    pub gate: &'a ApprovalGate,
+    pub store: &'a CodemodeStore,
+    pub web: &'a WebConfig,
+    pub taint: &'a Taint,
+}
+
+impl ApprovalMode {
+    /// `Yolo` when `yolo`, `Ask` otherwise.
+    pub fn from_yolo(yolo: bool) -> Self {
+        if yolo { Self::Yolo } else { Self::Ask }
+    }
+}
 
 impl Taint {
     /// True once any web tool result entered the session.
@@ -341,26 +410,6 @@ impl Serialize for Taint {
     }
 }
 
-/// The gate a `bash` command passes through. `Clone`, and the `session` flag of
-/// every clone is the same `Arc`: a chat session creates it once, above its turn
-/// loop, so "allow all this session" outlives the turn that granted it.
-///
-/// Not part of `AgentState`: a sender is not session data a dumped session can
-/// restore.
-#[derive(Debug, Clone)]
-pub struct ApprovalGate {
-    /// The event channel the questions go to. `None`: no terminal, nobody is
-    /// asked, taint included.
-    events: Option<Sender<Output>>,
-    /// The approval mode of the session.
-    mode: ApprovalMode,
-    /// The `AllowSession` grant of the session.
-    session: Arc<AtomicBool>,
-    /// Serializes the questions: a codemode script can ask several at once,
-    /// and two questions on screen at once are unanswerable.
-    ask_lock: Arc<tokio::sync::Mutex<()>>,
-}
-
 impl Default for ApprovalGate {
     fn default() -> Self {
         Self::new(None, ApprovalMode::Yolo, Arc::new(AtomicBool::new(false)))
@@ -368,7 +417,8 @@ impl Default for ApprovalGate {
 }
 
 impl ApprovalGate {
-    /// A gate with an event channel and the session's approval mode.
+    /// A gate over the event channel `events` (no channel: nobody is asked),
+    /// with the session's approval mode and session-wide allow flag.
     pub fn new(
         events: Option<Sender<Output>>,
         mode: ApprovalMode,
@@ -382,6 +432,7 @@ impl ApprovalGate {
         }
     }
 
+    /// An ask-mode gate with a terminal: every untainted `bash` call asks.
     pub fn ask(events: Sender<Output>, session: Arc<AtomicBool>) -> Self {
         Self::new(Some(events), ApprovalMode::Ask, session)
     }
@@ -397,14 +448,10 @@ impl ApprovalGate {
         Self::default()
     }
 
-    /// Ask the user about `command` and wait for the answer. Yolo, a command
-    /// covered by an earlier `AllowSession` answer, and a gate without a
-    /// terminal answer `Allow` without a request; a request nobody answers
-    /// answers `Block`. A tainted session asks regardless of the mode, a
-    /// tainted `AllowSession` downgrades to `Allow` (a session-wide allow of
-    /// one command is not a statement about untrusted content), and an
-    /// `AllowUntaint` answer clears the taint flag. Concurrent askers queue on
-    /// `ask_lock`: one question on screen at a time.
+    /// Ask the user about `command` and wait for the answer. A tainted session
+    /// asks regardless of the mode, a tainted `AllowSession` downgrades to
+    /// `Allow`, and an `AllowUntaint` answer clears the taint flag. A request
+    /// nobody answers answers `Block`.
     pub async fn check(&self, command: &str, taint: &Taint) -> Decision {
         let Some(events) = &self.events else {
             return Decision::Allow;
@@ -443,37 +490,9 @@ impl ApprovalGate {
     }
 }
 
-/// The tool result the model reads when the user blocks a command.
-pub const BLOCKED: &str = "Command blocked by the user. The command did not run. \
-    Do not retry it, report it to the user and ask what to do.";
-
-/// The tool result the model reads for a call of an interrupted turn: the user
-/// stopped the turn with Ctrl-C, so the call was cut off and never ran.
-pub const INTERRUPTED: &str = "Interrupted by the user. This call did not run. \
-    Do not retry it, report the interruption to the user and ask what to do.";
-
-/// The web tool configuration: the provider endpoints and the local-address
-/// escape hatch. Built once at startup from the CLI flags, the environment
-/// variables and the config file, then threaded into the session next to
-/// `root_dir`.
-#[derive(Debug, Clone, Default)]
-pub struct WebConfig {
-    /// The SearXNG endpoint `web_search` queries. `None`: search reports the
-    /// configuration error.
-    pub searxng_url: Option<Url>,
-    /// The Crawl4AI endpoint the fetch quality gate falls back to. `None`:
-    /// fetch runs internal-only.
-    pub crawl4ai_url: Option<Url>,
-    /// The bearer token of the Crawl4AI endpoint, when it wants one.
-    pub crawl4ai_token: Option<String>,
-    /// `--allow-local-fetch`: the SSRF range check lifts, for a self-hosted
-    /// SearXNG or Crawl4AI on localhost.
-    pub allow_local_fetch: bool,
-}
-
 impl WebConfig {
-    /// The configuration of a session, validating the base URLs once: an
-    /// invalid endpoint fails at startup, not at the first tool call.
+    /// Validate the base URLs once: an invalid endpoint fails at startup, not
+    /// at the first tool call.
     pub fn from_configuration(configuration: &Configuration) -> anyhow::Result<Self> {
         let searxng_url = configuration
             .searxng_url
@@ -492,6 +511,70 @@ impl WebConfig {
             allow_local_fetch: configuration.allow_local_fetch,
         })
     }
+}
+
+/// Execute one tool call: refuse tools outside the policy, check the JSON
+/// arguments against the schema advertised for the tool, ask the approval
+/// question a `bash` call carries, dispatch. A schema failure is an error the
+/// model reads as the tool result, and the tool never runs on a rejected call.
+pub async fn handle_tool_call(
+    policy: ToolPolicy,
+    mode: SchemaMode,
+    root_dir: &Path,
+    name: &str,
+    raw_args: &str,
+    ctx: &ToolContext<'_>,
+) -> Result<ToolOutput, String> {
+    let schemas = mode.schemas_for(policy);
+    let Some(schema) = schemas.get(name) else {
+        return Err(policy_refusal(policy, name, schemas));
+    };
+    if !policy.allows(name) {
+        return Err(policy_refusal(policy, name, schemas));
+    }
+    let args = parse_tool_args(name, raw_args)?;
+    validate_tool_args(name, schema, &args)?;
+
+    match name {
+        TOOL_GREP => grep_output(&parse_args(name, args)?).await,
+        TOOL_WRITE_FILE => write_file_output(root_dir, &parse_args(name, args)?).await,
+        TOOL_LIST_DIR => list_dir_output(&parse_args(name, args)?).await,
+        TOOL_READ_FILE => read_file_output(&parse_args(name, args)?).await,
+        TOOL_EDIT_FILE => edit_file_output(root_dir, &parse_args(name, args)?).await,
+        TOOL_CODEMODE => {
+            let args: CodemodeArgs = parse_args(name, args)?;
+            // Boxed: the cycle only has a finite size through the box.
+            Box::pin(codemode::run(
+                &args.code,
+                policy,
+                mode,
+                root_dir,
+                ctx,
+                &codemode::RunLimits::default(),
+            ))
+            .await
+        }
+        TOOL_BASH => {
+            let args: BashArgs = parse_args(name, args)?;
+            if ctx.gate.check(&args.command, ctx.taint).await == Decision::Block {
+                return Err(BLOCKED.to_owned());
+            }
+            bash_output(&args).await
+        }
+        TOOL_WEB_SEARCH => web_search_output(ctx.web, ctx.taint, &parse_args(name, args)?).await,
+        TOOL_WEB_FETCH => web_fetch_output(ctx.web, ctx.taint, &parse_args(name, args)?).await,
+        _ => Err(unknown_tool(name, schemas)),
+    }
+}
+
+/// The last gate: the validated JSON becomes the struct the dispatch reads. A
+/// failure here means the schema and the struct disagree, a bug in this crate.
+pub fn parse_args<T>(name: &str, args: Value) -> Result<T, String>
+where
+    T: DeserializeOwned,
+{
+    serde_json::from_value(args)
+        .map_err(|err| format!("Schema for tool '{name}' does not match its arguments: {err}"))
 }
 
 /// Validate a configured provider base URL: http(s) only, no userinfo, query
@@ -516,110 +599,12 @@ fn normalize_base_url(raw: &str, flag: &str, env: &str) -> anyhow::Result<Url> {
     Ok(url)
 }
 
-/// The session plumbing every tool dispatch carries: the approval gate, the
-/// codemode store, the web config and the session's taint flag. One struct so
-/// the dispatch signature stays small and a codemode script passes the same
-/// context to its nested calls.
-#[derive(Debug)]
-pub struct ToolContext<'a> {
-    pub gate: &'a ApprovalGate,
-    pub store: &'a CodemodeStore,
-    pub web: &'a WebConfig,
-    pub taint: &'a Taint,
-}
-
-/// Execute one tool call: refuse tools outside the policy, check the JSON
-/// arguments against the schema advertised for the tool, ask the approval
-/// question a `bash` call carries, dispatch. The context reaches only the
-/// codemode arm whole: nested tool calls never see the store.
-///
-/// A schema failure is an error the model reads as the tool result, so it can
-/// resend a well shaped call in the same turn. The tool never runs on a
-/// rejected call, and a `bash` call never asks the user before its arguments
-/// pass validation.
-pub async fn handle_tool_call(
-    policy: ToolPolicy,
-    mode: SchemaMode,
-    root_dir: &Path,
-    name: &str,
-    raw_args: &str,
-    ctx: &ToolContext<'_>,
-) -> Result<ToolOutput, String> {
-    let schemas = mode.schemas_for(policy);
-    let Some(schema) = schemas.get(name) else {
-        return Err(policy_refusal(policy, name, schemas));
-    };
-    // Guards a drift between `allows` and the schemas of the policy: a tool the
-    // policy advertises must be a tool the policy permits.
-    if !policy.allows(name) {
-        return Err(policy_refusal(policy, name, schemas));
-    }
-    let args = parse_tool_args(name, raw_args)?;
-    validate_tool_args(name, schema, &args)?;
-
-    match name {
-        TOOL_GREP => grep_output(&parse_args(name, args)?).await,
-        TOOL_WRITE_FILE => write_file_output(root_dir, &parse_args(name, args)?).await,
-        TOOL_LIST_DIR => list_dir_output(&parse_args(name, args)?).await,
-        TOOL_READ_FILE => read_file_output(&parse_args(name, args)?).await,
-        TOOL_EDIT_FILE => edit_file_output(root_dir, &parse_args(name, args)?).await,
-        TOOL_CODEMODE => {
-            let args: CodemodeArgs = parse_args(name, args)?;
-            // Boxed: codemode's nested calls come back to this function, and
-            // the cycle only has a finite size through the box.
-            Box::pin(codemode::run(
-                &args.code,
-                policy,
-                mode,
-                root_dir,
-                ctx,
-                &codemode::RunLimits::default(),
-            ))
-            .await
-        }
-        TOOL_BASH => {
-            let args: BashArgs = parse_args(name, args)?;
-            if ctx.gate.check(&args.command, ctx.taint).await == Decision::Block {
-                return Err(BLOCKED.to_owned());
-            }
-            bash_output(&args).await
-        }
-        TOOL_WEB_SEARCH => web_search_output(ctx.web, ctx.taint, &parse_args(name, args)?).await,
-        TOOL_WEB_FETCH => web_fetch_output(ctx.web, ctx.taint, &parse_args(name, args)?).await,
-        _ => Err(unknown_tool(name, schemas)),
-    }
-}
-
 /// A tool result without a structured shape: the text, and nothing else.
 fn text_only(text: String) -> ToolOutput {
     ToolOutput { text, data: None }
 }
 
-/// The last gate: the validated JSON becomes the struct the dispatch reads. A
-/// failure here means the schema and the struct disagree, which is a bug in this
-/// crate, not a bad call from the model.
-pub fn parse_args<T>(name: &str, args: Value) -> Result<T, String>
-where
-    T: DeserializeOwned,
-{
-    serde_json::from_value(args)
-        .map_err(|err| format!("Schema for tool '{name}' does not match its arguments: {err}"))
-}
-
-/// The tools one profile can gate: the write trio and the web pair. A known but
-/// gated name gets the profile refusal; every other name is one the model
-/// invented.
-const GATED_TOOLS: &[&str] = &[
-    TOOL_WRITE_FILE,
-    TOOL_EDIT_FILE,
-    TOOL_BASH,
-    TOOL_WEB_SEARCH,
-    TOOL_WEB_FETCH,
-];
-
-/// The refusal for a tool name this policy does not advertise. A tool the policy
-/// gates gets the profile refusal. A name no policy advertises is not a policy
-/// question, so it gets the list of names the session can use.
+/// The refusal for a tool name this policy does not advertise.
 fn policy_refusal(policy: ToolPolicy, name: &str, schemas: &BTreeMap<String, Value>) -> String {
     if !policy.allows(name) && GATED_TOOLS.contains(&name) {
         format!(
@@ -646,9 +631,7 @@ fn unknown_tool(name: &str, schemas: &BTreeMap<String, Value>) -> String {
 // ---------------------------------------------------------------------------
 // Schema validation of the tool call arguments
 // ---------------------------------------------------------------------------
-
-/// Maximum number of property errors reported for one tool call. A payload that
-/// is entirely wrong gets a short message, not a long one.
+/// Maximum number of property errors reported for one tool call.
 const MAX_VALIDATION_ERRORS: usize = 5;
 
 /// Maximum schema nesting the validator walks.
@@ -669,59 +652,6 @@ const SUPPORTED_SCHEMA_KEYS: &[&str] = &[
     "type",
 ];
 
-/// The schema shape a session advertises, and the `strict` flag that goes with
-/// it. Grammar-constrained decoding is a property of the engine, so the mode is
-/// chosen per run: measure the engine before you turn it on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SchemaMode {
-    /// The schema exactly as the argument structs generate it. Every
-    /// OpenAI-compatible server accepts it, and validation is the only gate on
-    /// the arguments.
-    Standard,
-    /// The same schema in the shape grammar-constrained decoding asks for: every
-    /// property required, the optional ones written as nullable, `strict: true`
-    /// on the tool. See `strictify`.
-    Strict,
-}
-
-impl SchemaMode {
-    /// The slot of this mode in the schema index.
-    fn slot(self) -> usize {
-        usize::from(self == Self::Strict)
-    }
-
-    /// The `strict` field of an advertised tool. `None` leaves the field out.
-    fn strict_flag(self) -> Option<bool> {
-        match self {
-            Self::Standard => None,
-            Self::Strict => Some(true),
-        }
-    }
-
-    /// The schemas a session in this mode validates its tool calls against: the
-    /// shape the session advertised is the shape it checks.
-    fn schemas_for(self, policy: ToolPolicy) -> &'static BTreeMap<String, Value> {
-        &SCHEMAS[policy.slot()][self.slot()]
-    }
-}
-
-/// The six schemas of one policy in one mode, keyed by tool name. Built once:
-/// every schema is generated from the struct the dispatch parses, so validation
-/// runs on the values the model was shown.
-fn schema_index(policy: ToolPolicy, mode: SchemaMode) -> BTreeMap<String, Value> {
-    policy
-        .schemas(mode)
-        .into_iter()
-        .filter_map(|tool| match tool {
-            ChatCompletionTool::Function { function } => {
-                Some((function.name, function.parameters.unwrap_or(Value::Null)))
-            }
-            ChatCompletionTool::Custom { .. } => None,
-        })
-        .collect()
-}
-
 /// Every advertised schema: `[full, read-only, offline][standard, strict]`,
 /// computed at first use.
 static SCHEMAS: LazyLock<[[BTreeMap<String, Value>; 2]; 3]> = LazyLock::new(|| {
@@ -741,61 +671,21 @@ static SCHEMAS: LazyLock<[[BTreeMap<String, Value>; 2]; 3]> = LazyLock::new(|| {
     ]
 });
 
-/// Parse the `arguments` string of a tool call. An empty string is what the
-/// servers send for a call with no arguments: treat it as an empty object so the
-/// schema reports the missing required properties instead of a parse error.
-pub fn parse_tool_args(name: &str, raw_args: &str) -> Result<Value, String> {
-    if raw_args.trim().is_empty() {
-        return Ok(Value::Object(Map::new()));
-    }
-    serde_json::from_str(raw_args).map_err(|err| {
-        format!(
-            "Invalid JSON arguments for tool '{name}': {err}. Arguments: {}",
-            truncate(raw_args, 200)
-        )
-    })
-}
+/// Maximum nesting the shape renderer walks.
+const MAX_SHAPE_DEPTH: usize = 3;
 
-fn truncate(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_owned();
-    }
-    let end = (0..=max)
-        .rev()
-        .find(|&i| text.is_char_boundary(i))
-        .unwrap_or(0);
-    format!("{}...", &text[..end])
-}
+/// The schema shape a session advertises, and the `strict` flag that goes with
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SchemaMode {
+    /// The schema exactly as the argument structs generate it.
+    Standard,
 
-/// The head of `text` up to `max_chars` characters, at a character boundary.
-pub fn clip_chars(text: &str, max_chars: usize) -> &str {
-    match text.char_indices().nth(max_chars) {
-        Some((index, _)) => &text[..index],
-        None => text,
-    }
-}
-
-/// The type name of a JSON value, for the model-facing messages.
-fn json_name(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "a boolean",
-        Value::Number(number) if number.is_i64() || number.is_u64() => "an integer",
-        Value::Number(_) => "a number",
-        Value::String(_) => "a string",
-        Value::Array(_) => "an array",
-        Value::Object(_) => "an object",
-    }
-}
-
-/// Accept an integer as a number or as a numeric string. Models serialize
-/// numbers as strings, the schema allows both, so the dispatch must read both.
-pub fn as_u64_lenient(value: &Value) -> Option<u64> {
-    match value {
-        Value::Number(number) => number.as_u64(),
-        Value::String(text) => text.parse::<u64>().ok(),
-        _ => None,
-    }
+    /// The same schema in the shape grammar-constrained decoding asks for:
+    /// every property required, the optional ones nullable, `strict: true` on
+    /// the tool.
+    Strict,
 }
 
 /// The property-level failures collected for one tool call.
@@ -805,9 +695,26 @@ struct Validator<'a> {
     dropped: usize,
 }
 
+impl SchemaMode {
+    fn slot(self) -> usize {
+        usize::from(self == Self::Strict)
+    }
+
+    fn strict_flag(self) -> Option<bool> {
+        match self {
+            Self::Standard => None,
+            Self::Strict => Some(true),
+        }
+    }
+
+    /// The schemas a session in this mode validates its tool calls against.
+    fn schemas_for(self, policy: ToolPolicy) -> &'static BTreeMap<String, Value> {
+        &SCHEMAS[policy.slot()][self.slot()]
+    }
+}
+
 impl Validator<'_> {
-    /// Record one failure, prefixed with the JSON path it concerns. The cap
-    /// counts what it drops so the message can say so.
+    /// Record one failure, prefixed with the JSON path it concerns.
     fn push(&mut self, path: &str, message: String) {
         let text = if path.is_empty() {
             message
@@ -821,8 +728,8 @@ impl Validator<'_> {
         }
     }
 
-    /// A schema the validator cannot check. This is a bug in this crate, not a
-    /// bad call from the model, so it is reported as its own error.
+    /// A schema the validator cannot check: a bug in this crate, not a bad
+    /// call from the model.
     fn schema_error(&self, detail: impl std::fmt::Display) -> String {
         format!("Schema for tool '{}' is invalid: {detail}", self.tool)
     }
@@ -884,11 +791,9 @@ impl Validator<'_> {
         if kinds.len() == 1 {
             return self.validate_kind(schema, value, path, depth, kinds[0]);
         }
-        // A union (`Option<T>` in strict mode writes the optional kinds as a
-        // nullable union, `Option<Vec<T>>` as `["array", "null"]`): check the
-        // value against the one kind it has. Nulls never reach here: the
-        // object level skips them through `schema_accepts_null`. The bounds of
-        // the schema (`minimum`, `maximum`) belong to that kind.
+        // A union (a nullable `Option<T>`): check the value against the one
+        // kind it has. Nulls never reach here: the object level skips them
+        // through `schema_accepts_null`.
         if let Some(kind) = kinds.iter().copied().find(|kind| matches_type(value, kind)) {
             return self.validate_kind(schema, value, path, depth, kind);
         }
@@ -979,11 +884,10 @@ impl Validator<'_> {
         for (key, child) in object {
             match properties.get(key) {
                 Some(sub) => {
-                    if child.is_null() {
-                        // A null is the model's way of sending no value.
-                        if schema_accepts_null(sub) || required.contains(&key.as_str()) {
-                            continue;
-                        }
+                    if child.is_null()
+                        && (schema_accepts_null(sub) || required.contains(&key.as_str()))
+                    {
+                        continue;
                     }
                     let child_path = if path.is_empty() {
                         key.clone()
@@ -1079,6 +983,39 @@ impl Validator<'_> {
     }
 }
 
+/// Parse the `arguments` string of a tool call. An empty string is what the
+/// servers send for a call with no arguments: treat it as an empty object so
+/// the schema reports the missing required properties.
+pub fn parse_tool_args(name: &str, raw_args: &str) -> Result<Value, String> {
+    if raw_args.trim().is_empty() {
+        return Ok(Value::Object(Map::new()));
+    }
+    serde_json::from_str(raw_args).map_err(|err| {
+        format!(
+            "Invalid JSON arguments for tool '{name}': {err}. Arguments: {}",
+            truncate(raw_args, 200)
+        )
+    })
+}
+
+/// The head of `text` up to `max_chars` characters, at a character boundary.
+pub fn clip_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((index, _)) => &text[..index],
+        None => text,
+    }
+}
+
+/// Accept an integer as a number or as a numeric string: models serialize
+/// numbers as strings, the schema allows both.
+pub fn as_u64_lenient(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => text.parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
 /// Check the arguments of a tool call against the schema advertised for that
 /// tool. `Ok(())` means the dispatch may run. Failures are model-facing: they
 /// name the property path and the accepted shape, so the model can resend.
@@ -1117,13 +1054,48 @@ pub fn check_advertised_schema(tool: &str, schema: &Value) -> Result<(), String>
     validator.check_schema_keys(schema)
 }
 
-/// Maximum nesting the shape renderer walks.
-const MAX_SHAPE_DEPTH: usize = 3;
-
 /// Render the accepted shape of a schema, for the model to resend. Derived from
 /// the schema we advertise, so it cannot rot away from the real schema.
 pub fn expected_shape(schema: &Value) -> String {
     shape_of(schema, 0)
+}
+
+/// The schemas of one policy in one mode, keyed by tool name.
+fn schema_index(policy: ToolPolicy, mode: SchemaMode) -> BTreeMap<String, Value> {
+    policy
+        .schemas(mode)
+        .into_iter()
+        .filter_map(|tool| match tool {
+            ChatCompletionTool::Function { function } => {
+                Some((function.name, function.parameters.unwrap_or(Value::Null)))
+            }
+            ChatCompletionTool::Custom { .. } => None,
+        })
+        .collect()
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let end = (0..=max)
+        .rev()
+        .find(|&i| text.is_char_boundary(i))
+        .unwrap_or(0);
+    format!("{}...", &text[..end])
+}
+
+/// The type name of a JSON value, for the model-facing messages.
+fn json_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(number) if number.is_i64() || number.is_u64() => "an integer",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
 }
 
 fn shape_of(schema: &Value, depth: usize) -> String {
@@ -1230,7 +1202,6 @@ fn join_types(kinds: &[&str]) -> String {
 // the dispatch reads, so the two cannot drift apart. The schema is generated by
 // `schemars`; the dispatch deserializes the same struct.
 // ---------------------------------------------------------------------------
-
 /// Build the JSON Schema of a tool's arguments, in the shape `mode` advertises.
 /// `inline_subschemas` keeps the schema free of `$ref`/`$defs`, which the
 /// inference servers do not resolve. The `meta_schema` URI is dropped: the
@@ -1249,6 +1220,219 @@ fn tool_schema<T: JsonSchema>(mode: SchemaMode) -> Value {
         strictify(&mut schema);
     }
     schema
+}
+
+/// The bash program of the process, resolved once at first use.
+static BASH: LazyLock<Option<PathBuf>> = LazyLock::new(resolve_bash);
+
+/// The `read_file` arguments.
+#[doc(hidden)]
+#[derive(Debug, JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadFileArgs {
+    /// Path of the file, relative to the working directory or absolute.
+    pub path: String,
+
+    /// The 1-based line number to start reading from. Defaults to 1 if omitted.
+    #[serde(default, deserialize_with = "optional_u64_lenient")]
+    pub offset: Option<u64>,
+
+    /// The maximum number of lines to read. Use to avoid overflowing context on large files.
+    #[serde(default, deserialize_with = "optional_u64_lenient")]
+    pub limit: Option<u64>,
+}
+
+/// The `write_file` arguments.
+#[doc(hidden)]
+#[derive(Debug, JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteFileArgs {
+    /// Path to the file to write (relative or absolute)
+    pub path: String,
+
+    /// Content to write to the file
+    pub content: String,
+}
+
+#[derive(Debug, JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListDirArgs {
+    /// Path of the directory, relative to the working directory or absolute.
+    path: String,
+}
+
+#[derive(Debug, JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrepArgs {
+    /// Root directory for the search to start
+    root: String,
+
+    /// Glob pattern to filter target files
+    glob: String,
+
+    /// Regex pattern to match text to search on
+    regex: String,
+}
+
+/// The `bash` arguments.
+#[doc(hidden)]
+#[derive(Debug, JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BashArgs {
+    /// Command to run with bash
+    pub command: String,
+
+    /// Timeout in seconds (optional, default 120)
+    #[serde(default, deserialize_with = "optional_u64_lenient")]
+    pub timeout: Option<u64>,
+}
+
+#[derive(Debug, Clone, JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edit {
+    /// Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call.
+    #[serde(rename = "oldText")]
+    old_text: String,
+
+    /// Replacement text for this targeted edit.
+    #[serde(rename = "newText")]
+    new_text: String,
+}
+
+#[derive(Debug, JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditFileArgs {
+    /// Path to the file to edit (relative or absolute)
+    path: String,
+
+    /// One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.
+    edits: Vec<Edit>,
+}
+
+/// The `codemode` arguments.
+#[derive(Debug, JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodemodeArgs {
+    /// Python source to run in the sandbox. The script calls the other tools as async functions; print() collects its output.
+    pub code: String,
+}
+
+/// The `web_search` arguments.
+#[derive(Debug, JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebSearchArgs {
+    /// The search query.
+    pub query: String,
+
+    /// Maximum number of results to return. Defaults to 5, clamped to the maximum of 20.
+    #[serde(default, deserialize_with = "optional_u64_lenient")]
+    pub num_results: Option<u64>,
+
+    /// Filter results by age. One of: day, week, month, year.
+    pub recency_filter: Option<String>,
+
+    /// Domains to keep, e.g. ["docs.rs"]; a leading '-' excludes the domain. Folded into the query as site: operators and post-filtered on the result URLs.
+    pub domain_filter: Option<Vec<String>>,
+}
+
+/// The `web_fetch` arguments.
+#[derive(Debug, JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebFetchArgs {
+    /// The URL to fetch. Must be an http(s) URL on a public address unless the session allows local fetches.
+    pub url: String,
+}
+
+/// One line of the window, as the structured result carries it.
+struct ReadLine {
+    n: u64,
+    text: String,
+    cut: bool,
+}
+
+/// One entry of the directory, as the structured result carries it.
+struct DirEntry {
+    /// The display path the text shows (the walker's view of the entry).
+    display: String,
+
+    /// The entry name, relative to the listed directory; scripts join it.
+    name: String,
+    is_dir: bool,
+}
+
+/// One matching line, as the structured result carries it.
+struct GrepMatch {
+    /// The display path of the file the match is in.
+    path: String,
+
+    /// The 1-based line number.
+    line: u64,
+
+    /// The matched line, trimmed and cut at `GREP_MAX_LINE_CHARS`.
+    text: String,
+
+    /// Whether the line was cut at the character cap.
+    cut: bool,
+}
+
+/// Keep the tail of command output: the last `max_lines` lines, capped at
+/// `max_bytes`.
+#[doc(hidden)]
+pub fn keep_tail(text: &str, max_lines: usize, max_bytes: usize) -> String {
+    let total_lines = text.lines().count();
+    let mut kept = Vec::new();
+    let mut bytes = 0;
+    for line in text.lines().rev() {
+        if kept.len() == max_lines || bytes + line.len() + 1 > max_bytes {
+            break;
+        }
+        bytes += line.len() + 1;
+        kept.push(line);
+    }
+    if kept.len() == total_lines {
+        return text.to_owned();
+    }
+    if let (true, Some(last)) = (kept.is_empty(), text.lines().last()) {
+        let start = (last.len().saturating_sub(max_bytes)..last.len())
+            .find(|&i| last.is_char_boundary(i))
+            .unwrap_or(last.len());
+        return format!(
+            "[Output truncated: showing the end of the last line, {total_lines} lines in total]\n{}",
+            &last[start..]
+        );
+    }
+    kept.reverse();
+    format!(
+        "[Output truncated: showing the last {} of {total_lines} lines]\n{}",
+        kept.len(),
+        kept.join("\n")
+    )
+}
+
+/// The program the tool runs: `/bin/bash` when it is a runnable file,
+/// otherwise the first runnable `bash` in `PATH`, which is the lookup
+/// `/usr/bin/env bash` performs. `None` when neither exists.
+pub fn resolve_bash() -> Option<PathBuf> {
+    if is_executable(Path::new("/bin/bash")) {
+        return Some(PathBuf::from("/bin/bash"));
+    }
+    std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("bash"))
+            .find(|candidate| is_executable(candidate))
+    })
+}
+
+/// A file with an executable bit set. `metadata` follows a symlink, so a
+/// `/bin/bash` pointing into a store counts.
+pub fn is_executable(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// The bash program of this process, `None` when the host has none.
+pub fn bash_program() -> Option<PathBuf> {
+    BASH.clone()
 }
 
 /// Rewrite a generated schema into the shape grammar-constrained decoding asks
@@ -1301,113 +1485,6 @@ where
     as_u64_lenient(&value)
         .map(Some)
         .ok_or_else(|| serde::de::Error::custom("expected an integer, or an integer as a string"))
-}
-
-/// The `read_file` arguments.
-#[doc(hidden)]
-#[derive(Debug, JsonSchema, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReadFileArgs {
-    /// Path of the file, relative to the working directory or absolute.
-    pub path: String,
-    /// The 1-based line number to start reading from. Defaults to 1 if omitted.
-    #[serde(default, deserialize_with = "optional_u64_lenient")]
-    pub offset: Option<u64>,
-    /// The maximum number of lines to read. Use to avoid overflowing context on large files.
-    #[serde(default, deserialize_with = "optional_u64_lenient")]
-    pub limit: Option<u64>,
-}
-
-/// The `write_file` arguments.
-#[doc(hidden)]
-#[derive(Debug, JsonSchema, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WriteFileArgs {
-    /// Path to the file to write (relative or absolute)
-    pub path: String,
-    /// Content to write to the file
-    pub content: String,
-}
-
-#[derive(Debug, JsonSchema, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ListDirArgs {
-    /// Path of the directory, relative to the working directory or absolute.
-    path: String,
-}
-
-#[derive(Debug, JsonSchema, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GrepArgs {
-    /// Root directory for the search to start
-    root: String,
-    /// Glob pattern to filter target files
-    glob: String,
-    /// Regex pattern to match text to search on
-    regex: String,
-}
-
-/// The `bash` arguments.
-#[doc(hidden)]
-#[derive(Debug, JsonSchema, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BashArgs {
-    /// Command to run with bash
-    pub command: String,
-    /// Timeout in seconds (optional, default 120)
-    #[serde(default, deserialize_with = "optional_u64_lenient")]
-    pub timeout: Option<u64>,
-}
-
-#[derive(Debug, Clone, JsonSchema, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Edit {
-    /// Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call.
-    #[serde(rename = "oldText")]
-    old_text: String,
-    /// Replacement text for this targeted edit.
-    #[serde(rename = "newText")]
-    new_text: String,
-}
-
-#[derive(Debug, JsonSchema, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EditFileArgs {
-    /// Path to the file to edit (relative or absolute)
-    path: String,
-    /// One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.
-    edits: Vec<Edit>,
-}
-
-/// The `codemode` arguments.
-#[derive(Debug, JsonSchema, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CodemodeArgs {
-    /// Python source to run in the sandbox. The script calls the other tools as async functions; print() collects its output.
-    pub code: String,
-}
-
-/// The `web_search` arguments.
-#[derive(Debug, JsonSchema, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WebSearchArgs {
-    /// The search query.
-    pub query: String,
-    /// Maximum number of results to return. Defaults to 5, clamped to the maximum of 20.
-    #[serde(default, deserialize_with = "optional_u64_lenient")]
-    pub num_results: Option<u64>,
-    /// Filter results by age. One of: day, week, month, year.
-    pub recency_filter: Option<String>,
-    /// Domains to keep, e.g. ["docs.rs"]; a leading '-' excludes the domain. Folded into the query as site: operators and post-filtered on the result URLs.
-    pub domain_filter: Option<Vec<String>>,
-}
-
-/// The `web_fetch` arguments.
-#[derive(Debug, JsonSchema, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WebFetchArgs {
-    /// The URL to fetch. Must be an http(s) URL on a public address unless the session allows local fetches.
-    pub url: String,
 }
 
 fn read_file_tool(mode: SchemaMode) -> FunctionTool {
@@ -1618,76 +1695,6 @@ async fn ensure_inside_root(root_dir: &Path, path: &Path) -> Result<(), String> 
     Ok(())
 }
 
-/// Keep the tail of command output: the last `max_lines` lines, capped at
-/// `max_bytes`.
-#[doc(hidden)]
-pub fn keep_tail(text: &str, max_lines: usize, max_bytes: usize) -> String {
-    let total_lines = text.lines().count();
-    let mut kept = Vec::new();
-    let mut bytes = 0;
-    for line in text.lines().rev() {
-        if kept.len() == max_lines || bytes + line.len() + 1 > max_bytes {
-            break;
-        }
-        bytes += line.len() + 1;
-        kept.push(line);
-    }
-    if kept.len() == total_lines {
-        return text.to_owned();
-    }
-    if let (true, Some(last)) = (kept.is_empty(), text.lines().last()) {
-        let start = (last.len().saturating_sub(max_bytes)..last.len())
-            .find(|&i| last.is_char_boundary(i))
-            .unwrap_or(last.len());
-        return format!(
-            "[Output truncated: showing the end of the last line, {total_lines} lines in total]\n{}",
-            &last[start..]
-        );
-    }
-    kept.reverse();
-    format!(
-        "[Output truncated: showing the last {} of {total_lines} lines]\n{}",
-        kept.len(),
-        kept.join("\n")
-    )
-}
-
-/// The program the tool runs, looked up in a stated order: `/bin/bash` when it
-/// is a runnable file, otherwise the first runnable `bash` in `PATH`, which is
-/// the lookup `/usr/bin/env bash` performs. `None` when neither exists.
-///
-/// Both lookups are needed: `Command::new("bash")` misses a plain `/bin/bash`,
-/// and `Command::new("/bin/bash")` breaks on the hosts that keep bash in a store
-/// path. The result is always an absolute path.
-pub fn resolve_bash() -> Option<PathBuf> {
-    if is_executable(Path::new("/bin/bash")) {
-        return Some(PathBuf::from("/bin/bash"));
-    }
-    std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
-            .map(|dir| dir.join("bash"))
-            .find(|candidate| is_executable(candidate))
-    })
-}
-
-/// A file with an executable bit set. `metadata` follows a symlink, so a
-/// `/bin/bash` pointing into a store counts.
-pub fn is_executable(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-}
-
-/// The bash program of the process, resolved once, the way this file resolves
-/// the schemas (see `SCHEMAS`). A command the model runs cannot change which
-/// program later commands use: the choice is already made, and a child process
-/// cannot edit the environment of its parent.
-static BASH: LazyLock<Option<PathBuf>> = LazyLock::new(resolve_bash);
-
-/// The bash program of this process, `None` when the host has none.
-pub fn bash_program() -> Option<PathBuf> {
-    BASH.clone()
-}
-
 /// The structured result of `bash`: the exit code and the output streams, as
 /// Pi reports them. A failed command is a value, not an error: the model
 /// reads the `--- FAILED ---` text, a script reads `exit_code`.
@@ -1843,13 +1850,6 @@ async fn count_lines(reader: &mut BufReader<File>) -> std::io::Result<(u64, bool
     }
 }
 
-/// One line of the window, as the structured result carries it.
-struct ReadLine {
-    n: u64,
-    text: String,
-    cut: bool,
-}
-
 /// The structured result of `read_file`: the window as clean lines, plus the
 /// position facts the text header renders.
 async fn read_file_output(args: &ReadFileArgs) -> Result<ToolOutput, String> {
@@ -1962,15 +1962,6 @@ async fn read_file_output(args: &ReadFileArgs) -> Result<ToolOutput, String> {
     })
 }
 
-/// One entry of the directory, as the structured result carries it.
-struct DirEntry {
-    /// The display path the text shows (the walker's view of the entry).
-    display: String,
-    /// The entry name, relative to the listed directory; scripts join it.
-    name: String,
-    is_dir: bool,
-}
-
 /// The structured result of `list_dir`: the entry names, joinable by the
 /// caller, plus the walk errors the text appends.
 async fn list_dir_output(args: &ListDirArgs) -> Result<ToolOutput, String> {
@@ -2039,18 +2030,6 @@ async fn list_dir_output(args: &ListDirArgs) -> Result<ToolOutput, String> {
             "errors": errors,
         })),
     })
-}
-
-/// One matching line, as the structured result carries it.
-struct GrepMatch {
-    /// The display path of the file the match is in.
-    path: String,
-    /// The 1-based line number.
-    line: u64,
-    /// The matched line, trimmed and cut at `GREP_MAX_LINE_CHARS`.
-    text: String,
-    /// Whether the line was cut at the character cap.
-    cut: bool,
 }
 
 /// The structured result of `grep`: the matches, the count, and the walk
@@ -2249,7 +2228,6 @@ async fn edit_file_output(root_dir: &Path, args: &EditFileArgs) -> Result<ToolOu
 // provenance wrapper marks every web result as data; the tainted flag and the
 // gate below are the load-bearing layer, the wrapper is the cheap one.
 // ---------------------------------------------------------------------------
-
 /// Wrap the model-facing text of a web tool result: the content inside an
 /// XML-escaped block that names its source, then the footer that states the
 /// rule once. The codemode `data` value stays clean: only `text` is wrapped.
@@ -2258,6 +2236,13 @@ fn wrap_untrusted(source: &str, attrs: &str, body: &str) -> String {
         "<untrusted_content source=\"{source}\" {attrs}>\n{}\n</untrusted_content>\n{UNTRUSTED_FOOTER}",
         escape_xml(body)
     )
+}
+
+/// Where an oversized fetch content went: the spill file, or the error that
+/// stopped it from being written.
+enum Spill {
+    Written { path: String, total: usize },
+    Failed(String),
 }
 
 /// The structured result of `web_search`: the ranked results, plus the
@@ -2324,13 +2309,6 @@ async fn web_search_output(
             })).collect::<Vec<_>>(),
         })),
     })
-}
-
-/// Where an oversized fetch content went: the spill file, or the error that
-/// stopped it from being written.
-enum Spill {
-    Written { path: String, total: usize },
-    Failed(String),
 }
 
 /// Cut the model-facing content at `WEB_FETCH_MAX_BYTES`, at a character

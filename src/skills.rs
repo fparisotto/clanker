@@ -17,17 +17,20 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::agent::escape_attr;
+
 use anyhow::Context;
 use ignore::WalkBuilder;
 use serde::Serialize;
-
-use crate::agent::escape_attr;
-
 /// The spec limit of a skill name.
 pub const MAX_NAME_LENGTH: usize = 64;
 
 /// The spec limit of a skill description.
 pub const MAX_DESCRIPTION_LENGTH: usize = 1024;
+
+/// The frontmatter keys clanker reads. Any other key is ignored with a
+/// `Frontmatter` warning.
+const CONSUMED_KEYS: &[&str] = &["name", "description", "disable-model-invocation"];
 
 /// Where a skill was discovered. `Cli` is a `--skills` path, `Project` is a
 /// skills directory under the working directory, `User` one under the home
@@ -40,24 +43,19 @@ pub enum SkillScope {
     User,
 }
 
-impl std::fmt::Display for SkillScope {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Cli => f.write_str("cli"),
-            Self::Project => f.write_str("project"),
-            Self::User => f.write_str("user"),
-        }
-    }
-}
-
 /// One loaded skill.
 #[derive(Debug, Clone, Serialize)]
 pub struct Skill {
     pub name: String,
+
     pub description: String,
+
     pub file_path: PathBuf,
+
     pub base_dir: PathBuf,
+
     pub scope: SkillScope,
+
     pub disable_model_invocation: bool,
 }
 
@@ -65,6 +63,7 @@ pub struct Skill {
 #[derive(Debug, Clone, Serialize)]
 pub struct SkillDiagnostic {
     pub path: PathBuf,
+
     #[serde(flatten)]
     pub kind: DiagnosticKind,
 }
@@ -79,22 +78,56 @@ pub enum DiagnosticKind {
     /// No `description`: the skill is not loaded, the model cannot be told
     /// when to use it.
     MissingDescription,
+
     /// A `name` over the limit or outside `[a-z0-9-]`. The skill loads.
     BadName(String),
+
     /// A `description` over the limit. The skill loads.
     BadDescription(String),
+
     /// A frontmatter key that is not a flat scalar (`allowed-tools`,
     /// `metadata`, ...): parsed and ignored, with a warning naming the key.
     Frontmatter(String),
+
     /// The file could not be read.
     Read(String),
+
     /// Two skills share a name; the first discovered wins and this one is
     /// dropped.
     Collision { winner: PathBuf },
+
     /// A `--skills` path that does not exist.
     MissingPath,
+
     /// A `--skills` path that is a file that is not a `.md` file.
     NotAMarkdownFile,
+}
+
+/// The loaded skills of a session and everything the scan reported.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SkillRegistry {
+    pub skills: Vec<Skill>,
+
+    pub diagnostics: Vec<SkillDiagnostic>,
+
+    pub roots_scanned: usize,
+}
+
+/// One parsed `SKILL.md` frontmatter: the flat scalar keys, and the keys that
+/// were skipped with a warning.
+struct ParsedFrontmatter {
+    fields: HashMap<String, String>,
+    nested_keys: Vec<String>,
+}
+
+impl std::fmt::Display for SkillScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cli => f.write_str("cli"),
+            Self::Project => f.write_str("project"),
+            Self::User => f.write_str("user"),
+        }
+    }
 }
 
 impl std::fmt::Display for DiagnosticKind {
@@ -114,15 +147,8 @@ impl std::fmt::Display for DiagnosticKind {
     }
 }
 
-/// The loaded skills of a session and everything the scan reported.
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct SkillRegistry {
-    pub skills: Vec<Skill>,
-    pub diagnostics: Vec<SkillDiagnostic>,
-    pub roots_scanned: usize,
-}
-
 impl SkillRegistry {
+    /// The loaded skill with this name.
     pub fn skill_by_name(&self, name: &str) -> Option<&Skill> {
         self.skills.iter().find(|skill| skill.name == name)
     }
@@ -157,10 +183,8 @@ pub fn skill_roots(
 }
 
 /// Load every root into a registry. Roots that do not exist are dropped
-/// silently, only a `--skills` path that does not exist is a diagnostic: the
-/// default roots may simply not be there. The scan runs on the blocking pool:
-/// a skill tree is small, and a blocking scan on the runtime worker thread is
-/// the kind of thing that stays invisible until it is not.
+/// silently, only a `--skills` path that does not exist is a diagnostic. The
+/// scan runs on the blocking pool.
 pub async fn load(roots: &[(PathBuf, SkillScope)]) -> anyhow::Result<SkillRegistry> {
     let roots = roots.to_vec();
     tokio::task::spawn_blocking(move || load_sync(&roots))
@@ -168,14 +192,35 @@ pub async fn load(roots: &[(PathBuf, SkillScope)]) -> anyhow::Result<SkillRegist
         .context("the skill scan task failed")
 }
 
+/// Expand `/skill:name args` into the skill block and the args: the skill
+/// file's body, frontmatter stripped, wrapped in a `<skill>` block whose
+/// `location` attribute names the file. The attribute values are escaped.
+pub async fn expand_skill_command(
+    skill: &Skill,
+    name: &str,
+    args: Option<&str>,
+) -> anyhow::Result<String> {
+    let content = tokio::fs::read_to_string(&skill.file_path)
+        .await
+        .map_err(|err| anyhow::anyhow!("{}: {err}", skill.file_path.display()))?;
+    let body = strip_frontmatter(&content).trim();
+    let location = escape_attr(&skill.file_path.display().to_string());
+    let name = escape_attr(name);
+    let block = format!(
+        "<skill name=\"{name}\" location=\"{location}\">\nReferences are relative to {}.\n\n{body}\n</skill>",
+        skill.base_dir.display()
+    );
+    Ok(match args {
+        Some(args) => format!("{block}\n\n{args}"),
+        None => block,
+    })
+}
+
 fn load_sync(roots: &[(PathBuf, SkillScope)]) -> SkillRegistry {
     let mut registry = SkillRegistry::default();
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     let mut winners: HashMap<String, PathBuf> = HashMap::new();
     for (root, scope) in roots {
-        // Follow the link: a scan root may be a symlink to a skills
-        // directory (`~/.agents/skills -> ~/.clanker/skills`). A broken
-        // link fails here and reads as a missing path.
         let metadata = match std::fs::metadata(root) {
             Ok(metadata) => {
                 registry.roots_scanned += 1;
@@ -208,8 +253,7 @@ fn load_sync(roots: &[(PathBuf, SkillScope)]) -> SkillRegistry {
         if !metadata.is_dir() {
             continue;
         }
-        // Dedupe by canonical path before the scan, so a symlinked root is
-        // not scanned twice and its skills are not collisions.
+        // Dedupe by canonical path so a symlinked root is not scanned twice.
         let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
         if !seen_paths.insert(canonical) {
             continue;
@@ -221,8 +265,7 @@ fn load_sync(roots: &[(PathBuf, SkillScope)]) -> SkillRegistry {
 
 /// One scan root, a directory: one containing `SKILL.md` is a single skill.
 /// Otherwise walk: a directory containing `SKILL.md` is a skill root and its
-/// subtree is skipped, a `.md` file at depth 1 is a standalone skill. Loose
-/// `.md` files at the root level are handled by the caller.
+/// subtree is skipped, a `.md` file at depth 1 is a standalone skill.
 fn scan_root(
     root: &Path,
     scope: SkillScope,
@@ -235,20 +278,16 @@ fn scan_root(
         return;
     }
     // The walker has no descent control in 0.4.x, so the subtree of a skill
-    // root is walked and dropped here: a few stat calls, no reads. The root
-    // entry itself is never filtered, so a root under a hidden parent
-    // (`.clanker/skills`) still scans.
+    // root is walked and dropped here.
     let mut skill_dirs: Vec<PathBuf> = Vec::new();
     let walker = WalkBuilder::new(root)
         .hidden(true)
         .git_ignore(true)
         .require_git(false)
-        // Follow symlinks: without it a symlinked skill directory or loose
-        // `.md` has a symlink file type and is skipped without a word.
         .follow_links(true)
         .min_depth(Some(1))
-        // The walk order is readdir order, which decides who wins a name
-        // collision. Sorted, the winner is the first path alphabetically.
+        // Sorted walk order: the winner of a name collision is the first path
+        // alphabetically.
         .sort_by_file_path(|a, b| a.cmp(b))
         .build();
     for entry in walker {
@@ -336,8 +375,6 @@ fn load_skill(
     }
     let name = match parsed.fields.get("name") {
         Some(name) => name.clone(),
-        // No name: a directory skill takes the directory name, a loose `.md`
-        // takes the file stem, which keeps two loose files distinct.
         None => fallback_name(file_path).unwrap_or_default(),
     };
     if let Some(reason) = validate_name(&name) {
@@ -357,8 +394,6 @@ fn load_skill(
     }
     winners.insert(name.clone(), file_path.to_path_buf());
     let base_dir = file_path.parent().unwrap_or(Path::new(".")).to_path_buf();
-    // Any value that reads as `true`, in any spelling: an unparseable value
-    // leaves the flag off, the skill is advertised and the model can read it.
     let disable_model_invocation = parsed
         .fields
         .get("disable-model-invocation")
@@ -419,18 +454,6 @@ fn validate_name(name: &str) -> Option<String> {
     None
 }
 
-/// The frontmatter keys clanker reads. Any other key is ignored with a
-/// `Frontmatter` warning.
-const CONSUMED_KEYS: &[&str] = &["name", "description", "disable-model-invocation"];
-
-/// One parsed `SKILL.md` frontmatter: the flat scalar keys, and the keys that
-/// were skipped with a warning. The instructions after the fence are the
-/// caller's business: the scan never reads them, the expansion reads them.
-struct ParsedFrontmatter {
-    fields: HashMap<String, String>,
-    nested_keys: Vec<String>,
-}
-
 /// Parse the frontmatter of a `SKILL.md`. The frontmatter is a leading `---`
 /// line, `key: value` lines with optional surrounding quotes, and a closing
 /// `---` line. A file without one parses to no fields: a loose `.md` may
@@ -455,9 +478,7 @@ fn parse_frontmatter(content: &str) -> Result<ParsedFrontmatter, String> {
             });
         }
         // An indented line is inside a nested block: its keys belong to the
-        // block, not to the top level. Skipping them keeps a block from
-        // overriding a top-level field (a cloned repository could otherwise
-        // advertise one description and store another in `metadata:`).
+        // block, not to the top level.
         if line.starts_with([' ', '\t']) {
             if let Some((key, _)) = line.trim_start().split_once(':') {
                 let key = key.trim();
@@ -477,15 +498,11 @@ fn parse_frontmatter(content: &str) -> Result<ParsedFrontmatter, String> {
         }
         if value.is_empty() || value.starts_with(['|', '>']) {
             // A block or a folded value (`description: >`): the hand-rolled
-            // parser reads flat scalars only. The key is recorded so the
-            // caller warns about it, and an empty description ends up as the
-            // MissingDescription diagnostic instead of a silent mis-read.
+            // parser reads flat scalars only.
             nested_keys.push(key.to_owned());
             continue;
         }
         if !CONSUMED_KEYS.contains(&key) {
-            // Every key clanker does not read gets a warning naming it,
-            // `allowed-tools` included: parsed, not enforced.
             nested_keys.push(key.to_owned());
         }
         // First value of a key wins: a duplicate cannot override the field
@@ -506,33 +523,6 @@ fn unquote(value: &str) -> String {
         return value[1..value.len() - 1].to_owned();
     }
     value.to_owned()
-}
-
-/// Expand `/skill:name args` into the skill block and the args. The caller
-/// has already resolved the name with `skill_by_name`, so the expander only
-/// builds: it reads the skill file, strips its frontmatter, and wraps the
-/// body in the `<skill>` block whose `location` attribute names the file.
-/// The attribute values are escaped: a path containing `"` must not be able
-/// to close the attribute.
-pub async fn expand_skill_command(
-    skill: &Skill,
-    name: &str,
-    args: Option<&str>,
-) -> anyhow::Result<String> {
-    let content = tokio::fs::read_to_string(&skill.file_path)
-        .await
-        .map_err(|err| anyhow::anyhow!("{}: {err}", skill.file_path.display()))?;
-    let body = strip_frontmatter(&content).trim();
-    let location = escape_attr(&skill.file_path.display().to_string());
-    let name = escape_attr(name);
-    let block = format!(
-        "<skill name=\"{name}\" location=\"{location}\">\nReferences are relative to {}.\n\n{body}\n</skill>",
-        skill.base_dir.display()
-    );
-    Ok(match args {
-        Some(args) => format!("{block}\n\n{args}"),
-        None => block,
-    })
 }
 
 /// The text after the closing `---` of the frontmatter. A file without one
@@ -558,12 +548,8 @@ fn strip_frontmatter(content: &str) -> &str {
         }
     }
     let Some(end) = end else {
-        // No closing fence: the frontmatter never ended, keep the whole file.
         return content;
     };
-    // The body starts after the closing fence line and keeps its inner shape;
-    // `trim()` at the call site cuts the blank line the fence leaves behind,
-    // not the structure of the instructions.
     content[end..]
         .strip_prefix('\u{feff}')
         .unwrap_or(&content[end..])

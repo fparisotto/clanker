@@ -9,16 +9,15 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
-use reqwest::Url;
-use serde::Deserialize;
-use tracing::debug;
-
 use crate::cli::CliOptions;
 use crate::compaction::CompactionSettings;
 use crate::llamacpp_client::{DEFAULT_READ_TIMEOUT_SECS, LlamaCppClient, RequestOptions};
 use crate::tools::ToolPolicy;
 
+use anyhow::Context;
+use reqwest::Url;
+use serde::Deserialize;
+use tracing::debug;
 /// The provider URL of a session that names none.
 pub const DEFAULT_PROVIDER_URL: &str = "http://localhost:8100";
 
@@ -30,25 +29,89 @@ pub const DEFAULT_PROVIDER_URL: &str = "http://localhost:8100";
 #[serde(deny_unknown_fields)]
 pub struct Overrides {
     pub provider_url: Option<String>,
+
     pub api_key: Option<String>,
+
     pub read_timeout: Option<u64>,
+
     pub model: Option<String>,
+
     pub show_reasoning: Option<bool>,
+
     pub show_summary: Option<bool>,
+
     pub context_window: Option<usize>,
+
     pub reserve_tokens: Option<usize>,
+
     pub keep_recent_tokens: Option<usize>,
+
     pub no_auto_compact: Option<bool>,
+
     pub profile: Option<ToolPolicy>,
+
     pub tool_strict: Option<bool>,
+
     pub yolo: Option<bool>,
+
     pub skills: Option<Vec<PathBuf>>,
+
     pub no_skills: Option<bool>,
+
     pub searxng_url: Option<String>,
+
     pub crawl4ai_url: Option<String>,
+
     pub crawl4ai_token: Option<String>,
+
     pub allow_local_fetch: Option<bool>,
+
     #[serde(default)]
+    pub request: RequestOptions,
+}
+
+/// The effective settings of the process: CLI and env over the config file
+/// over the built-in defaults. The single object the session boots from.
+#[derive(Debug, Clone)]
+pub struct Configuration {
+    pub provider_url: Url,
+
+    pub api_key: Option<String>,
+
+    pub read_timeout: u64,
+
+    pub model: Option<String>,
+
+    pub show_reasoning: bool,
+
+    pub show_summary: bool,
+
+    pub context_window: Option<usize>,
+
+    pub reserve_tokens: Option<usize>,
+
+    pub keep_recent_tokens: Option<usize>,
+
+    pub no_auto_compact: bool,
+
+    pub profile: ToolPolicy,
+
+    pub tool_strict: bool,
+
+    pub yolo: bool,
+
+    pub skills: Vec<PathBuf>,
+
+    pub no_skills: bool,
+
+    pub searxng_url: Option<String>,
+
+    pub crawl4ai_url: Option<String>,
+
+    pub crawl4ai_token: Option<String>,
+
+    pub allow_local_fetch: bool,
+
     pub request: RequestOptions,
 }
 
@@ -68,8 +131,7 @@ impl From<&CliOptions> for Overrides {
             profile: cli.profile,
             tool_strict: cli.tool_strict,
             yolo: cli.yolo,
-            // An explicit `--skills` replaces the file's list; concatenation
-            // was rejected for predictability.
+            // An explicit `--skills` replaces the file's list.
             skills: (!cli.skills.is_empty()).then(|| cli.skills.clone()),
             no_skills: cli.no_skills,
             searxng_url: cli.searxng_url.clone(),
@@ -156,32 +218,6 @@ impl Overrides {
     }
 }
 
-/// The effective settings of the process: CLI and env over the config file
-/// over the built-in defaults. The single object the session boots from.
-#[derive(Debug, Clone)]
-pub struct Configuration {
-    pub provider_url: Url,
-    pub api_key: Option<String>,
-    pub read_timeout: u64,
-    pub model: Option<String>,
-    pub show_reasoning: bool,
-    pub show_summary: bool,
-    pub context_window: Option<usize>,
-    pub reserve_tokens: Option<usize>,
-    pub keep_recent_tokens: Option<usize>,
-    pub no_auto_compact: bool,
-    pub profile: ToolPolicy,
-    pub tool_strict: bool,
-    pub yolo: bool,
-    pub skills: Vec<PathBuf>,
-    pub no_skills: bool,
-    pub searxng_url: Option<String>,
-    pub crawl4ai_url: Option<String>,
-    pub crawl4ai_token: Option<String>,
-    pub allow_local_fetch: bool,
-    pub request: RequestOptions,
-}
-
 /// The config file path: `--config` / `CLANKER_CONFIG`, else
 /// `$XDG_CONFIG_HOME/clanker/config.toml`, else `$HOME/.config/clanker/config.toml`.
 /// `None` when no source names a home directory.
@@ -225,22 +261,6 @@ pub fn load(explicit: Option<&Path>) -> anyhow::Result<Overrides> {
     Ok(overrides)
 }
 
-/// One skill path of the config file: `~` is the home directory, a relative
-/// path is relative to the file's directory, an absolute path stays. `./x`
-/// and `x` name the same path.
-fn expand_config_path(path: &Path, base: &Path) -> PathBuf {
-    if let Ok(rest) = path.strip_prefix("~")
-        && let Some(home) = std::env::home_dir()
-    {
-        return home.join(rest);
-    }
-    if path.is_relative() {
-        base.join(path.strip_prefix(".").unwrap_or(path))
-    } else {
-        path.to_path_buf()
-    }
-}
-
 /// The compaction defaults for a context window, with the configuration
 /// overrides applied.
 pub fn resolve_settings(
@@ -277,4 +297,19 @@ pub async fn compaction_settings(
     let settings = resolve_settings(context_window, configuration);
     debug!("Compaction settings: {settings:?}");
     Ok(settings)
+}
+
+/// One skill path of the config file: `~` is the home directory, a relative
+/// path is relative to the file's directory.
+fn expand_config_path(path: &Path, base: &Path) -> PathBuf {
+    if let Ok(rest) = path.strip_prefix("~")
+        && let Some(home) = std::env::home_dir()
+    {
+        return home.join(rest);
+    }
+    if path.is_relative() {
+        base.join(path.strip_prefix(".").unwrap_or(path))
+    } else {
+        path.to_path_buf()
+    }
 }

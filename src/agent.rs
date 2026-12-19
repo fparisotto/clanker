@@ -7,9 +7,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Context;
-use serde::Serialize;
-
 use crate::codemode;
 use crate::codemode::CodemodeStore;
 use crate::compaction::{
@@ -25,90 +22,28 @@ use crate::tools::{
     ApprovalGate, ApprovalMode, Decision, SchemaMode, TOOL_CODEMODE, TOOL_WEB_SEARCH,
     TOOL_WRITE_FILE, Taint, ToolContext, ToolPolicy, WebConfig, handle_tool_call,
 };
-use serde_json::Value;
 
+use anyhow::Context;
+use serde::Serialize;
+use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio_stream::StreamExt;
 use tracing::debug;
-
 /// The first line of the system prompt.
 const PROMPT_INTRO: &str =
     "You are an expert coding assistant operating inside 'clanker', a coding agent harness.";
 
-/// The substrings that mark a context overflow error from the inference
-/// server: llama.cpp's human-readable message and its error code, plus the
-/// OpenAI-compatible `code` field other servers use.
 const OVERFLOW_MARKERS: [&str; 3] = [
     "exceeds the available context size",
     "context_length_exceeded",
     "maximum context length",
 ];
 
-/// A chat input the loop intercepts instead of sending to the model: one
-/// session operation per variant.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Slash {
-    /// Optional focus text: `/compact` or `/compact focus`.
-    Compact(Option<String>),
-    Dump,
-    /// A skill invocation: `/skill:name args`. An empty name (`/skill:`)
-    /// passes through as text, like `/compactor`.
-    Skill {
-        name: String,
-        args: Option<String>,
-    },
-    /// The loaded skills and the warnings.
-    Skills,
-    /// Clear the web-taint flag: bash approvals follow the session mode again.
-    Untaint,
-}
-
-/// The remainder of `/compact` must be empty or whitespace-prefixed, so
-/// `/compactor` goes to the model as text.
-pub fn parse_slash_command(input: &str) -> Option<Slash> {
-    if input == "/dump" {
-        return Some(Slash::Dump);
-    }
-    if input == "/skills" {
-        return Some(Slash::Skills);
-    }
-    if input == "/untaint" {
-        return Some(Slash::Untaint);
-    }
-    match input.strip_prefix("/compact") {
-        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => Some(
-            Slash::Compact((!rest.trim().is_empty()).then(|| rest.trim().to_owned())),
-        ),
-        _ => None,
-    }
-    .or_else(|| parse_skill_command(input))
-}
-
-/// `/skill:name args`: the name is the text up to the first space after
-/// `/skill:`, the rest is `args`. `/skill:` alone has an empty name and is
-/// not a command, it passes through as text.
-fn parse_skill_command(input: &str) -> Option<Slash> {
-    let rest = input.strip_prefix("/skill:")?;
-    let (name, args) = match rest.find(char::is_whitespace) {
-        Some(index) => (&rest[..index], rest[index..].trim()),
-        None => (rest, ""),
-    };
-    if name.is_empty() {
-        return None;
-    }
-    Some(Slash::Skill {
-        name: name.to_owned(),
-        args: (!args.is_empty()).then(|| args.to_owned()),
-    })
-}
-
-/// The note that follows the tool list.
 const PROMPT_TOOLS_NOTE: &str = "In addition to the tools above, you may have access to other custom tools depending on the project.";
 
-/// The heading of the skills block of the system prompt.
 const PROMPT_SKILLS_NOTE: &str =
     "The following skills provide specialized instructions for specific tasks.";
 
@@ -145,57 +80,32 @@ const WRITE_GUIDELINES: &str = "\
 - Keep edits[].oldText as small as possible while still being unique in the file. Do not pad with large unchanged regions.
 - Use write_file only for new files or complete rewrites.";
 
-/// The ask-mode note of the write guidelines: the model must know a command can
-/// be refused before it runs, so it reports a block instead of retrying it.
 const BASH_ASK_NOTE: &str = "\
 - Bash commands need the user's approval before they run. The user can block a command, and a blocked command is reported as a tool failure. Do not retry a blocked command, report it and ask the user what to do.";
 
-/// The Ctrl-C of one turn. The signal watcher sends it, the renderer stops
-/// rendering at it, and `run_turn` ends the turn on it.
-///
-/// A `watch`, not a `Notify`: the key press is state, so a checkpoint reached
-/// after the press still sees it, whatever the ordering of the two tasks.
-/// Every clone reads and writes the same flag.
+/// A chat input the loop intercepts instead of sending to the model.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Slash {
+    Compact(Option<String>),
+    Dump,
+
+    Skill { name: String, args: Option<String> },
+
+    Skills,
+
+    Untaint,
+}
+
+/// The Ctrl-C of one turn. A `watch`, not a `Notify`: the key press is state,
+/// so a checkpoint reached after the press still sees it.
 #[derive(Clone)]
 pub struct Interrupt {
     fire: watch::Sender<bool>,
     seen: watch::Receiver<bool>,
 }
 
-impl Interrupt {
-    /// The flag of a turn nobody has cut off.
-    pub fn new() -> Self {
-        let (fire, seen) = watch::channel(false);
-        Self { fire, seen }
-    }
-
-    pub fn trigger(&self) {
-        let _ = self.fire.send(true);
-    }
-
-    /// Resolves when the flag is set, and never on its own: `run_turn` keeps a
-    /// sender clone alive for the whole turn, so a select arm on this waits for
-    /// the key press alone.
-    pub async fn wait(&mut self) {
-        loop {
-            if *self.seen.borrow_and_update() {
-                return;
-            }
-            if self.seen.changed().await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        }
-    }
-}
-
-impl Default for Interrupt {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Events of one turn, streamed from the agent to the UI renderer. Not `Clone`:
-/// the approval event carries a `oneshot::Sender`.
+/// Events of one turn, streamed from the agent to the UI renderer. Not
+/// `Clone`: the approval event carries a `oneshot::Sender`.
 pub enum Output {
     MessageToken(String),
     ReasoningToken(String),
@@ -208,9 +118,9 @@ pub enum Output {
         success: bool,
         output: String,
     },
+
     /// A `bash` command the user has to allow or block; the answer comes back
-    /// on `reply`. `reason` is set when the session fetched web content: the
-    /// command may originate from fetched content, and the question says so.
+    /// on `reply`. `reason` is set when the session fetched web content.
     Approval {
         command: String,
         reason: Option<String>,
@@ -229,8 +139,10 @@ pub enum Output {
 pub struct LastCall {
     pub reason: TokenReason,
     pub usage: Usage,
+
     /// `None` for calls that do not stream: the summarizer uses `chat_sync`.
     pub timings: Option<Timings>,
+
     pub finish_reason: Option<String>,
 }
 
@@ -260,48 +172,6 @@ pub struct TokenRow {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct TokenLedger {
     rows: BTreeMap<TokenReason, TokenRow>,
-}
-
-impl TokenLedger {
-    /// Add one finished call. Numbers come from the server, this only sums.
-    pub fn record(&mut self, reason: TokenReason, usage: &Usage) {
-        let row = self.rows.entry(reason).or_default();
-        row.calls += 1;
-        row.prompt_tokens += usage.prompt_tokens;
-        row.completion_tokens += usage.completion_tokens;
-        row.total_tokens += usage
-            .total_tokens
-            .max(usage.prompt_tokens + usage.completion_tokens);
-        row.cached_tokens += usage.cached_tokens().unwrap_or_default();
-        row.reasoning_tokens = match (row.reasoning_tokens, usage.reasoning_tokens()) {
-            (Some(sum), Some(tokens)) => Some(sum + tokens),
-            (None, tokens) if row.calls == 1 => tokens,
-            _ => None,
-        };
-    }
-
-    /// The row of one reason, default when that reason never ran.
-    pub fn row(&self, reason: TokenReason) -> TokenRow {
-        self.rows.get(&reason).copied().unwrap_or_default()
-    }
-
-    /// The sum over all rows.
-    pub fn totals(&self) -> TokenRow {
-        let mut total = TokenRow::default();
-        for row in self.rows.values() {
-            total.calls += row.calls;
-            total.prompt_tokens += row.prompt_tokens;
-            total.completion_tokens += row.completion_tokens;
-            total.total_tokens += row.total_tokens;
-            total.cached_tokens += row.cached_tokens;
-            total.reasoning_tokens = match (total.reasoning_tokens, row.reasoning_tokens) {
-                (Some(sum), Some(tokens)) => Some(sum + tokens),
-                (None, tokens) if total.calls == row.calls => tokens,
-                _ => None,
-            };
-        }
-        total
-    }
 }
 
 /// What one compaction did, for the UI line.
@@ -342,6 +212,7 @@ pub struct AgentState {
     schema_mode: SchemaMode,
     history: Vec<ChatMessage>,
     options: RequestOptions,
+
     pub compaction: CompactionSettings,
     last_usage: Option<(usize, usize)>,
     tokens: TokenLedger,
@@ -358,7 +229,83 @@ pub struct Startup {
     pub system_prompt: String,
 }
 
+impl Interrupt {
+    /// The flag of a turn nobody has cut off.
+    pub fn new() -> Self {
+        let (fire, seen) = watch::channel(false);
+        Self { fire, seen }
+    }
+
+    /// Set the flag: every waiter resolves and every later checkpoint sees it.
+    pub fn trigger(&self) {
+        let _ = self.fire.send(true);
+    }
+
+    /// Resolves when the flag is set, and never on its own: the turn keeps a
+    /// sender clone alive, so a select arm on this waits for the press alone.
+    pub async fn wait(&mut self) {
+        loop {
+            if *self.seen.borrow_and_update() {
+                return;
+            }
+            if self.seen.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
+impl Default for Interrupt {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TokenLedger {
+    /// Add one finished call: the server-reported usage, summed.
+    pub fn record(&mut self, reason: TokenReason, usage: &Usage) {
+        let row = self.rows.entry(reason).or_default();
+        row.calls += 1;
+        row.prompt_tokens += usage.prompt_tokens;
+        row.completion_tokens += usage.completion_tokens;
+        row.total_tokens += usage
+            .total_tokens
+            .max(usage.prompt_tokens + usage.completion_tokens);
+        row.cached_tokens += usage.cached_tokens().unwrap_or_default();
+        row.reasoning_tokens = match (row.reasoning_tokens, usage.reasoning_tokens()) {
+            (Some(sum), Some(tokens)) => Some(sum + tokens),
+            (None, tokens) if row.calls == 1 => tokens,
+            _ => None,
+        };
+    }
+
+    /// The row of one reason, default when that reason never ran.
+    pub fn row(&self, reason: TokenReason) -> TokenRow {
+        self.rows.get(&reason).copied().unwrap_or_default()
+    }
+
+    /// The sum over all rows.
+    pub fn totals(&self) -> TokenRow {
+        let mut total = TokenRow::default();
+        for row in self.rows.values() {
+            total.calls += row.calls;
+            total.prompt_tokens += row.prompt_tokens;
+            total.completion_tokens += row.completion_tokens;
+            total.total_tokens += row.total_tokens;
+            total.cached_tokens += row.cached_tokens;
+            total.reasoning_tokens = match (total.reasoning_tokens, row.reasoning_tokens) {
+                (Some(sum), Some(tokens)) => Some(sum + tokens),
+                (None, tokens) if total.calls == row.calls => tokens,
+                _ => None,
+            };
+        }
+        total
+    }
+}
+
 impl AgentState {
+    /// The session from its parts: the system message is already in the
+    /// history.
     pub fn new(
         model: Model,
         startup: Startup,
@@ -458,6 +405,8 @@ impl AgentState {
         find_cut_point(&self.history, start, self.compaction.keep_recent_tokens).is_some()
     }
 
+    /// Record the server-reported usage of a call: the base of the context
+    /// estimate until newer messages are added.
     pub fn record_usage(&mut self, usage: &Usage) {
         let tokens = usage.prompt_tokens + usage.completion_tokens;
         self.last_usage = Some((
@@ -476,7 +425,6 @@ impl AgentState {
     pub fn tokens(&self) -> TokenLedger {
         self.tokens.clone()
     }
-
     fn plan_compaction(&self) -> Option<CompactionPlan> {
         let start = if self.summary.is_some() { 2 } else { 1 };
         let cut = find_cut_point(&self.history, start, self.compaction.keep_recent_tokens)?;
@@ -537,19 +485,16 @@ impl AgentState {
         }
     }
 
+    /// Append one message to the chat history.
     pub fn push_message(&mut self, message: ChatMessage) {
         self.history.push(message);
     }
 
     /// Answer every tool call of the history that has no tool message, with
-    /// `text`, and return how many answers were appended.
-    ///
-    /// A turn cut off by Ctrl-C stops between an assistant message and the
-    /// answers of its tool calls. Chat templates reject a tool call with no
-    /// answer, so the next request would fail: the missing answers are written
-    /// before the session goes back to the prompt. Only the trailing group of
-    /// tool calls can be missing answers, so appending at the end keeps each
-    /// answer next to the call it answers.
+    /// `text`, and return how many answers were appended. A turn cut off by
+    /// Ctrl-C stops between an assistant message and the answers of its tool
+    /// calls; chat templates reject a tool call with no answer, so the missing
+    /// answers are written before the session goes back to the prompt.
     pub fn fill_unanswered_tool_calls(&mut self, text: &str) -> usize {
         let answered: HashSet<&str> = self
             .history
@@ -576,6 +521,7 @@ impl AgentState {
         self.history.iter()
     }
 
+    /// The loaded skills and the scan diagnostics.
     pub fn skills(&self) -> &SkillRegistry {
         &self.skills
     }
@@ -586,12 +532,32 @@ impl AgentState {
         &self.taint
     }
 
-    /// The loaded skill with this name. An owned clone: the registry lives
-    /// behind the session `Mutex`, and the caller reads the skill file after
-    /// the guard is dropped.
+    /// The loaded skill with this name, cloned: the registry lives behind the
+    /// session `Mutex`, and the caller reads the skill file after the guard is
+    /// dropped.
     pub fn skill_by_name(&self, name: &str) -> Option<Skill> {
         self.skills.skill_by_name(name).cloned()
     }
+}
+
+/// The slash command `input` names, `None` when it is not one.
+pub fn parse_slash_command(input: &str) -> Option<Slash> {
+    if input == "/dump" {
+        return Some(Slash::Dump);
+    }
+    if input == "/skills" {
+        return Some(Slash::Skills);
+    }
+    if input == "/untaint" {
+        return Some(Slash::Untaint);
+    }
+    match input.strip_prefix("/compact") {
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => Some(
+            Slash::Compact((!rest.trim().is_empty()).then(|| rest.trim().to_owned())),
+        ),
+        _ => None,
+    }
+    .or_else(|| parse_skill_command(input))
 }
 
 /// Build the system prompt: role, tool list, guidelines, project context
@@ -665,58 +631,17 @@ pub async fn build_system_prompt(
     Ok(parts.join("\n\n"))
 }
 
-/// The skills block of the system prompt: the note, then one `<skill>` entry
-/// per model-invocable skill with its name, description and location. The
-/// full instructions never enter here, the model reads the file when a task
-/// matches the description. `None` when no skill is invocable, so the segment
-/// is omitted.
-fn skills_block(skills: &[Skill]) -> Option<String> {
-    let invocable: Vec<&Skill> = skills
-        .iter()
-        .filter(|skill| !skill.disable_model_invocation)
-        .collect();
-    if invocable.is_empty() {
-        return None;
-    }
-    let mut entries = String::new();
-    for skill in invocable {
-        entries.push_str(&format!(
-            "  <skill>\n    <name>{}</name>\n    <description>{}</description>\n    <location>{}</location>\n  </skill>\n",
-            escape_xml(&skill.name),
-            escape_xml(&skill.description),
-            escape_xml(&skill.file_path.display().to_string()),
-        ));
-    }
-    Some(format!(
-        "{PROMPT_SKILLS_NOTE}\nUse the read_file tool to load a skill's file when the task matches \
-         its\ndescription. Resolve relative paths against the skill's directory (the parent\nof \
-         SKILL.md). Use absolute paths in tool calls.\n\n<available_skills>\n{}\n</available_skills>",
-        entries.trim_end()
-    ))
-}
-
-/// Escape the XML markup characters of a skill field: a description that
-/// contains `<` must not be able to close the block it sits in. The web tools
-/// reuse it for their provenance wrapper.
+/// Escape the XML markup characters of text. The web tools reuse it for their
+/// provenance wrapper.
 pub fn escape_xml(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
-/// Escape the attribute value of an XML tag: a quote in the value must not be
-/// able to close the attribute it sits in.
+/// Escape the attribute value of an XML tag.
 pub fn escape_attr(text: &str) -> String {
     escape_xml(text).replace('"', "&quot;")
-}
-
-/// True when a failed model call reports a context overflow. The chars/4
-/// estimate under-counts content that tokenizes poorly, so the server can
-/// reject a request the harness believed fit; only compaction makes the next
-/// request smaller.
-fn is_context_overflow(err: &anyhow::Error) -> bool {
-    let text = format!("{err:#}").to_lowercase();
-    OVERFLOW_MARKERS.iter().any(|marker| text.contains(marker))
 }
 
 /// Summarize the oldest messages into a single summary message. `focus`
@@ -756,8 +681,6 @@ pub async fn execute(
     const MAX_EXECUTE_LOOP: u32 = 200;
 
     let mut loop_counter: u32 = 0;
-    // The context overflow recovery ran at most once: a second overflow is
-    // terminal, so the retry cannot loop.
     let mut overflow_recovered = false;
     loop {
         let compaction_start = {
@@ -802,8 +725,6 @@ pub async fn execute(
                     !overflow_recovered && state.can_compact()
                 };
                 if can_recover {
-                    // The estimate under-counted the context; compaction is the
-                    // only change that can make the request fit, so retry once.
                     overflow_recovered = true;
                     let (ctx_tokens, ctx_window) = {
                         let state = state.lock().await;
@@ -815,8 +736,6 @@ pub async fn execute(
                             context_window: ctx_window,
                         })
                         .await?;
-                    // A failed compaction leaves the oversized history in place:
-                    // the retry would overflow identically, so report and stop.
                     match compact(&state, client, Some(overflow_recovery_focus())).await? {
                         Some(report) => {
                             event_sender.send(Output::Compaction(report)).await?;
@@ -839,7 +758,6 @@ pub async fn execute(
             Err(err) => return Err(err.context("Response error")),
         };
 
-        // Record before the bail below: a cut-off turn still spent the tokens.
         if let Some(usage) = &response.usage {
             state.lock().await.record_tokens(TokenReason::Agent, usage);
         }
@@ -872,8 +790,6 @@ pub async fn execute(
         if response.tool_calls.is_empty() {
             return Ok(());
         }
-        // The taint flag of the turn: one `Arc` clone, read by the bash gate
-        // and set by the web arms, nested calls included.
         let taint = state.lock().await.taint().clone();
         let ctx = ToolContext {
             gate: &gate,
@@ -883,8 +799,6 @@ pub async fn execute(
         };
         for (id, name, raw_args) in &response.tool_calls {
             debug!("Tool call request, name: {name}, args: {raw_args}");
-            // A codemode script previews the static bash commands it wants to
-            // run, so the user sees the intent before the approval questions.
             if name == TOOL_CODEMODE
                 && let Ok(args) = serde_json::from_str::<serde_json::Value>(raw_args)
             {
@@ -943,8 +857,58 @@ pub async fn execute(
     }
 }
 
-/// The `focus` of the compaction a context overflow triggers: it steers the
-/// summary towards what the next request needs most.
+fn parse_skill_command(input: &str) -> Option<Slash> {
+    let rest = input.strip_prefix("/skill:")?;
+    let (name, args) = match rest.find(char::is_whitespace) {
+        Some(index) => (&rest[..index], rest[index..].trim()),
+        None => (rest, ""),
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some(Slash::Skill {
+        name: name.to_owned(),
+        args: (!args.is_empty()).then(|| args.to_owned()),
+    })
+}
+
+/// The skills block of the system prompt: the note, then one `<skill>` entry
+/// per model-invocable skill with its name, description and location. The
+/// full instructions never enter here, the model reads the file when a task
+/// matches the description. `None` when no skill is invocable, so the segment
+/// is omitted.
+fn skills_block(skills: &[Skill]) -> Option<String> {
+    let invocable: Vec<&Skill> = skills
+        .iter()
+        .filter(|skill| !skill.disable_model_invocation)
+        .collect();
+    if invocable.is_empty() {
+        return None;
+    }
+    let mut entries = String::new();
+    for skill in invocable {
+        entries.push_str(&format!(
+            "  <skill>\n    <name>{}</name>\n    <description>{}</description>\n    <location>{}</location>\n  </skill>\n",
+            escape_xml(&skill.name),
+            escape_xml(&skill.description),
+            escape_xml(&skill.file_path.display().to_string()),
+        ));
+    }
+    Some(format!(
+        "{PROMPT_SKILLS_NOTE}\nUse the read_file tool to load a skill's file when the task matches \
+         its\ndescription. Resolve relative paths against the skill's directory (the parent\nof \
+         SKILL.md). Use absolute paths in tool calls.\n\n<available_skills>\n{}\n</available_skills>",
+        entries.trim_end()
+    ))
+}
+
+/// True when a failed model call reports a context overflow.
+fn is_context_overflow(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}").to_lowercase();
+    OVERFLOW_MARKERS.iter().any(|marker| text.contains(marker))
+}
+
+/// The `focus` of the compaction a context overflow triggers.
 fn overflow_recovery_focus() -> &'static str {
     "The previous request exceeded the model's context window. Preserve the current task, exact \
      file paths and error messages."
@@ -961,8 +925,8 @@ async fn inner_execute(
         Err(err) => anyhow::bail!("Fail to call chat api, error: {err}"),
     };
 
-    // Tool calls arrive as fragments keyed by index: id and name in one
-    // chunk, arguments spread over many. A `BTreeMap` keeps index order.
+    // Tool calls arrive as fragments keyed by index: id and name in one chunk,
+    // arguments spread over many. A `BTreeMap` keeps index order.
     let mut fragments: BTreeMap<u32, (Option<String>, Option<String>, String)> = BTreeMap::new();
     let mut accumulated_message = String::new();
     let mut accumulated_reasoning = String::new();

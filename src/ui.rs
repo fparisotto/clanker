@@ -6,28 +6,36 @@
 use std::io::{self, IsTerminal, Write};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
-use termimad::MadSkin;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
-use tokio::sync::mpsc::Receiver;
-use tokio::sync::oneshot;
-use tracing::debug;
-
 use crate::agent::{
     CompactionReport, Interrupt, LastCall, Output, TokenLedger, TokenReason, TokenRow,
 };
 use crate::editor::{Event, LineEditor};
 use crate::tools::{ApprovalMode, Decision, TOOL_BASH, ToolPolicy, clip_chars};
 
+use serde_json::Value;
+use termimad::MadSkin;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
+use tokio::sync::mpsc::Receiver;
+use tokio::sync::oneshot;
+use tracing::debug;
 const RESET: &str = "\x1b[0m";
+
 const CLEAR_LINE: &str = "\r\x1b[2K";
+
 const BOLD: &str = "1";
+
 const DIM: &str = "2";
+
 const DIM_ITALIC: &str = "2;3";
+
 const RED: &str = "31";
+
 const GREEN: &str = "32";
+
 const YELLOW: &str = "33";
+
 const CYAN: &str = "36";
+
 const BOLD_MAGENTA: &str = "1;35";
 
 const MAX_TITLE_CHARS: usize = 100;
@@ -37,6 +45,9 @@ const MAX_TITLE_CHARS: usize = 100;
 /// whole message.
 const MESSAGE_THROTTLE: Duration = Duration::from_millis(100);
 
+/// The indent of the input lines below the prompt.
+const INDENT: &str = "  ";
+
 /// Render settings shared by every line the UI produces.
 #[derive(Debug, Clone, Copy)]
 pub struct Ui {
@@ -45,6 +56,96 @@ pub struct Ui {
     show_summary: bool,
     profile: ToolPolicy,
     approval: ApprovalMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Block {
+    None,
+    Message,
+    Reasoning,
+    Tool,
+}
+
+struct Renderer<'a, W: Write> {
+    ui: Ui,
+    out: &'a mut W,
+    term: &'a mut Terminal,
+    interrupt: Interrupt,
+    block: Block,
+    at_line_start: bool,
+    wait: Option<&'static str>,
+    last: Option<LastCall>,
+
+    /// Set when Ctrl-C answered an approval question: the turn is over.
+    interrupted: bool,
+
+    /// Markdown rendering of message tokens, `None` when colors are off: the
+    /// verbatim passthrough then applies, so pipes and `NO_COLOR` keep the
+    /// raw source.
+    skin: Option<MadSkin>,
+
+    /// The message tokens buffered since the last flush, rendered as markdown
+    /// on every repaint. Empty when the skin is `None`: nothing is buffered
+    /// on the passthrough path.
+    message: String,
+    view: MessageView,
+    last_draw: Instant,
+}
+
+/// The terminal input, shared by the chat loop and the renderer so exactly one
+/// reader owns `stdin`: `chat` reads it while no turn runs, the renderer reads it
+/// while the agent waits for an answer.
+pub struct Terminal {
+    lines: Box<dyn AsyncBufRead + Unpin>,
+
+    /// Whether this terminal is the process's stdin terminal: raw mode is only
+    /// ever turned on for a real terminal, never for the reader a test injects.
+    tty: bool,
+}
+
+/// Raw mode for the duration of one interactive read: keys arrive as bytes, the
+/// terminal stops echoing, and `ISIG` turns off, so Ctrl-C is the byte `\x03`
+/// instead of a signal. Restored on every exit path, including panic. A
+/// terminal that is not a real tty gets a no-op guard.
+pub struct RawGuard {
+    active: bool,
+}
+
+/// Bracketed paste mode (`DECSET 2004`) for the duration of one interactive
+/// read: the terminal wraps a paste in `\x1b[200~ ... \x1b[201~`, so pasted
+/// newlines insert into the buffer instead of submitting. A write that fails is
+/// ignored: the worst case is the pre-bracketed-paste behaviour.
+pub struct PasteGuard {
+    active: bool,
+}
+
+/// The repaintable region of the chat prompt: the badge line and the input
+/// below it. Every draw clears the region it drew last and repaints, so the
+/// input can grow, wrap, and shrink without leaving stale characters.
+pub struct PromptView {
+    rows: usize,
+
+    /// Region row the caret was placed on by the last draw.
+    cursor_row: usize,
+}
+
+/// The repaintable region of one message block: the rendered markdown. Every
+/// draw clears the rows of the previous rendering and repaints, so a message
+/// that grows, re-wraps, or renders differently mid-stream (a fence closing)
+/// leaves no stale rows.
+pub struct MessageView {
+    /// Rows the previous rendering occupied, 0 before the first draw or after
+    /// [`MessageView::reset`].
+    rows: usize,
+}
+
+/// How a turn ended.
+pub enum TurnEnd {
+    /// The agent finished its last call and closed the event channel.
+    Finished { last: Option<LastCall> },
+
+    /// The user pressed Ctrl-C. The renderer stopped, the agent task is cut off.
+    Interrupted { last: Option<LastCall> },
 }
 
 impl Ui {
@@ -125,6 +226,7 @@ impl Ui {
         )
     }
 
+    /// The line reporting one finished compaction.
     pub fn compaction(&self, report: &CompactionReport) -> String {
         let usage = report
             .usage
@@ -222,6 +324,7 @@ impl Ui {
         parts
     }
 
+    /// Whether the token summary prints at the end of a turn.
     pub fn show_summary(&self) -> bool {
         self.show_summary
     }
@@ -330,143 +433,6 @@ impl Ui {
         };
         format!("  {} {text}", self.paint(DIM, "└"))
     }
-}
-
-fn tool_title(args: &str) -> String {
-    let args: Value = serde_json::from_str(args).unwrap_or(Value::Null);
-    let title = ["path", "command", "regex"]
-        .iter()
-        .find_map(|key| args.get(key).and_then(Value::as_str))
-        .and_then(|value| value.lines().next())
-        .unwrap_or_default();
-    clip(title, MAX_TITLE_CHARS)
-}
-
-/// One line of tool arguments, cut at `max_chars` with an ellipsis.
-pub fn clip(text: &str, max_chars: usize) -> String {
-    let head = clip_chars(text, max_chars);
-    if head.len() == text.len() {
-        text.to_owned()
-    } else {
-        format!("{head}…")
-    }
-}
-
-fn paint(ansi: bool, style: &str, text: &str) -> String {
-    if ansi {
-        format!("\x1b[{style}m{text}{RESET}")
-    } else {
-        text.to_owned()
-    }
-}
-
-/// The characters `s` adds to the screen: CSI escape sequences consume no
-/// columns. The input marker is style-painted, and the caret column and the
-/// wrap point are counted from this, not from `s.chars().count()`.
-///
-/// Counts characters, not wide-character columns: an emoji or CJK glyph in
-/// `s` overcounts by one per wide character.
-fn visible_len(s: &str) -> usize {
-    let mut cols = 0;
-    let mut rest = s;
-    while let Some(i) = rest.find('\x1b') {
-        cols += rest[..i].chars().count();
-        rest = &rest[i..];
-        // A CSI sequence ends at its final byte, 0x40..=0x7e, and the final
-        // byte is part of the sequence, not of the visible text.
-        if let Some(after) = rest.strip_prefix("\x1b[") {
-            match after.find(|c: char| ('@'..='~').contains(&c)) {
-                Some(end) => rest = &after[end + 1..],
-                // Unterminated: the rest of the string is the sequence.
-                None => rest = "",
-            }
-        } else {
-            // A lone or non-CSI escape: skip the ESC byte itself.
-            rest = &rest[1..];
-        }
-    }
-    cols + rest.chars().count()
-}
-
-/// Token counts read as thousands above 1000, like the prompt badge.
-fn fmt_tokens(tokens: u64) -> String {
-    if tokens < 1000 {
-        tokens.to_string()
-    } else {
-        format!("{:.1}k", tokens as f64 / 1000.0)
-    }
-}
-
-fn in_part(prompt_tokens: u64, cached_tokens: Option<u64>) -> String {
-    match cached_tokens {
-        Some(cached_tokens) => {
-            let percent = cached_tokens
-                .checked_mul(100)
-                .and_then(|tokens| tokens.checked_div(prompt_tokens))
-                .unwrap_or(0);
-            format!(
-                "in {} (cache {} {percent}%)",
-                fmt_tokens(prompt_tokens),
-                fmt_tokens(cached_tokens)
-            )
-        }
-        None => format!("in {}", fmt_tokens(prompt_tokens)),
-    }
-}
-
-fn out_part(completion_tokens: u64, reasoning_tokens: Option<u64>) -> String {
-    match reasoning_tokens {
-        Some(reasoning_tokens) => format!(
-            "out {} (reason {} · text {})",
-            fmt_tokens(completion_tokens),
-            fmt_tokens(reasoning_tokens),
-            fmt_tokens(completion_tokens.saturating_sub(reasoning_tokens))
-        ),
-        None => format!("out {} (reason n/a)", fmt_tokens(completion_tokens)),
-    }
-}
-
-fn row_parts(row: TokenRow) -> Vec<String> {
-    let calls = match row.calls {
-        1 => "1 call".to_string(),
-        calls => format!("{calls} calls"),
-    };
-    vec![
-        calls,
-        in_part(row.prompt_tokens, Some(row.cached_tokens)),
-        out_part(row.completion_tokens, row.reasoning_tokens),
-    ]
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Block {
-    None,
-    Message,
-    Reasoning,
-    Tool,
-}
-
-struct Renderer<'a, W: Write> {
-    ui: Ui,
-    out: &'a mut W,
-    term: &'a mut Terminal,
-    interrupt: Interrupt,
-    block: Block,
-    at_line_start: bool,
-    wait: Option<&'static str>,
-    last: Option<LastCall>,
-    /// Set when Ctrl-C answered an approval question: the turn is over.
-    interrupted: bool,
-    /// Markdown rendering of message tokens, `None` when colors are off: the
-    /// verbatim passthrough then applies, so pipes and `NO_COLOR` keep the
-    /// raw source.
-    skin: Option<MadSkin>,
-    /// The message tokens buffered since the last flush, rendered as markdown
-    /// on every repaint. Empty when the skin is `None`: nothing is buffered
-    /// on the passthrough path.
-    message: String,
-    view: MessageView,
-    last_draw: Instant,
 }
 
 impl<W: Write> Renderer<'_, W> {
@@ -687,17 +653,8 @@ impl<W: Write> Renderer<'_, W> {
     }
 }
 
-/// The terminal input, shared by the chat loop and the renderer so exactly one
-/// reader owns `stdin`: `chat` reads it while no turn runs, the renderer reads it
-/// while the agent waits for an answer.
-pub struct Terminal {
-    lines: Box<dyn AsyncBufRead + Unpin>,
-    /// Whether this terminal is the process's stdin terminal: raw mode is only
-    /// ever turned on for a real terminal, never for the reader a test injects.
-    tty: bool,
-}
-
 impl Terminal {
+    /// The process's own terminal.
     pub fn new() -> Self {
         Self {
             lines: Box::new(BufReader::new(tokio::io::stdin())),
@@ -739,15 +696,8 @@ impl Default for Terminal {
     }
 }
 
-/// Raw mode for the duration of one interactive read: keys arrive as bytes, the
-/// terminal stops echoing, and `ISIG` turns off, so Ctrl-C is the byte `\x03`
-/// instead of a signal. Restored on every exit path, including panic. A
-/// terminal that is not a real tty gets a no-op guard.
-pub struct RawGuard {
-    active: bool,
-}
-
 impl RawGuard {
+    /// Turn raw mode on when `tty`, a no-op guard otherwise.
     pub fn enable(tty: bool) -> io::Result<Self> {
         if tty {
             crossterm::terminal::enable_raw_mode()?;
@@ -764,15 +714,8 @@ impl Drop for RawGuard {
     }
 }
 
-/// Bracketed paste mode (`DECSET 2004`) for the duration of one interactive
-/// read: the terminal wraps a paste in `\x1b[200~ ... \x1b[201~`, so pasted
-/// newlines insert into the buffer instead of submitting. A write that fails is
-/// ignored: the worst case is the pre-bracketed-paste behaviour.
-pub struct PasteGuard {
-    active: bool,
-}
-
 impl PasteGuard {
+    /// Turn bracketed paste on when `tty`.
     pub fn enable(tty: bool) -> Self {
         let active = tty;
         if active {
@@ -790,19 +733,8 @@ impl Drop for PasteGuard {
     }
 }
 
-/// The repaintable region of the chat prompt: the badge line and the input
-/// below it. Every draw clears the region it drew last and repaints, so the
-/// input can grow, wrap, and shrink without leaving stale characters.
-pub struct PromptView {
-    rows: usize,
-    /// Region row the caret was placed on by the last draw.
-    cursor_row: usize,
-}
-
-/// The indent of the input lines below the prompt.
-const INDENT: &str = "  ";
-
 impl PromptView {
+    /// A view with no rows drawn yet.
     pub fn new() -> Self {
         Self {
             rows: 0,
@@ -906,29 +838,15 @@ impl Default for PromptView {
     }
 }
 
-/// The repaintable region of one message block: the rendered markdown. Every
-/// draw clears the rows of the previous rendering and repaints, so a message
-/// that grows, re-wraps, or renders differently mid-stream (a fence closing)
-/// leaves no stale rows.
-pub struct MessageView {
-    /// Rows the previous rendering occupied, 0 before the first draw or after
-    /// [`MessageView::reset`].
-    rows: usize,
-}
-
 impl MessageView {
+    /// A view with no rows drawn yet.
     pub fn new() -> Self {
         Self { rows: 0 }
     }
 
-    /// Repaint `rendered` — the termimad rendering of the message, which ends
-    /// with a newline — over the previous rendering.
-    ///
-    /// After a draw the cursor sits at the column-0 line below the region, so
-    /// the repaint moves up by exactly `rows`: never 0, the guard PromptView
-    /// documents does not apply here. Rows are counted from the newlines in
-    /// `rendered`; termimad's hard wrap keeps every line within the width it
-    /// was given, wide characters included, so the count matches the screen.
+    /// Repaint `rendered` over the previous rendering. After a draw the cursor
+    /// sits at the column-0 line below the region, so the repaint moves up by
+    /// exactly `rows`.
     pub fn draw(&mut self, out: &mut impl Write, rendered: &str) -> io::Result<()> {
         if self.rows > 0 {
             write!(out, "\x1b[{}A\r\x1b[J", self.rows)?;
@@ -951,16 +869,27 @@ impl Default for MessageView {
     }
 }
 
-/// The terminal width in columns: queried fresh, 80 when the input is not a
-/// tty or the query fails. Every draw asks again, so a resize during typing
-/// is picked up by the next repaint instead of wrapping at a stale width.
-fn terminal_width(term: &Terminal) -> usize {
-    if term.is_tty() {
-        crossterm::terminal::size()
-            .map(|(cols, _)| cols as usize)
-            .unwrap_or(80)
+impl TurnEnd {
+    /// True when the turn ended on the Ctrl-C flag.
+    pub fn is_interrupted(&self) -> bool {
+        matches!(self, Self::Interrupted { .. })
+    }
+
+    /// The last model call the stream reported, `None` when it carried none.
+    pub fn last(&self) -> Option<&LastCall> {
+        match self {
+            Self::Finished { last } | Self::Interrupted { last } => last.as_ref(),
+        }
+    }
+}
+
+/// One line of tool arguments, cut at `max_chars` with an ellipsis.
+pub fn clip(text: &str, max_chars: usize) -> String {
+    let head = clip_chars(text, max_chars);
+    if head.len() == text.len() {
+        text.to_owned()
     } else {
-        80
+        format!("{head}…")
     }
 }
 
@@ -1010,27 +939,6 @@ pub async fn read_input(
                 }
                 Event::Eof => return Ok(None),
             }
-        }
-    }
-}
-
-/// How a turn ended.
-pub enum TurnEnd {
-    /// The agent finished its last call and closed the event channel.
-    Finished { last: Option<LastCall> },
-    /// The user pressed Ctrl-C. The renderer stopped, the agent task is cut off.
-    Interrupted { last: Option<LastCall> },
-}
-
-impl TurnEnd {
-    pub fn is_interrupted(&self) -> bool {
-        matches!(self, Self::Interrupted { .. })
-    }
-
-    /// The last model call the stream reported, `None` when it carried none.
-    pub fn last(&self) -> Option<&LastCall> {
-        match self {
-            Self::Finished { last } | Self::Interrupted { last } => last.as_ref(),
         }
     }
 }
@@ -1114,4 +1022,112 @@ pub async fn render<W: Write>(
     }
     renderer.out.flush()?;
     Ok(TurnEnd::Finished { last })
+}
+
+fn tool_title(args: &str) -> String {
+    let args: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+    let title = ["path", "command", "regex"]
+        .iter()
+        .find_map(|key| args.get(key).and_then(Value::as_str))
+        .and_then(|value| value.lines().next())
+        .unwrap_or_default();
+    clip(title, MAX_TITLE_CHARS)
+}
+
+fn paint(ansi: bool, style: &str, text: &str) -> String {
+    if ansi {
+        format!("\x1b[{style}m{text}{RESET}")
+    } else {
+        text.to_owned()
+    }
+}
+
+/// The characters `s` adds to the screen: CSI escape sequences consume no
+/// columns. The input marker is style-painted, and the caret column and the
+/// wrap point are counted from this, not from `s.chars().count()`.
+///
+/// Counts characters, not wide-character columns: an emoji or CJK glyph in
+/// `s` overcounts by one per wide character.
+fn visible_len(s: &str) -> usize {
+    let mut cols = 0;
+    let mut rest = s;
+    while let Some(i) = rest.find('\x1b') {
+        cols += rest[..i].chars().count();
+        rest = &rest[i..];
+        // A CSI sequence ends at its final byte, 0x40..=0x7e, and the final
+        // byte is part of the sequence, not of the visible text.
+        if let Some(after) = rest.strip_prefix("\x1b[") {
+            match after.find(|c: char| ('@'..='~').contains(&c)) {
+                Some(end) => rest = &after[end + 1..],
+                // Unterminated: the rest of the string is the sequence.
+                None => rest = "",
+            }
+        } else {
+            // A lone or non-CSI escape: skip the ESC byte itself.
+            rest = &rest[1..];
+        }
+    }
+    cols + rest.chars().count()
+}
+
+/// Token counts read as thousands above 1000, like the prompt badge.
+fn fmt_tokens(tokens: u64) -> String {
+    if tokens < 1000 {
+        tokens.to_string()
+    } else {
+        format!("{:.1}k", tokens as f64 / 1000.0)
+    }
+}
+
+fn in_part(prompt_tokens: u64, cached_tokens: Option<u64>) -> String {
+    match cached_tokens {
+        Some(cached_tokens) => {
+            let percent = cached_tokens
+                .checked_mul(100)
+                .and_then(|tokens| tokens.checked_div(prompt_tokens))
+                .unwrap_or(0);
+            format!(
+                "in {} (cache {} {percent}%)",
+                fmt_tokens(prompt_tokens),
+                fmt_tokens(cached_tokens)
+            )
+        }
+        None => format!("in {}", fmt_tokens(prompt_tokens)),
+    }
+}
+
+fn out_part(completion_tokens: u64, reasoning_tokens: Option<u64>) -> String {
+    match reasoning_tokens {
+        Some(reasoning_tokens) => format!(
+            "out {} (reason {} · text {})",
+            fmt_tokens(completion_tokens),
+            fmt_tokens(reasoning_tokens),
+            fmt_tokens(completion_tokens.saturating_sub(reasoning_tokens))
+        ),
+        None => format!("out {} (reason n/a)", fmt_tokens(completion_tokens)),
+    }
+}
+
+fn row_parts(row: TokenRow) -> Vec<String> {
+    let calls = match row.calls {
+        1 => "1 call".to_string(),
+        calls => format!("{calls} calls"),
+    };
+    vec![
+        calls,
+        in_part(row.prompt_tokens, Some(row.cached_tokens)),
+        out_part(row.completion_tokens, row.reasoning_tokens),
+    ]
+}
+
+/// The terminal width in columns: queried fresh on every draw, 80 when the
+/// input is not a tty or the query fails.
+fn terminal_width(term: &Terminal) -> usize {
+    if term.is_tty() {
+        crossterm::terminal::size()
+            .map(|(cols, _)| cols as usize)
+            .unwrap_or(80)
+    } else {
+        80
+    }
 }

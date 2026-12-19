@@ -3,19 +3,19 @@
 
 use std::collections::BTreeSet;
 
-use serde::Serialize;
-use serde_json::Value;
-
 use crate::llamacpp_client::{
     ChatMessage, ChatRequest, ChatRole, LlamaCppClient, RequestOptions, Usage,
 };
 use crate::tools::{TOOL_EDIT_FILE, TOOL_READ_FILE, TOOL_WRITE_FILE, clip_chars};
 
+use serde::Serialize;
+use serde_json::Value;
 const SUMMARY_TOOL_TEXT_MAX_CHARS: usize = 2000;
 
 const MIN_RESERVE_TOKENS: usize = 4096;
 
 const SUMMARY_PREFIX: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+
 const SUMMARY_SUFFIX: &str = "\n</summary>";
 
 const SUMMARIZATION_SYSTEM_PROMPT: &str = "You are a context summarization assistant. Your task is to \
@@ -80,9 +80,29 @@ Use this EXACT format:
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CompactionSettings {
     pub auto: bool,
+
     pub context_window: usize,
+
     pub reserve_tokens: usize,
+
     pub keep_recent_tokens: usize,
+}
+
+/// Files touched by tool calls. Accumulated across compactions so the
+/// summary always lists them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FileOps {
+    pub read: BTreeSet<String>,
+
+    pub modified: BTreeSet<String>,
+}
+
+/// A generated summary and the usage of the call that produced it.
+#[derive(Debug)]
+pub struct Summary {
+    pub text: String,
+
+    pub usage: Option<Usage>,
 }
 
 impl CompactionSettings {
@@ -102,14 +122,6 @@ impl CompactionSettings {
     pub fn should_compact(&self, context_tokens: usize) -> bool {
         self.auto && context_tokens > self.context_window.saturating_sub(self.reserve_tokens)
     }
-}
-
-/// Files touched by tool calls. Accumulated across compactions so the
-/// summary always lists them.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct FileOps {
-    pub read: BTreeSet<String>,
-    pub modified: BTreeSet<String>,
 }
 
 impl FileOps {
@@ -141,6 +153,7 @@ impl FileOps {
         }
     }
 
+    /// The file lists as the lines of the summary message.
     pub fn render(&self) -> String {
         let mut out = String::new();
         let read_only: Vec<&str> = self
@@ -179,27 +192,21 @@ pub fn estimate_tokens(message: &ChatMessage) -> usize {
 
 /// Index where `messages[start..cut]` can be summarized while keeping at
 /// least `keep_recent_tokens` of the newest messages. Never cuts between a
-/// tool call and its result. When no cut keeps the budget, falls back to the
-/// earliest cut point above `start`: compaction must always be able to shrink
-/// the context, even when one recent message alone blows the budget. `None`
-/// only when no cut point exists above `start`.
+/// tool call and its result. `None` only when no cut point exists above
+/// `start`.
 pub fn find_cut_point(
     messages: &[ChatMessage],
     start: usize,
     keep_recent_tokens: usize,
 ) -> Option<usize> {
     let is_cut_point = |i: usize| !matches!(messages[i].role, ChatRole::Tool);
-    // The earliest cut point above `start`: the fallback when the budget is
-    // blown by a recent message and compaction still must shrink the context.
+    // The fallback when the budget is blown by a recent message: compaction
+    // must always be able to shrink the context.
     let earliest_cut = (start + 1..messages.len()).find(|&c| is_cut_point(c));
     let mut accumulated = 0;
     for i in (start..messages.len()).rev() {
         accumulated += estimate_tokens(&messages[i]);
         if accumulated >= keep_recent_tokens {
-            // The budget is met at or below `i`. Prefer the first cut point
-            // at or above it so the newest messages stay verbatim; when that
-            // run holds no cut point, the newest message is a tool result
-            // whose tool call sits below it, so fall back to the earliest cut.
             let cut = (i..messages.len())
                 .find(|&c| is_cut_point(c))
                 .or(earliest_cut)?;
@@ -253,53 +260,12 @@ pub fn serialize_for_summary(messages: &[ChatMessage]) -> String {
     parts.join("\n\n")
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let head = clip_chars(text, max_chars);
-    if head.len() == text.len() {
-        return text.to_owned();
-    }
-    let rest = text[head.len()..].chars().count();
-    format!("{head}\n\n[... {rest} more characters truncated]")
-}
-
 /// The history message that carries a summary and the file lists.
 pub fn summary_message(summary: &str, file_ops: &FileOps) -> ChatMessage {
     ChatMessage::user_message(format!(
         "{SUMMARY_PREFIX}{summary}{}{SUMMARY_SUFFIX}",
         file_ops.render()
     ))
-}
-
-fn summary_prompt(
-    messages: &[ChatMessage],
-    previous_summary: Option<&str>,
-    focus: Option<&str>,
-) -> String {
-    let mut prompt = format!(
-        "<conversation>\n{}\n</conversation>\n\n",
-        serialize_for_summary(messages)
-    );
-    match previous_summary {
-        Some(previous) => {
-            prompt.push_str(&format!(
-                "<previous-summary>\n{previous}\n</previous-summary>\n\n"
-            ));
-            prompt.push_str(UPDATE_SUMMARIZATION_PROMPT);
-        }
-        None => prompt.push_str(SUMMARIZATION_PROMPT),
-    }
-    prompt.push_str(SUMMARY_FORMAT);
-    if let Some(focus) = focus {
-        prompt.push_str(&format!("\n\nAdditional focus: {focus}"));
-    }
-    prompt
-}
-
-/// A generated summary and the usage of the call that produced it.
-#[derive(Debug)]
-pub struct Summary {
-    pub text: String,
-    pub usage: Option<Usage>,
 }
 
 /// Ask the model to summarize `messages`, merging `previous_summary` when
@@ -354,4 +320,38 @@ pub async fn summarize(
         text: text.to_owned(),
         usage: response.usage,
     })
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let head = clip_chars(text, max_chars);
+    if head.len() == text.len() {
+        return text.to_owned();
+    }
+    let rest = text[head.len()..].chars().count();
+    format!("{head}\n\n[... {rest} more characters truncated]")
+}
+
+fn summary_prompt(
+    messages: &[ChatMessage],
+    previous_summary: Option<&str>,
+    focus: Option<&str>,
+) -> String {
+    let mut prompt = format!(
+        "<conversation>\n{}\n</conversation>\n\n",
+        serialize_for_summary(messages)
+    );
+    match previous_summary {
+        Some(previous) => {
+            prompt.push_str(&format!(
+                "<previous-summary>\n{previous}\n</previous-summary>\n\n"
+            ));
+            prompt.push_str(UPDATE_SUMMARIZATION_PROMPT);
+        }
+        None => prompt.push_str(SUMMARIZATION_PROMPT),
+    }
+    prompt.push_str(SUMMARY_FORMAT);
+    if let Some(focus) = focus {
+        prompt.push_str(&format!("\n\nAdditional focus: {focus}"));
+    }
+    prompt
 }

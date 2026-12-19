@@ -4,6 +4,12 @@
 //! bash tools to the model, and renders the session in the terminal. See
 //! README.md for the full documentation.
 
+use std::io::{self, IsTerminal};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
 use anyhow::Context;
 use chrono::Local;
 use clanker::agent::{self, AgentState, Interrupt, Slash, parse_slash_command};
@@ -18,11 +24,6 @@ use clanker::tools::{
 };
 use clanker::ui::{self, Terminal, Ui, render};
 use clap::{Parser, Subcommand};
-use std::io::{self, IsTerminal};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
@@ -31,7 +32,6 @@ use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct Args {
@@ -51,12 +51,35 @@ struct Args {
 enum Commands {
     /// Print the provider model list as JSON.
     Models,
+
     /// Print the provider /props as JSON (llama.cpp).
     Props,
+
     /// Run one agent turn on the text, then exit.
     Prompt { text: String },
+
     /// Interactive session, terminal only.
     Chat,
+}
+
+/// The session `chat` and `prompt` share: the approval mode, the web config,
+/// the agent state and the renderer, with the startup lines already printed.
+struct Session {
+    approval: ApprovalMode,
+    web: WebConfig,
+    state: Arc<Mutex<AgentState>>,
+    ui: Ui,
+}
+
+/// The session settings every turn of one process runs under: the approval
+/// mode, the session-wide allow flag, the codemode store, the web config and
+/// whether a terminal is attached to answer questions.
+struct Turn<'a> {
+    approval: ApprovalMode,
+    session: &'a Arc<AtomicBool>,
+    store: &'a CodemodeStore,
+    web: &'a WebConfig,
+    interactive: bool,
 }
 
 #[tokio::main]
@@ -304,15 +327,6 @@ async fn prompt(
     run_turn(&client, &state, ui, &turn, &mut term).await
 }
 
-/// The session `chat` and `prompt` share: the approval mode, the web config,
-/// the agent state and the renderer, with the startup lines already printed.
-struct Session {
-    approval: ApprovalMode,
-    web: WebConfig,
-    state: Arc<Mutex<AgentState>>,
-    ui: Ui,
-}
-
 async fn boot_session(
     client: &LlamaCppClient,
     configuration: &Configuration,
@@ -472,17 +486,6 @@ async fn expand_prompt_text(state: &Mutex<AgentState>, text: String, ui: &Ui) ->
             text
         }
     }
-}
-
-/// The session settings every turn of one process runs under: the approval
-/// mode, the session-wide allow flag, the codemode store, the web config and
-/// whether a terminal is attached to answer questions.
-struct Turn<'a> {
-    approval: ApprovalMode,
-    session: &'a Arc<AtomicBool>,
-    store: &'a CodemodeStore,
-    web: &'a WebConfig,
-    interactive: bool,
 }
 
 async fn run_turn(

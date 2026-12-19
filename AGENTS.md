@@ -29,6 +29,27 @@
 - Always ask before you remove functionality or code that appears intentional.
 - Do not preserve backward compatibility unless the user asks for it.
 
+## Code Organization
+
+Every `src/` file follows this layout, top to bottom:
+
+1. Module doc (`//!`): what the file owns and the non-obvious design choices.
+2. Imports, three groups separated by a blank line, each sorted alphabetically:
+   - stdlib (`std::`, `core::`),
+   - inner modules (`crate::`, `super::`, `self::`),
+   - external crates.
+3. Constants, then types (structs, enums, type aliases), then `impl` blocks.
+4. Public functions, then private functions. Public items first within each group; `pub(crate)` and `#[doc(hidden)]` items count as public.
+5. Use a `// ---...` banner comment only to separate large sections of a file (for example the tool schemas, the validation, and the dispatch in `tools.rs`).
+
+Comment and doc rules:
+
+- Every public item (struct, enum, function, constant, field that is part of the API) has a doc comment. Say what it is and any invariant a caller must know; do not restate the signature.
+- Private items get no descriptive comments. The code is the documentation.
+- Comments state why, not what: a constraint, a bug being avoided, a protocol quirk. Delete a comment that only paraphrases the code below it.
+- No comments that track history ("renamed from", "was X before") or narrate a change.
+- Load-bearing comments stay: for example, the note on `CliOptions` explaining why it has no doc comment (clap uses a flattened `Args` doc comment as the parent command's about) and why boolean flags use `Option<bool>` with `require_equals`.
+
 ## Commands
 
 - After code changes (not docs): `cargo fmt --all`, then `cargo clippy --all-targets --all-features` (full output, no tail). Fix all errors and warnings before you commit.

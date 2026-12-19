@@ -8,15 +8,21 @@
 //! its questions and the script previews its static commands); `codemode`
 //! itself is bound but refused.
 
-use std::collections::BTreeMap;
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
-
+use crate::llamacpp_client::ChatCompletionTool;
+use crate::tools::SchemaMode;
+use crate::tools::TOOL_BASH;
+use crate::tools::TOOL_CODEMODE;
+use crate::tools::TOOL_EDIT_FILE;
+use crate::tools::TOOL_GREP;
+use crate::tools::TOOL_LIST_DIR;
+use crate::tools::TOOL_READ_FILE;
+use crate::tools::TOOL_WEB_FETCH;
+use crate::tools::TOOL_WEB_SEARCH;
+use crate::tools::TOOL_WRITE_FILE;
+use crate::tools::ToolContext;
+use crate::tools::ToolOutput;
+use crate::tools::ToolPolicy;
+use crate::tools::handle_tool_call;
 use monty::FunctionCall;
 use monty::MontyRun;
 use monty::RunProgress;
@@ -38,24 +44,15 @@ use monty_types::SleepMode;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 use tokio::time::timeout;
-
-use crate::llamacpp_client::ChatCompletionTool;
-use crate::tools::SchemaMode;
-use crate::tools::TOOL_BASH;
-use crate::tools::TOOL_CODEMODE;
-use crate::tools::TOOL_EDIT_FILE;
-use crate::tools::TOOL_GREP;
-use crate::tools::TOOL_LIST_DIR;
-use crate::tools::TOOL_READ_FILE;
-use crate::tools::TOOL_WEB_FETCH;
-use crate::tools::TOOL_WEB_SEARCH;
-use crate::tools::TOOL_WRITE_FILE;
-use crate::tools::ToolContext;
-use crate::tools::ToolOutput;
-use crate::tools::ToolPolicy;
-use crate::tools::handle_tool_call;
-
 const SCRIPT_NAME: &str = "codemode.py";
 
 /// The name the script reads the tool list under.
@@ -65,38 +62,172 @@ const ALL_TOOLS_NAME: &str = "ALL_TOOLS";
 /// in-process, so this module counts and aborts past it.
 const MAX_SUSPENSIONS: usize = 200;
 
-/// The most characters of output the model sees inline; past it the full
-/// output spills to a temp file. Small on purpose: the inline text enters the
-/// chat history, so a cap near the context window would overflow the next
-/// request (a single tool result must stay a small fraction of the window).
+/// The inline output cap. Small on purpose: the inline text enters the chat
+/// history, so a cap near the context window would overflow the next request.
 const MAX_OUTPUT_CHARS: usize = 40 * 1024;
 
-/// The wall-clock backstop around the whole run, host calls included.
 const CODEMODE_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Monty execution limits: feed time, turn time, and the soft memory ceiling.
 const MAX_FEED_DURATION: Duration = Duration::from_secs(60);
+
 const MAX_TURN_DURATION: Duration = Duration::from_secs(30);
+
 const MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 
 /// The most nesting the sandbox-to-JSON converter walks; also the cycle guard.
 const MAX_JSON_DEPTH: usize = 64;
 
-/// The most tool calls the failure summary lists by name.
 const MAX_SUMMARY_CALLS: usize = 20;
 
-/// The refusal for a nested `bash` call in a read-only session.
 const NO_BASH_READ_ONLY: &str =
     "bash is not available inside a codemode script or in a read-only session.";
 
-/// The refusal for a nested `codemode` call.
 const NO_NESTED_CODEMODE: &str =
     "codemode cannot call itself from inside a script. Write one script that does the work.";
 
+/// The name the script writes and reads the session store under.
+const STORE_NAME: &str = "store";
+
+const LOAD_NAME: &str = "load";
+
+/// The most characters of JSON one stored value carries (Pi's cap).
+const MAX_STORE_VALUE_CHARS: usize = 256 * 1024;
+
+/// The most characters of JSON the whole store carries (Pi's cap).
+const MAX_STORE_TOTAL_CHARS: usize = 1024 * 1024;
+
+/// The advice the cap errors carry: the store is for small state.
+const STORE_CAP_ADVICE: &str = "store() is for small state such as IDs or summaries. Keep large data \n\
+     in variables, or write it to a file with a tool.";
+
+/// What a bound host function does when the script calls it.
+enum HostTarget {
+    Tool(&'static str),
+
+    Refuse(&'static str),
+
+    Store,
+
+    Load,
+}
+
+/// The JSON key-value store codemode scripts share across calls of one
+/// session. In-memory for the session lifetime: not part of the chat history,
+/// so it survives compaction.
+///
+/// Writes are transactional: `run` applies them only when the script
+/// completes. `Clone` shares the same entries.
+#[derive(Debug, Clone, Default)]
+pub struct CodemodeStore {
+    entries: Arc<std::sync::Mutex<BTreeMap<String, Value>>>,
+}
+
+/// One pending nested call: a settled value, or the error text to raise.
+struct PendingCall {
+    output: Option<ToolOutput>,
+    error: Option<String>,
+}
+
+struct HostFn {
+    name: &'static str,
+    params: &'static [&'static str],
+    target: HostTarget,
+}
+
+/// The session context a nested call needs from the dispatch.
+struct Dispatch<'a> {
+    policy: ToolPolicy,
+    mode: SchemaMode,
+    root_dir: &'a Path,
+    ctx: &'a ToolContext<'a>,
+}
+
+/// The state one run carries between suspensions.
+struct RunState {
+    /// One entry per dispatched nested call, for the failure summary.
+    calls: Vec<String>,
+
+    /// Calls answered with `resume_pending`, keyed by `call_id`.
+    pending: HashMap<u32, PendingCall>,
+
+    suspensions: usize,
+
+    streams: CollectedStreams,
+
+    /// The `store()` writes of this script, `None` deleting. Applied to the
+    /// session store only when the script completes; a failed script's writes
+    /// die with the run.
+    writes: BTreeMap<String, Option<Value>>,
+}
+
+/// The limits of one run; `Default` is what production uses.
+pub struct RunLimits {
+    /// Monty execution time per feed, summed across turns.
+    pub max_feed_duration: Duration,
+
+    /// Monty execution time between host round trips.
+    pub max_turn_duration: Duration,
+
+    /// The soft memory ceiling; past it the sandbox raises `MemoryError`.
+    pub max_memory_bytes: usize,
+
+    /// The most suspensions one run services.
+    pub max_suspensions: usize,
+
+    /// The wall-clock backstop around the whole run.
+    pub wall_clock: Duration,
+}
+
+impl CodemodeStore {
+    fn get(&self, key: &str) -> Option<Value> {
+        self.locked().get(key).cloned()
+    }
+
+    fn apply(&self, writes: &BTreeMap<String, Option<Value>>) {
+        apply_writes(&mut self.locked(), writes.iter());
+    }
+
+    /// The committed entries, for the session dump.
+    pub fn snapshot(&self) -> BTreeMap<String, Value> {
+        self.locked().clone()
+    }
+
+    fn locked(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Value>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl RunState {
+    fn writer(&mut self) -> PrintWriter<'_> {
+        PrintWriter::collect_streams(&mut self.streams)
+    }
+
+    fn printed(&self) -> String {
+        self.streams
+            .entries()
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect()
+    }
+}
+
+impl Default for RunLimits {
+    fn default() -> Self {
+        Self {
+            max_feed_duration: MAX_FEED_DURATION,
+            max_turn_duration: MAX_TURN_DURATION,
+            max_memory_bytes: MAX_MEMORY_BYTES,
+            max_suspensions: MAX_SUSPENSIONS,
+            wall_clock: CODEMODE_TIMEOUT,
+        }
+    }
+}
+
 /// The static `bash("...")` commands of a script, in source order. A scan of
-/// the source, not a Python parse: commands built at runtime are simply not
-/// previewed, and the approval gate still checks them at dispatch. The
-/// preview is UX; the gate is enforcement.
+/// the source, not a Python parse: the preview is UX, the approval gate at
+/// dispatch is the enforcement.
 pub fn preview_bash_commands(script: &str) -> Vec<String> {
     let mut commands = Vec::new();
     let mut rest = script;
@@ -109,8 +240,6 @@ pub fn preview_bash_commands(script: &str) -> Vec<String> {
         if quote != '"' && quote != '\'' {
             continue;
         }
-        // The literal runs to the matching unescaped quote; anything else
-        // (a variable, an f-string) is not a static command.
         let mut body = String::new();
         let mut iter = rest.char_indices();
         iter.next();
@@ -130,96 +259,113 @@ pub fn preview_bash_commands(script: &str) -> Vec<String> {
             }
         }
         if closed {
-            // The escapes stay as written: the preview shows the command the
-            // model wrote, not its unescaped form.
             commands.push(body);
         }
     }
     commands
 }
 
-/// What a bound host function does when the script calls it.
-enum HostTarget {
-    /// Dispatch to this tool through `handle_tool_call`.
-    Tool(&'static str),
-    /// Refuse with this message, without dispatching.
-    Refuse(&'static str),
-    /// `store(key, value)` of the session store: a write, committed only
-    /// when the script succeeds.
-    Store,
-    /// `load(key)` of the session store: a read, pending writes included.
-    Load,
-}
+/// Run one script in the sandbox and shape the result for the model.
+pub async fn run(
+    script: &str,
+    policy: ToolPolicy,
+    mode: SchemaMode,
+    root_dir: &Path,
+    ctx: &ToolContext<'_>,
+    limits: &RunLimits,
+) -> Result<ToolOutput, String> {
+    let functions = host_functions(policy);
+    let input_names: Vec<String> = functions
+        .iter()
+        .map(|function| function.name.to_owned())
+        .chain([ALL_TOOLS_NAME.to_owned()])
+        .collect();
+    // `store` and `load` bind as plain functions: the script calls them
+    // without `await`.
+    let inputs: Vec<MontyObject> = functions
+        .iter()
+        .map(|function| match function.target {
+            HostTarget::Store | HostTarget::Load => MontyObject::function(function.name, None),
+            _ => MontyObject::async_function(function.name, None),
+        })
+        .chain([all_tools(policy)])
+        .collect();
 
-/// The name the script writes and reads the session store under.
-const STORE_NAME: &str = "store";
-const LOAD_NAME: &str = "load";
+    let runner = MontyRun::new(
+        script.to_owned(),
+        SCRIPT_NAME,
+        input_names,
+        CompileOptions::default(),
+    )
+    .map_err(|err| format!("Script failed\n{err}"))?;
+    let runner = runner.with_os_policy(OsPolicy {
+        sleep: SleepMode::Zero,
+        ..OsPolicy::default()
+    });
 
-/// The most characters of JSON one stored value carries (Pi's cap).
-const MAX_STORE_VALUE_CHARS: usize = 256 * 1024;
+    let resource_limits = ResourceLimits {
+        max_feed_duration: Some(limits.max_feed_duration),
+        max_turn_duration: Some(limits.max_turn_duration),
+        max_memory: Some(limits.max_memory_bytes),
+        ..ResourceLimits::default()
+    };
+    let mut state = RunState {
+        calls: Vec::new(),
+        pending: HashMap::new(),
+        suspensions: 0,
+        streams: CollectedStreams::default(),
+        writes: BTreeMap::new(),
+    };
+    let started = Instant::now();
+    let progress = runner
+        .start(
+            inputs,
+            ResourceTracker::new(resource_limits),
+            state.writer(),
+        )
+        .map_err(|err| shape_failure(err, &state))?;
 
-/// The most characters of JSON the whole store carries (Pi's cap).
-const MAX_STORE_TOTAL_CHARS: usize = 1024 * 1024;
+    let outcome = match timeout(
+        limits.wall_clock,
+        drive(
+            progress,
+            &functions,
+            &Dispatch {
+                policy,
+                mode,
+                root_dir,
+                ctx,
+            },
+            limits,
+            &mut state,
+        ),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            return Err(format!(
+                "Script failed\ncodemode script exceeded the {} second wall-clock limit and \
+                 was stopped. Split the work into smaller scripts.",
+                limits.wall_clock.as_secs()
+            ));
+        }
+    };
 
-/// The advice the cap errors carry: the store is for small state.
-const STORE_CAP_ADVICE: &str = "store() is for small state such as IDs or summaries. Keep large data \n\
-     in variables, or write it to a file with a tool.";
-
-/// The JSON key-value store codemode scripts share across calls of one
-/// session. In-memory for the session lifetime, like `ApprovalGate`: not
-/// part of the chat history, so it survives compaction; `/dump` records a
-/// snapshot for debugging.
-///
-/// Writes are transactional: `run` applies them only when the script
-/// completes. The mutex is short-lived — no lock is held across an await —
-/// and a poisoned lock recovers its data, which is still a consistent store.
-/// `Clone` shares the same entries: a session creates one store and hands
-/// clones to its turns, the way the gate shares its `AllowSession` flag.
-#[derive(Debug, Clone, Default)]
-pub struct CodemodeStore {
-    entries: Arc<std::sync::Mutex<BTreeMap<String, Value>>>,
-}
-
-impl CodemodeStore {
-    /// The committed value of `key`, if any.
-    fn get(&self, key: &str) -> Option<Value> {
-        self.locked().get(key).cloned()
+    match outcome {
+        Ok(value) => {
+            ctx.store.apply(&state.writes);
+            Ok(ToolOutput {
+                text: shape_success(&value, &state, started.elapsed()),
+                data: None,
+            })
+        }
+        Err(err) => Err(shape_failure(err, &state)),
     }
-
-    /// Apply committed writes: `Some(value)` stores, `None` deletes.
-    fn apply(&self, writes: &BTreeMap<String, Option<Value>>) {
-        apply_writes(&mut self.locked(), writes.iter());
-    }
-
-    /// The committed entries, for the session dump.
-    pub fn snapshot(&self) -> BTreeMap<String, Value> {
-        self.locked().clone()
-    }
-
-    fn locked(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Value>> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-}
-
-/// One pending nested call: a settled value, or the error text to raise.
-struct PendingCall {
-    output: Option<ToolOutput>,
-    error: Option<String>,
-}
-
-/// One host function bound into the script, with its parameter names.
-struct HostFn {
-    name: &'static str,
-    params: &'static [&'static str],
-    target: HostTarget,
 }
 
 /// Every tool, plus `bash` and `codemode`, which are refused so a script
-/// naming them gets a message instead of a `NameError`. Tools are bound under
-/// every policy; the refusals of the ones a profile gates come from
-/// `handle_tool_call`.
+/// naming them gets a message instead of a `NameError`.
 fn host_functions(policy: ToolPolicy) -> Vec<HostFn> {
     vec![
         HostFn {
@@ -305,173 +451,6 @@ fn all_tools(policy: ToolPolicy) -> MontyObject {
     MontyObject::list(tools)
 }
 
-/// The session context a nested call needs from the dispatch.
-struct Dispatch<'a> {
-    policy: ToolPolicy,
-    mode: SchemaMode,
-    root_dir: &'a Path,
-    ctx: &'a ToolContext<'a>,
-}
-
-/// The state one run carries between suspensions.
-struct RunState {
-    /// One entry per dispatched nested call, for the failure summary.
-    calls: Vec<String>,
-    /// Calls answered with `resume_pending`, keyed by `call_id`. An entry
-    /// with `data: None` and no shape is the error text: the settle path
-    /// raises it as a catchable exception.
-    pending: HashMap<u32, PendingCall>,
-    /// Suspensions serviced so far, against `RunLimits::max_suspensions`.
-    suspensions: usize,
-    /// Everything the script printed.
-    streams: CollectedStreams,
-    /// The `store()` writes of this script, `None` deleting. Applied to the
-    /// session store only when the script completes; a failed script's
-    /// writes die with the run.
-    writes: BTreeMap<String, Option<Value>>,
-}
-
-impl RunState {
-    fn writer(&mut self) -> PrintWriter<'_> {
-        PrintWriter::collect_streams(&mut self.streams)
-    }
-
-    /// Everything printed so far, in order.
-    fn printed(&self) -> String {
-        self.streams
-            .entries()
-            .iter()
-            .map(|(_, text)| text.as_str())
-            .collect()
-    }
-}
-
-/// The limits of one run; `Default` is what production uses. The integration
-/// tests lower the durations so the limit paths run fast.
-pub struct RunLimits {
-    /// Monty execution time per feed, summed across turns.
-    pub max_feed_duration: Duration,
-    /// Monty execution time between host round trips.
-    pub max_turn_duration: Duration,
-    /// The soft memory ceiling; past it the sandbox raises `MemoryError`.
-    pub max_memory_bytes: usize,
-    /// The most suspensions one run services.
-    pub max_suspensions: usize,
-    /// The wall-clock backstop around the whole run.
-    pub wall_clock: Duration,
-}
-
-impl Default for RunLimits {
-    fn default() -> Self {
-        Self {
-            max_feed_duration: MAX_FEED_DURATION,
-            max_turn_duration: MAX_TURN_DURATION,
-            max_memory_bytes: MAX_MEMORY_BYTES,
-            max_suspensions: MAX_SUSPENSIONS,
-            wall_clock: CODEMODE_TIMEOUT,
-        }
-    }
-}
-
-/// Run one script in the sandbox and shape the result for the model.
-pub async fn run(
-    script: &str,
-    policy: ToolPolicy,
-    mode: SchemaMode,
-    root_dir: &Path,
-    ctx: &ToolContext<'_>,
-    limits: &RunLimits,
-) -> Result<ToolOutput, String> {
-    let functions = host_functions(policy);
-    let input_names: Vec<String> = functions
-        .iter()
-        .map(|function| function.name.to_owned())
-        .chain([ALL_TOOLS_NAME.to_owned()])
-        .collect();
-    // `store` and `load` bind as plain functions (the script calls them
-    // without `await`); everything else is async so `asyncio.gather` works.
-    let inputs: Vec<MontyObject> = functions
-        .iter()
-        .map(|function| match function.target {
-            HostTarget::Store | HostTarget::Load => MontyObject::function(function.name, None),
-            _ => MontyObject::async_function(function.name, None),
-        })
-        .chain([all_tools(policy)])
-        .collect();
-
-    let runner = MontyRun::new(
-        script.to_owned(),
-        SCRIPT_NAME,
-        input_names,
-        CompileOptions::default(),
-    )
-    .map_err(|err| format!("Script failed\n{err}"))?;
-    let runner = runner.with_os_policy(OsPolicy {
-        sleep: SleepMode::Zero,
-        ..OsPolicy::default()
-    });
-
-    let resource_limits = ResourceLimits {
-        max_feed_duration: Some(limits.max_feed_duration),
-        max_turn_duration: Some(limits.max_turn_duration),
-        max_memory: Some(limits.max_memory_bytes),
-        ..ResourceLimits::default()
-    };
-    let mut state = RunState {
-        calls: Vec::new(),
-        pending: HashMap::new(),
-        suspensions: 0,
-        streams: CollectedStreams::default(),
-        writes: BTreeMap::new(),
-    };
-    let started = Instant::now();
-    let progress = runner
-        .start(
-            inputs,
-            ResourceTracker::new(resource_limits),
-            state.writer(),
-        )
-        .map_err(|err| shape_failure(err, &state))?;
-
-    let outcome = match timeout(
-        limits.wall_clock,
-        drive(
-            progress,
-            &functions,
-            &Dispatch {
-                policy,
-                mode,
-                root_dir,
-                ctx,
-            },
-            limits,
-            &mut state,
-        ),
-    )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(_) => {
-            return Err(format!(
-                "Script failed\ncodemode script exceeded the {} second wall-clock limit and \
-                 was stopped. Split the work into smaller scripts.",
-                limits.wall_clock.as_secs()
-            ));
-        }
-    };
-
-    match outcome {
-        Ok(value) => {
-            ctx.store.apply(&state.writes);
-            Ok(ToolOutput {
-                text: shape_success(&value, &state, started.elapsed()),
-                data: None,
-            })
-        }
-        Err(err) => Err(shape_failure(err, &state)),
-    }
-}
-
 /// Answer every suspension until the script completes.
 async fn drive(
     mut progress: RunProgress,
@@ -481,8 +460,6 @@ async fn drive(
     state: &mut RunState,
 ) -> Result<MontyObject, MontyException> {
     loop {
-        // One suspension against the cap: past it the run aborts with the cap
-        // exception.
         macro_rules! count_suspension {
             ($suspension:expr) => {{
                 state.suspensions += 1;
@@ -501,7 +478,7 @@ async fn drive(
             RunProgress::OsCall(os) => {
                 count_suspension!(os);
                 // Imports get `ModuleNotFoundError` from `NotFound`; every
-                // other OS call gets a refusal. The sandbox has no filesystem,
+                // other OS call gets a refusal: the sandbox has no filesystem,
                 // network or imports beyond its own modules.
                 let result = match os.function_call {
                     OsFunctionCall::Import(_) | OsFunctionCall::ImportStubs(_) => {
@@ -531,7 +508,6 @@ async fn drive(
             }
             RunProgress::ResolveFutures(waiting) => {
                 count_suspension!(waiting);
-                // v1 settles the recorded calls sequentially in arrival order.
                 let results: Vec<(u32, ExtFunctionResult)> = waiting
                     .pending_call_ids()
                     .iter()
@@ -620,9 +596,8 @@ async fn drive_function_call(
 }
 
 /// `store(key, value)`: record the write (or the delete, for `None`) in the
-/// run's pending writes; `run` commits them only on success. Settles with
-/// `None`, synchronously: the call has no `await`, so it settles with
-/// `resume`, not the eager/pending split of [`answer`].
+/// run's pending writes; `run` commits them only on success. Settles
+/// synchronously with `None`.
 fn drive_store(
     call: FunctionCall,
     function: &HostFn,
@@ -755,8 +730,7 @@ fn drive_load(
     call.resume(ExtFunctionResult::Return(result), state.writer())
 }
 
-/// Apply writes to a prospective store: `Some(value)` stores, `None`
-/// deletes. Used by the cap checks; the commit reuses it on the real store.
+/// Apply writes to a store: `Some(value)` stores, `None` deletes.
 fn apply_writes<'a>(
     entries: &mut BTreeMap<String, Value>,
     writes: impl Iterator<Item = (&'a String, &'a Option<Value>)>,
@@ -838,8 +812,8 @@ fn cap_exception(limits: &RunLimits) -> MontyException {
     )
 }
 
-/// The exception an abort ended the run with. An uncatchable raise cannot
-/// produce progress; the `Ok` arm keeps the function total.
+/// The exception an abort ended the run with. The `Ok` arm keeps the
+/// function total: an uncatchable raise cannot produce progress.
 fn abort(outcome: Result<RunProgress, MontyException>, exc: &MontyException) -> MontyException {
     match outcome {
         Err(err) => err,
@@ -1040,7 +1014,6 @@ fn edit_file_args(mut args: Value) -> Result<Value, String> {
 fn shape_success(value: &MontyObject, state: &RunState, elapsed: Duration) -> String {
     let reference = value.as_ref();
     let mut output = match reference.as_str() {
-        // A final string reads as its text, not its repr.
         Some(text) => text.to_owned(),
         None if reference.type_name() == "NoneType" => String::new(),
         None => format!("{value}"),

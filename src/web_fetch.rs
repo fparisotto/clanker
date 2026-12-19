@@ -7,15 +7,14 @@
 
 use std::time::Duration;
 
+use crate::ssrf;
+use crate::tools::{WebConfig, clip_chars};
+
 use futures_util::StreamExt;
 use reqwest::Url;
 use reqwest::redirect::Policy;
 use serde_json::Value;
 use serde_json::json;
-
-use crate::ssrf;
-use crate::tools::{WebConfig, clip_chars};
-
 /// The cleaned page below this many characters is thin: a configured
 /// Crawl4AI retries it before the result is returned.
 pub const MIN_USEFUL_CONTENT: usize = 500;
@@ -36,21 +35,23 @@ const MAX_REDIRECTS: usize = 5;
 pub struct FetchResult {
     /// The final URL, after redirects.
     pub url: String,
+
     /// The article title, empty when the content type carries none.
     pub title: String,
+
     /// The markdown of an HTML page, or the raw text of a pass-through type.
     pub content: String,
 }
 
-/// The durations and caps of one fetch. `Default` is what production uses;
-/// the integration tests lower the timeout and the cap so the limit paths run
-/// fast, the way `codemode::RunLimits` does.
+/// The durations and caps of one fetch. `Default` is what production uses.
 #[derive(Debug, Clone)]
 pub struct Limits {
     /// The wall-clock timeout of one hop.
     pub timeout: Duration,
+
     /// The decompressed body cap of one response.
     pub body_cap: usize,
+
     /// The timeout of the Crawl4AI fallback call.
     pub crawl4ai_timeout: Duration,
 }
@@ -66,16 +67,8 @@ impl Default for Limits {
 }
 
 /// Fetch `url` through the guard, clean it, and retry through Crawl4AI when
-/// the cleaned page is thin and one is configured.
-///
-/// Internal first: one GET plus local cleaning, and most pages are static
-/// HTML it handles; Crawl4AI is a headless-browser service, heavier and
-/// another service to keep up. The thin gate catches the pages that need a
-/// browser: JS-rendered shells clean down to almost nothing. A failed
-/// fallback keeps the internal result, so configuring Crawl4AI cannot make
-/// the tool less reliable than the internal path alone. The gate measures
-/// volume, not quality, and a hard internal failure is returned as-is: only
-/// a thin success retries.
+/// the cleaned page is thin and one is configured. A failed fallback keeps
+/// the internal result; only a thin success retries.
 pub async fn fetch_page(
     config: &WebConfig,
     url: &Url,
@@ -96,8 +89,7 @@ pub async fn fetch_page(
 
 /// The guarded GET: every hop resolves and range-checks its URL, pins the
 /// connection to the validated addresses, and re-enters the loop on a
-/// redirect. A public URL that 302s to `127.0.0.1` is the classic bypass;
-/// the re-validation is what stops it.
+/// redirect. A public URL that 302s to `127.0.0.1` is the bypass this stops.
 async fn fetch_internal(
     config: &WebConfig,
     start: &Url,
@@ -116,9 +108,7 @@ async fn fetch_internal(
             .user_agent(USER_AGENT)
             .timeout(limits.timeout);
         // DNS pinning: connect to the exact validated addresses. An IP-literal
-        // host needs no pin: there is no name to re-resolve. No addresses means
-        // a proxy intercepts the URL: the client connects to the proxy, so the
-        // target has no connection here to pin.
+        // host needs no pin; no addresses means a proxy intercepts the URL.
         if !addrs.is_empty() && host.parse::<std::net::IpAddr>().is_err() {
             builder = builder.resolve_to_addrs(&host, &addrs);
         }
@@ -196,8 +186,8 @@ fn is_text_like(content_type: &str) -> bool {
         || content_type == "application/xml"
 }
 
-/// Read the body up to `cap` bytes; a larger one is an error, not a truncation:
-/// a half-read document cleans into a half-truth.
+/// Read the body up to `cap` bytes; a larger one is an error, not a
+/// truncation: a half-read document cleans into a half-truth.
 async fn read_capped(
     response: reqwest::Response,
     cap: usize,
@@ -256,15 +246,11 @@ fn redirect_target(response: &reqwest::Response) -> Option<String> {
 // title comes from the first `# ` heading. The token never appears in error
 // text: a parser message can echo the body.
 // ---------------------------------------------------------------------------
-
-/// The most redirect hops the `/md` call follows; only same-origin ones, and
-/// the POST is replayed across them for the reverse proxies that answer 301.
+/// The most redirect hops the `/md` call follows; only same-origin ones.
 const CRAWL4AI_MAX_REDIRECTS: usize = 5;
 
 /// Fetch `target` through the configured Crawl4AI instance and return its
-/// markdown. Both URLs pass the SSRF guard: the target like any fetched URL,
-/// the configured host only when loopback is allowed (the self-hosted
-/// provider case).
+/// markdown. Both URLs pass the SSRF guard.
 pub async fn crawl4ai_fetch(
     config: &WebConfig,
     base: &Url,
@@ -336,8 +322,7 @@ pub async fn crawl4ai_fetch(
 }
 
 /// The envelope check: `success === true` and a `markdown` string. The title
-/// is the first `# ` heading of the markdown, the only source the flat
-/// response shape has.
+/// is the first `# ` heading of the markdown.
 fn parse_envelope(config: &WebConfig, target: &Url, text: &str) -> Result<FetchResult, String> {
     let value: Value = serde_json::from_str(text)
         .map_err(|err| redact(config, &format!("Crawl4AI response is not JSON: {err}")))?;
@@ -372,8 +357,7 @@ fn parse_envelope(config: &WebConfig, target: &Url, text: &str) -> Result<FetchR
     })
 }
 
-/// The head of a response body for an error message: enough to debug with,
-/// short enough that a huge body does not drown the model.
+/// The head of a response body for an error message.
 fn snippet(text: &str) -> String {
     let trimmed = text.trim();
     let head = clip_chars(trimmed, 200);
@@ -397,8 +381,7 @@ fn origin_of(url: &Url) -> String {
     )
 }
 
-/// Remove the token from an error text: a parser message can echo the body,
-/// and the token must not reach the model or the transcript.
+/// Remove the token from an error text: a parser message can echo the body.
 fn redact(config: &WebConfig, text: &str) -> String {
     match &config.crawl4ai_token {
         Some(token) if !token.is_empty() => text.replace(token, "[redacted]"),

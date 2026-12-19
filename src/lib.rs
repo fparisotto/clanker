@@ -9,15 +9,27 @@
 //! drive the client against the fake server in `tests/common`.
 
 pub mod agent;
+
 pub mod cli;
+
 pub mod codemode;
+
 pub mod compaction;
+
 pub mod config;
+
 pub mod editor;
+
 pub mod llamacpp_client;
+
 pub mod skills;
+
 pub mod ssrf;
+
 pub mod tools;
+
 pub mod ui;
+
 pub mod web_fetch;
+
 pub mod web_search;

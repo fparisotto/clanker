@@ -5,16 +5,20 @@
 //! performs no I/O and knows nothing about terminals, so every key behaviour —
 //! escape sequences, bracketed paste, history navigation — is testable without
 //! a tty.
+const PASTE_END: &[u8] = b"\x1b[201~";
 
 /// What one batch of bytes produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// The buffer or the cursor changed: repaint the prompt.
     Changed,
+
     /// Enter on the buffer: the input is complete, whitespace included.
     Submitted(String),
+
     /// Ctrl-C: the buffer was discarded.
     Cancelled,
+
     /// Ctrl-D on an empty buffer: end of input.
     Eof,
 }
@@ -24,15 +28,16 @@ pub enum Event {
 enum State {
     #[default]
     Text,
+
     /// One `ESC` byte read, the next byte decides.
     Esc,
+
     /// A CSI sequence, collecting its parameter bytes.
     Csi(Vec<u8>),
+
     /// Inside a bracketed paste, until the `\x1b[201~` end marker.
     Paste,
 }
-
-const PASTE_END: &[u8] = b"\x1b[201~";
 
 /// The line editor of one chat prompt. History lives here and in memory only:
 /// it is gone when the session ends.
@@ -41,19 +46,24 @@ pub struct LineEditor {
     buffer: Vec<char>,
     cursor: usize,
     history: Vec<String>,
+
     /// `None` while typing the new entry, `Some(i)` while browsing
     /// `history[i]`.
     browse: Option<usize>,
+
     /// The new entry, kept while browsing history.
     draft: String,
     state: State,
+
     /// Bytes of an incomplete UTF-8 character.
     pending: Vec<u8>,
+
     /// Bytes of an unfinished bracketed paste.
     paste: Vec<u8>,
 }
 
 impl LineEditor {
+    /// An editor with an empty buffer and no history.
     pub fn new() -> Self {
         Self::default()
     }
