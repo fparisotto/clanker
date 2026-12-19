@@ -7,6 +7,15 @@ use pretty_assertions::assert_eq;
 struct Cli {
     #[command(flatten)]
     options: CliOptions,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    Chat,
+    Models,
 }
 
 #[test]
@@ -18,4 +27,21 @@ fn test_profile_flag() {
     // No flag, no env: the built-in default is applied at resolve, not here.
     let cli = Cli::try_parse_from(["clanker"]).expect("parse");
     assert_eq!(cli.options.profile, None);
+}
+
+#[test]
+fn test_bool_flags_are_presence_aware() {
+    // A bare flag before a subcommand is `true` and does not swallow the
+    // subcommand as its value.
+    let cli = Cli::try_parse_from(["clanker", "--allow-local-fetch", "chat"]).expect("parse");
+    assert_eq!(cli.options.allow_local_fetch, Some(true));
+    assert!(matches!(cli.command, Some(Command::Chat)));
+    // The explicit value still parses.
+    let cli = Cli::try_parse_from(["clanker", "--yolo=false", "models"]).expect("parse");
+    assert_eq!(cli.options.yolo, Some(false));
+    assert!(matches!(cli.command, Some(Command::Models)));
+    // Absent stays absent, so the config file can fill it.
+    let cli = Cli::try_parse_from(["clanker", "chat"]).expect("parse");
+    assert_eq!(cli.options.allow_local_fetch, None);
+    assert_eq!(cli.options.yolo, None);
 }

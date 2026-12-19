@@ -67,7 +67,7 @@ fn test_bool_flag_presence() {
     let absent = cli(&["clanker"]);
     assert_eq!(absent.yolo, None);
     // An explicit value is read, and an explicit false beats the file.
-    let explicit = cli(&["clanker", "--yolo", "false"]);
+    let explicit = cli(&["clanker", "--yolo=false"]);
     let file: Overrides = toml::from_str("yolo = true").expect("parse");
     let configuration = explicit.merge(file).resolve().expect("resolve");
     assert!(!configuration.yolo);

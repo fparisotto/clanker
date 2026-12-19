@@ -14,11 +14,12 @@ use std::path::PathBuf;
 // variable was given, so `crate::config` can layer the config file under it.
 // The built-in defaults live in `Overrides::resolve`, not here.
 //
-// A boolean flag is `Option<bool>` with `num_args = 0..=1` and a missing
-// value of `true`: `SetTrue` cannot express absence (it carries an implicit
-// `false` default), while this shape gives `None` when absent, `Some(true)`
-// for a bare `--flag`, and the parsed value for `--flag=false` or the env
-// variable.
+// A boolean flag is `Option<bool>` with `num_args = 0..=1`, a missing value
+// of `true`, and `require_equals`: `SetTrue` cannot express absence (it
+// carries an implicit `false` default), while this shape gives `None` when
+// absent, `Some(true)` for a bare `--flag`, and the parsed value for
+// `--flag=false` or the env variable. Without `require_equals`, a bare
+// `--flag` before a subcommand would swallow the subcommand as its value.
 #[derive(Debug, clap::Args, Clone)]
 pub struct CliOptions {
     /// Base URL of the OpenAI-compatible inference server.
@@ -43,7 +44,8 @@ pub struct CliOptions {
         long,
         action = clap::ArgAction::Set,
         num_args = 0..=1,
-        default_missing_value = "true"
+        default_missing_value = "true",
+        require_equals = true
     )]
     pub show_reasoning: Option<bool>,
 
@@ -52,7 +54,8 @@ pub struct CliOptions {
         long,
         action = clap::ArgAction::Set,
         num_args = 0..=1,
-        default_missing_value = "true"
+        default_missing_value = "true",
+        require_equals = true
     )]
     pub show_summary: Option<bool>,
 
@@ -73,7 +76,8 @@ pub struct CliOptions {
         long,
         action = clap::ArgAction::Set,
         num_args = 0..=1,
-        default_missing_value = "true"
+        default_missing_value = "true",
+        require_equals = true
     )]
     pub no_auto_compact: Option<bool>,
 
@@ -89,6 +93,7 @@ pub struct CliOptions {
         action = clap::ArgAction::Set,
         num_args = 0..=1,
         default_missing_value = "true",
+        require_equals = true,
         env = "CLANKER_TOOL_STRICT"
     )]
     pub tool_strict: Option<bool>,
@@ -100,6 +105,7 @@ pub struct CliOptions {
         action = clap::ArgAction::Set,
         num_args = 0..=1,
         default_missing_value = "true",
+        require_equals = true,
         env = "CLANKER_YOLO"
     )]
     pub yolo: Option<bool>,
@@ -116,6 +122,7 @@ pub struct CliOptions {
         action = clap::ArgAction::Set,
         num_args = 0..=1,
         default_missing_value = "true",
+        require_equals = true,
         env = "CLANKER_NO_SKILLS"
     )]
     pub no_skills: Option<bool>,
@@ -144,6 +151,7 @@ pub struct CliOptions {
         action = clap::ArgAction::Set,
         num_args = 0..=1,
         default_missing_value = "true",
+        require_equals = true,
         env = "CLANKER_ALLOW_LOCAL_FETCH"
     )]
     pub allow_local_fetch: Option<bool>,
