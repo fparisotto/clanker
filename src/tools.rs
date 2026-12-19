@@ -300,6 +300,9 @@ pub enum Decision {
     Allow,
     /// Run this command, and stop asking for the rest of the session.
     AllowSession,
+    /// Run this command, and clear the session's web-taint flag: the user has
+    /// seen the provenance and vouches for what follows.
+    AllowUntaint,
     /// Do not run it.
     Block,
 }
@@ -326,7 +329,7 @@ impl Taint {
         self.0.store(true, Ordering::Relaxed);
     }
 
-    /// Clear the flag: the `/untaint` command.
+    /// Clear the flag: the `/untaint` command, and an `AllowUntaint` answer.
     pub fn clear(&self) {
         self.0.store(false, Ordering::Relaxed);
     }
@@ -397,14 +400,16 @@ impl ApprovalGate {
     /// Ask the user about `command` and wait for the answer. Yolo, a command
     /// covered by an earlier `AllowSession` answer, and a gate without a
     /// terminal answer `Allow` without a request; a request nobody answers
-    /// answers `Block`. A tainted session asks regardless of the mode, and a
-    /// tainted `AllowSession` downgrades to `Allow`: a session-wide allow of
-    /// one command is not a statement about untrusted content. Concurrent
-    /// askers queue on `ask_lock`: one question on screen at a time.
-    pub async fn check(&self, command: &str, tainted: bool) -> Decision {
+    /// answers `Block`. A tainted session asks regardless of the mode, a
+    /// tainted `AllowSession` downgrades to `Allow` (a session-wide allow of
+    /// one command is not a statement about untrusted content), and an
+    /// `AllowUntaint` answer clears the taint flag. Concurrent askers queue on
+    /// `ask_lock`: one question on screen at a time.
+    pub async fn check(&self, command: &str, taint: &Taint) -> Decision {
         let Some(events) = &self.events else {
             return Decision::Allow;
         };
+        let tainted = taint.tainted();
         if !tainted && (self.mode == ApprovalMode::Yolo || self.session.load(Ordering::Relaxed)) {
             return Decision::Allow;
         }
@@ -428,6 +433,10 @@ impl ApprovalGate {
                 Decision::Allow
             }
             Ok(Decision::AllowSession) => Decision::Allow,
+            Ok(Decision::AllowUntaint) => {
+                taint.clear();
+                Decision::AllowUntaint
+            }
             Ok(decision) => decision,
             Err(_) => Decision::Block,
         }
@@ -570,7 +579,7 @@ pub async fn handle_tool_call(
         }
         TOOL_BASH => {
             let args: BashArgs = parse_args(name, args)?;
-            if ctx.gate.check(&args.command, ctx.taint.tainted()).await == Decision::Block {
+            if ctx.gate.check(&args.command, ctx.taint).await == Decision::Block {
                 return Err(BLOCKED.to_owned());
             }
             bash_output(&args).await

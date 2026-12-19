@@ -272,11 +272,18 @@ fn test_approval_lines() {
         ),
         "◆ bash · cargo test --all\n  requested after web content was fetched; the command may originate from fetched content"
     );
-    assert_eq!(ui.approval_choices(true), "  allow once [a] · block [b]");
+    assert_eq!(
+        ui.approval_choices(true),
+        "  allow once [a] · allow and untaint [t] · block [b]"
+    );
     assert_eq!(ui.approval_decision(Decision::Allow), "  └ allowed");
     assert_eq!(
         ui.approval_decision(Decision::AllowSession),
         "  └ allowed, every command this session"
+    );
+    assert_eq!(
+        ui.approval_decision(Decision::AllowUntaint),
+        "  └ allowed, web taint cleared"
     );
     assert_eq!(ui.approval_decision(Decision::Block), "  └ blocked");
 
@@ -298,8 +305,9 @@ fn test_prompt_yolo_badge() {
 
 /// One approval question through the renderer, answered by `input`: the shape of
 /// a real turn, events and question on the one event channel, the answer back on
-/// a oneshot.
-async fn render_one_approval(input: &str) -> Decision {
+/// a oneshot. `reason` names the taint provenance when the question is a
+/// tainted one.
+async fn render_one_approval(input: &str, reason: Option<&str>) -> Decision {
     let (tx, rx) = mpsc::channel(10);
     let (reply, answer) = oneshot::channel();
 
@@ -311,7 +319,7 @@ async fn render_one_approval(input: &str) -> Decision {
     .expect("event");
     tx.send(Output::Approval {
         command: "cargo test".to_owned(),
-        reason: None,
+        reason: reason.map(str::to_owned),
         reply,
     })
     .await
@@ -336,11 +344,26 @@ async fn render_one_approval(input: &str) -> Decision {
 
 #[tokio::test]
 async fn test_render_answers_the_approval_question() -> anyhow::Result<()> {
-    assert_eq!(render_one_approval("a\n").await, Decision::Allow);
-    assert_eq!(render_one_approval("s\n").await, Decision::AllowSession);
-    assert_eq!(render_one_approval("b\n").await, Decision::Block);
+    assert_eq!(render_one_approval("a\n", None).await, Decision::Allow);
+    assert_eq!(
+        render_one_approval("s\n", None).await,
+        Decision::AllowSession
+    );
+    assert_eq!(render_one_approval("b\n", None).await, Decision::Block);
     // End of input answers the safe decision: the command does not run.
-    assert_eq!(render_one_approval("").await, Decision::Block);
+    assert_eq!(render_one_approval("", None).await, Decision::Block);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_render_answers_a_tainted_question_with_the_untaint_key() -> anyhow::Result<()> {
+    let reason = Some("requested after web content was fetched");
+    assert_eq!(
+        render_one_approval("t\n", reason).await,
+        Decision::AllowUntaint
+    );
+    // On an untainted question `t` is not an answer: the command does not run.
+    assert_eq!(render_one_approval("t\n", None).await, Decision::Block);
     Ok(())
 }
 
@@ -419,10 +442,10 @@ fn test_prompt_view_places_the_caret_and_clears_from_its_row() {
 // ignored until one arrives.
 #[tokio::test]
 async fn test_render_answers_the_approval_question_without_enter() -> anyhow::Result<()> {
-    assert_eq!(render_one_approval("a").await, Decision::Allow);
-    assert_eq!(render_one_approval("s").await, Decision::AllowSession);
-    assert_eq!(render_one_approval("b").await, Decision::Block);
-    assert_eq!(render_one_approval("xyzab").await, Decision::Allow);
+    assert_eq!(render_one_approval("a", None).await, Decision::Allow);
+    assert_eq!(render_one_approval("s", None).await, Decision::AllowSession);
+    assert_eq!(render_one_approval("b", None).await, Decision::Block);
+    assert_eq!(render_one_approval("xyzab", None).await, Decision::Allow);
     Ok(())
 }
 

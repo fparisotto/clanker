@@ -269,7 +269,8 @@ impl Ui {
     /// a question. A multi-line command shows its first line, clipped the way the
     /// tool lines clip: the full arguments stay in the transcript line above it.
     /// `reason` is set when the session fetched web content: the question
-    /// carries the provenance, and the choices drop the session-wide allow.
+    /// carries the provenance, and the choices drop the session-wide allow and
+    /// offer the untaint instead.
     pub fn approval_request(&self, command: &str, reason: Option<&str>) -> String {
         let title = clip(command.lines().next().unwrap_or_default(), MAX_TITLE_CHARS);
         let mut question = self.paint(YELLOW, &format!("◆ {TOOL_BASH} · {title}"));
@@ -281,10 +282,11 @@ impl Ui {
 
     /// The keys that answer an approval question. A tainted question offers no
     /// session-wide allow: a session-wide allow of one command is not a
-    /// statement about untrusted content.
+    /// statement about untrusted content. It offers the untaint instead: the
+    /// user vouches for the session and the flag goes down.
     pub fn approval_choices(&self, tainted: bool) -> String {
         let choices = if tainted {
-            "  allow once [a] · block [b]"
+            "  allow once [a] · allow and untaint [t] · block [b]"
         } else {
             "  allow once [a] · block [b] · allow all this session [s]"
         };
@@ -296,6 +298,7 @@ impl Ui {
         let (style, text) = match decision {
             Decision::Allow => (GREEN, "  └ allowed"),
             Decision::AllowSession => (GREEN, "  └ allowed, every command this session"),
+            Decision::AllowUntaint => (GREEN, "  └ allowed, web taint cleared"),
             Decision::Block => (RED, "  └ blocked"),
         };
         self.paint(style, text)
@@ -614,10 +617,11 @@ impl<W: Write> Renderer<'_, W> {
     /// runs, so the question cannot interleave with the transcript.
     ///
     /// The answer is a single keypress, read in raw mode: `a`/`y` allow, `s`
-    /// allows the session (the gate downgrades it on a tainted question),
-    /// `b`/`n` block. Any other key is ignored. Ctrl-C arrives as the byte
-    /// `\x03` while raw mode is on, because `ISIG` is off: it blocks the command
-    /// and ends the turn, the same as the interrupt signal path.
+    /// allows the session (the gate downgrades it on a tainted question), `t`
+    /// allows and untaints (tainted questions only), `b`/`n` block. Any other
+    /// key is ignored. Ctrl-C arrives as the byte `\x03` while raw mode is on,
+    /// because `ISIG` is off: it blocks the command and ends the turn, the same
+    /// as the interrupt signal path.
     ///
     /// Ctrl-C answers a question that is still waiting: the command does not run,
     /// and the turn ends with the interrupt.
@@ -658,6 +662,7 @@ impl<W: Write> Renderer<'_, W> {
                 match byte {
                     Some(b'a') | Some(b'y') => break Decision::Allow,
                     Some(b's') => break Decision::AllowSession,
+                    Some(b't') if reason.is_some() => break Decision::AllowUntaint,
                     Some(b'b') | Some(b'n') => break Decision::Block,
                     Some(0x03) => {
                         self.interrupted = true;
