@@ -3,8 +3,8 @@
 name: clanker-llama
 
 x-llama: &llama
-  # server-vulkan, build 13326 (0da2b846c).
-  image: ${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp@sha256:caa33429548a0b72f8ffe86735e2dc72f2ad78bc171a55e476f86128f7eaa4e3}
+  # server-vulkan, build 13499 (79513e8fb).
+  image: ${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp@sha256:0c0197ce4c7f9fdf6f5fb75dd5092d9826e052fa935c4e2bb6f335ef819baf5b}
   # The server listens on every address inside the container, so the port is bound to loopback here.
   ports:
     - "127.0.0.1:${LLAMA_PORT:-8100}:8080"

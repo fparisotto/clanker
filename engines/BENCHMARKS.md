@@ -1,9 +1,9 @@
 # Engine benchmarks
 
-Measured on 2026-11-24, 2026-11-25, 2026-11-29, 2026-12-03, 2026-12-04, 2026-12-06, 2026-12-12 and
-2026-12-15: RX 9070 XT 16 GB (gfx1201), Ryzen 9 9950X, 64 GB RAM, with the display on the RX 9070 XT. Each row names its engine version. The rows
-with a recipe use the versions that the compose files pin: Strata 0.2.31, radiance 2.9.0 and llama.cpp build
-13326. The raw results are in `~/.local/state/clanker-bench/*.jsonl`. No amdgpu reset or fault
+Measured on 2026-11-24, 2026-11-25, 2026-11-29, 2026-12-03, 2026-12-04, 2026-12-06, 2026-12-12, 2026-12-15
+and 2026-12-19: RX 9070 XT 16 GB (gfx1201), Ryzen 9 9950X, 64 GB RAM, with the display on the RX 9070 XT. Each row names its engine version. The rows
+with a recipe use the versions that the compose files pin: Strata 0.2.34 and radiance 2.9.0. The llama.cpp recipe
+pins build 13499; its row was measured on build 13326. The raw results are in `~/.local/state/clanker-bench/*.jsonl`. No amdgpu reset or fault
 in the kernel log during any run. When a container stops, amdgpu logs some `Freeing queue vital
 buffer ..., queue evicted` lines: they come from the release of the GPU queues.
 
@@ -15,7 +15,7 @@ have the method and the details.
 
 | Engine | Model | Quant (size) | Prefill, long prompt | Decode, long prompt | Decode, short prompts | Context | Notes |
 |---|---|---|---|---|---|---|---|
-| Strata 0.2.31, ROCm | Swift 1.5 (Qwen3.8-Flash-Next fine-tune, MoE) | IQ3_XXS (76 GB) | 3,379 tok/s | 82 tok/s | 84 to 98 tok/s | 131K | `serve-strata-swift`; experts in RAM, 15 CPU workers; MTP drafter; 1 GiB of VRAM kept free |
+| Strata 0.2.34, ROCm | Swift 1.5 (Qwen3.8-Flash-Next fine-tune, MoE) | IQ3_XXS (76 GB) | 3,320 tok/s | 81 tok/s | 87 to 97 tok/s | 131K | `serve-strata-swift`; experts in RAM, 15 CPU workers; MTP drafter; 1 GiB of VRAM kept free |
 | radiance 2.9.0, ROCm | Swift Qwen4-35B-A3B (Qwen4-35B-A3B fine-tune, MoE) | IQ4R-V4 (39.85 GiB, 19.07 GiB of it the n-gram table) | 9,142 tok/s | 211 tok/s | 216 to 242 tok/s | 262K | `serve-radiance-swiftqwen4`; `reasoning-effort: xhigh`; DFlash2 drafter (3 tokens); experts in VRAM and in a 12.95 GiB pinned host pool; n-gram table read from disk |
 | radiance 2.9.0, ROCm | Qwen4-35B-A3B, MoE | IQ4R-V4 (40.52 GiB, 19.07 GiB of it the n-gram table) | 8,974 tok/s | 170 to 184 tok/s | 186 to 229 tok/s | 262K | recipe removed; DFlash2 drafter (3 tokens); experts in VRAM and in a 12.95 GiB pinned host pool; n-gram table read from disk |
 | Strata 0.2.28, ROCm | Qwen4-35B-A3B, MoE | UD-IQ3_XXS (17.21 GB) + n-gram table (11.52 GB) | 3,662 tok/s | 88 tok/s | 112 to 125 tok/s | 131K | recipe removed; strata-q4-lite engine; 10.18 GiB expert cache in VRAM, the rest in RAM; MTP drafter; 1 GiB of VRAM kept free |
@@ -413,6 +413,21 @@ of 3 tokens. Medians of 3 runs, 2026-12-06:
   more slowly (1,129 to 1,978 against 1,858 to 2,758 tok/s), which adds about 0.02 s to the first
   token. The answer checks (code, a sum, the secret word in a 203,737-token prompt) passed. Result:
   `20261206-193435-radiance-qwen4-iq4r-2.6.0-256k.jsonl`.
+
+### Strata 0.2.34
+
+Swift 1.5, `serve-strata-swift`. The 0.2.34 image (`rocm-gfx120x`) carries the engines 0.1.84; the
+release notes say that its Qwen4 changes do not affect Flash-Next. The Swift file pins are the same
+as the recipe's. Medians of 3 runs, 2026-12-19, 1.0 GiB of VRAM held by the desktop at the start:
+
+| Version | Prefill, long prompt (TTFT) | Decode, long prompt (min-max) | Decode, short prompts | MTP acceptance |
+|---|---|---|---|---|
+| 0.2.31 (2026-12-15) | 3,379 tok/s (10.7 s) | 81.9 (78.9-88.8) tok/s | 84 to 98 tok/s | |
+| 0.2.34 | 3,320 tok/s (10.9 s) | 81.3 (80.2-85.5) tok/s | 87 to 97 tok/s | 65 to 79% |
+
+- Equal within the spread of the runs.
+- Start to `/health`: 99 s. No amdgpu reset or fault.
+- Result: `20261219-085504-strata-swift-0.2.34.jsonl`.
 
 ### Swift Qwen4-35B-A3B on radiance 2.9.0
 
