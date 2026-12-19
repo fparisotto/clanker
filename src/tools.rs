@@ -16,6 +16,7 @@ use crate::codemode;
 use crate::codemode::CodemodeStore;
 use crate::config::Configuration;
 use crate::llamacpp_client::{ChatCompletionTool, FunctionTool};
+use crate::mcp::{MCP_PREFIX, McpRegistry};
 use crate::web_fetch;
 use crate::web_search;
 
@@ -44,6 +45,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
+
 /// The name of the `read_file` tool.
 pub const TOOL_READ_FILE: &str = "read_file";
 
@@ -75,19 +77,12 @@ pub const TOOL_WEB_FETCH: &str = "web_fetch";
 pub const BASH_DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 const READ_FILE_MAX_BYTES: usize = 50 * 1024;
-
 const READ_FILE_MAX_LINE_BYTES: usize = 4096;
-
 const READ_FILE_COUNT_MAX_BYTES: usize = 4 * 1024 * 1024;
-
 const GREP_MAX_MATCHES: usize = 200;
-
 const GREP_MAX_LINE_CHARS: usize = 500;
-
 const BASH_MAX_OUTPUT_LINES: usize = 500;
-
 const BASH_MAX_OUTPUT_BYTES: usize = 30 * 1024;
-
 const WEB_FETCH_MAX_BYTES: usize = 50 * 1024;
 
 /// The error of a `bash` call on a host with no bash program.
@@ -371,13 +366,15 @@ pub struct WebConfig {
 }
 
 /// The session plumbing every tool dispatch carries: the approval gate, the
-/// codemode store, the web config and the session's taint flag.
+/// codemode store, the web config, the session's taint flag and the MCP
+/// registry.
 #[derive(Debug)]
 pub struct ToolContext<'a> {
     pub gate: &'a ApprovalGate,
     pub store: &'a CodemodeStore,
     pub web: &'a WebConfig,
     pub taint: &'a Taint,
+    pub mcp: &'a McpRegistry,
 }
 
 impl ApprovalMode {
@@ -525,6 +522,11 @@ pub async fn handle_tool_call(
     raw_args: &str,
     ctx: &ToolContext<'_>,
 ) -> Result<ToolOutput, String> {
+    // MCP names are dynamic: they never reach the static `SCHEMAS` index, the
+    // policy refusal or the unknown-tool list of the built-ins.
+    if name.starts_with(MCP_PREFIX) {
+        return ctx.mcp.dispatch(policy, name, raw_args).await;
+    }
     let schemas = mode.schemas_for(policy);
     let Some(schema) = schemas.get(name) else {
         return Err(policy_refusal(policy, name, schemas));
@@ -1606,7 +1608,8 @@ fn codemode_tool(mode: SchemaMode, policy: ToolPolicy) -> FunctionTool {
 Batch independent calls in one script instead of many tool round-trips; only what you print \
 or return comes back, so filter, join and count in the script.
 
-{surface} ALL_TOOLS lists name and description of every tool.
+{surface} ALL_TOOLS lists name and description of every tool, MCP tools included when the \
+session has any; call an MCP tool by the name ALL_TOOLS lists.
 
 store(key, value) keeps a small JSON value across codemode calls, load(key) reads one back \
 (None when missing) and store(key, None) deletes it; writes commit only when the script \

@@ -123,6 +123,10 @@ pub struct CliOptions {
     )]
     pub no_skills: Option<bool>,
 
+    /// Path of the MCP server config (mcp.json by default).
+    #[arg(long, value_name = "PATH", env = "CLANKER_MCP_CONFIG")]
+    pub mcp: Option<PathBuf>,
+
     /// Base URL of a SearXNG instance for web_search, e.g. https://searx.example.
     #[arg(long, value_name = "URL", env = "SEARXNG_BASE_URL")]
     pub searxng_url: Option<String>,

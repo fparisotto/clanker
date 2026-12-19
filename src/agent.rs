@@ -17,6 +17,7 @@ use crate::llamacpp_client::{
     ChatCompletionTool, ChatMessage, ChatRequest, LlamaCppClient, Model, RequestOptions,
     StreamOptions, Timings, Usage,
 };
+use crate::mcp::{self, McpRegistry};
 use crate::skills::{Skill, SkillRegistry, load, skill_roots};
 use crate::tools::{
     ApprovalGate, ApprovalMode, Decision, SchemaMode, TOOL_CODEMODE, TOOL_WEB_SEARCH,
@@ -220,6 +221,11 @@ pub struct AgentState {
     file_ops: FileOps,
     skills: SkillRegistry,
     taint: Taint,
+
+    // Not session data a dumped session can restore: the registry holds child
+    // handles, and the clients carry the expanded env and headers.
+    #[serde(skip)]
+    mcp: Arc<McpRegistry>,
 }
 
 /// The two values `boot` derives from the working directory: where the
@@ -306,6 +312,7 @@ impl TokenLedger {
 impl AgentState {
     /// The session from its parts: the system message is already in the
     /// history.
+    #[allow(clippy::too_many_arguments)] // one parameter per session field; the MCP registry is one
     pub fn new(
         model: Model,
         startup: Startup,
@@ -314,6 +321,7 @@ impl AgentState {
         request: RequestOptions,
         compaction: CompactionSettings,
         skills: SkillRegistry,
+        mcp: Arc<McpRegistry>,
     ) -> Self {
         Self {
             model,
@@ -329,6 +337,7 @@ impl AgentState {
             file_ops: FileOps::default(),
             skills,
             taint: Taint::default(),
+            mcp,
         }
     }
 
@@ -362,9 +371,14 @@ impl AgentState {
             home.as_deref(),
         );
         let skills = load(&roots).await?;
+        let mcp = Arc::new(mcp::connect(configuration.mcp_path.as_deref()).await?);
         let system_prompt =
             build_system_prompt(&root_dir, &context_files, policy, approval, &skills.skills)
                 .await?;
+        let system_prompt = match mcp.prompt_section(policy) {
+            Some(section) => format!("{system_prompt}\n\n{section}"),
+            None => system_prompt,
+        };
         debug!("SYSTEM_PROMPT:\n{system_prompt}");
         Ok(Arc::new(Mutex::new(Self::new(
             model,
@@ -377,6 +391,7 @@ impl AgentState {
             configuration.request.clone(),
             compaction,
             skills,
+            mcp,
         ))))
     }
 
@@ -469,6 +484,8 @@ impl AgentState {
     }
 
     fn request(&self) -> ChatRequest {
+        let mut tools = self.policy.schemas(self.schema_mode);
+        tools.extend(self.mcp.advertised(self.policy));
         ChatRequest {
             model: self.model.id.clone(),
             messages: self.history.clone(),
@@ -477,7 +494,7 @@ impl AgentState {
             stream_options: Some(StreamOptions {
                 include_usage: true,
             }),
-            tools: self.policy.schemas(self.schema_mode),
+            tools,
             parallel_tool_calls: Some(true),
             cache_prompt: Some(true),
             response_format: None,
@@ -530,6 +547,12 @@ impl AgentState {
     /// clears it, the web dispatch sets it.
     pub fn taint(&self) -> &Taint {
         &self.taint
+    }
+
+    /// The MCP registry, cloned: it lives behind the session `Mutex`, and the
+    /// caller builds the `ToolContext` after the guard is dropped.
+    pub fn mcp(&self) -> Arc<McpRegistry> {
+        self.mcp.clone()
     }
 
     /// The loaded skill with this name, cloned: the registry lives behind the
@@ -790,12 +813,16 @@ pub async fn execute(
         if response.tool_calls.is_empty() {
             return Ok(());
         }
-        let taint = state.lock().await.taint().clone();
+        let (taint, mcp) = {
+            let state = state.lock().await;
+            (state.taint().clone(), state.mcp())
+        };
         let ctx = ToolContext {
             gate: &gate,
             store,
             web,
             taint: &taint,
+            mcp: &mcp,
         };
         for (id, name, raw_args) in &response.tool_calls {
             debug!("Tool call request, name: {name}, args: {raw_args}");

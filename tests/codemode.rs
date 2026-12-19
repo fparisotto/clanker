@@ -11,6 +11,7 @@ use std::time::Duration;
 use clanker::codemode::CodemodeStore;
 use clanker::codemode::RunLimits;
 use clanker::codemode::run;
+use clanker::mcp::McpRegistry;
 use clanker::tools::ApprovalGate;
 use clanker::tools::Decision;
 use clanker::tools::SchemaMode;
@@ -51,6 +52,7 @@ async fn codemode(
             store,
             web: &WebConfig::default(),
             taint: &Taint::default(),
+            mcp: &McpRegistry::default(),
         },
     )
     .await
@@ -449,6 +451,7 @@ async fn nested_bash_blocked_by_the_gate_is_a_catchable_error() {
             store: &store(),
             web: &WebConfig::default(),
             taint: &Taint::default(),
+            mcp: &McpRegistry::default(),
         },
     )
     .await
@@ -554,6 +557,7 @@ async fn infinite_loop_hits_the_feed_duration_limit() {
             store: &store(),
             web: &WebConfig::default(),
             taint: &Taint::default(),
+            mcp: &McpRegistry::default(),
         },
         &limits,
     )

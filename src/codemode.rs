@@ -9,6 +9,7 @@
 //! itself is bound but refused.
 
 use crate::llamacpp_client::ChatCompletionTool;
+use crate::mcp::McpRegistry;
 use crate::tools::SchemaMode;
 use crate::tools::TOOL_BASH;
 use crate::tools::TOOL_CODEMODE;
@@ -102,7 +103,7 @@ const STORE_CAP_ADVICE: &str = "store() is for small state such as IDs or summar
 
 /// What a bound host function does when the script calls it.
 enum HostTarget {
-    Tool(&'static str),
+    Tool(String),
 
     Refuse(&'static str),
 
@@ -129,8 +130,8 @@ struct PendingCall {
 }
 
 struct HostFn {
-    name: &'static str,
-    params: &'static [&'static str],
+    name: String,
+    params: Vec<String>,
     target: HostTarget,
 }
 
@@ -274,10 +275,10 @@ pub async fn run(
     ctx: &ToolContext<'_>,
     limits: &RunLimits,
 ) -> Result<ToolOutput, String> {
-    let functions = host_functions(policy);
+    let functions = host_functions(policy, ctx.mcp);
     let input_names: Vec<String> = functions
         .iter()
-        .map(|function| function.name.to_owned())
+        .map(|function| function.name.clone())
         .chain([ALL_TOOLS_NAME.to_owned()])
         .collect();
     // `store` and `load` bind as plain functions: the script calls them
@@ -285,10 +286,12 @@ pub async fn run(
     let inputs: Vec<MontyObject> = functions
         .iter()
         .map(|function| match function.target {
-            HostTarget::Store | HostTarget::Load => MontyObject::function(function.name, None),
-            _ => MontyObject::async_function(function.name, None),
+            HostTarget::Store | HostTarget::Load => {
+                MontyObject::function(function.name.as_str(), None)
+            }
+            _ => MontyObject::async_function(function.name.as_str(), None),
         })
-        .chain([all_tools(policy)])
+        .chain([all_tools(policy, ctx.mcp)])
         .collect();
 
     let runner = MontyRun::new(
@@ -365,73 +368,86 @@ pub async fn run(
 }
 
 /// Every tool, plus `bash` and `codemode`, which are refused so a script
-/// naming them gets a message instead of a `NameError`.
-fn host_functions(policy: ToolPolicy) -> Vec<HostFn> {
-    vec![
+/// naming them gets a message instead of a `NameError`. The MCP tools bind
+/// under their exposed names; the policy refusals live in the dispatch, so a
+/// script naming a refused tool gets the same error a direct call would.
+fn host_functions(policy: ToolPolicy, mcp: &McpRegistry) -> Vec<HostFn> {
+    let mut functions = vec![
         HostFn {
-            name: TOOL_READ_FILE,
-            params: &["path", "offset", "limit"],
-            target: HostTarget::Tool(TOOL_READ_FILE),
+            name: TOOL_READ_FILE.to_owned(),
+            params: vec!["path".to_owned(), "offset".to_owned(), "limit".to_owned()],
+            target: HostTarget::Tool(TOOL_READ_FILE.to_owned()),
         },
         HostFn {
-            name: TOOL_LIST_DIR,
-            params: &["path"],
-            target: HostTarget::Tool(TOOL_LIST_DIR),
+            name: TOOL_LIST_DIR.to_owned(),
+            params: vec!["path".to_owned()],
+            target: HostTarget::Tool(TOOL_LIST_DIR.to_owned()),
         },
         HostFn {
-            name: TOOL_GREP,
-            params: &["root", "glob", "regex"],
-            target: HostTarget::Tool(TOOL_GREP),
+            name: TOOL_GREP.to_owned(),
+            params: vec!["root".to_owned(), "glob".to_owned(), "regex".to_owned()],
+            target: HostTarget::Tool(TOOL_GREP.to_owned()),
         },
         HostFn {
-            name: TOOL_WEB_SEARCH,
-            params: &["query", "num_results", "recency_filter", "domain_filter"],
-            target: HostTarget::Tool(TOOL_WEB_SEARCH),
+            name: TOOL_WEB_SEARCH.to_owned(),
+            params: vec![
+                "query".to_owned(),
+                "num_results".to_owned(),
+                "recency_filter".to_owned(),
+                "domain_filter".to_owned(),
+            ],
+            target: HostTarget::Tool(TOOL_WEB_SEARCH.to_owned()),
         },
         HostFn {
-            name: TOOL_WEB_FETCH,
-            params: &["url"],
-            target: HostTarget::Tool(TOOL_WEB_FETCH),
+            name: TOOL_WEB_FETCH.to_owned(),
+            params: vec!["url".to_owned()],
+            target: HostTarget::Tool(TOOL_WEB_FETCH.to_owned()),
         },
         HostFn {
-            name: TOOL_WRITE_FILE,
-            params: &["path", "content"],
-            target: HostTarget::Tool(TOOL_WRITE_FILE),
+            name: TOOL_WRITE_FILE.to_owned(),
+            params: vec!["path".to_owned(), "content".to_owned()],
+            target: HostTarget::Tool(TOOL_WRITE_FILE.to_owned()),
         },
         HostFn {
-            name: TOOL_EDIT_FILE,
-            params: &["path", "edits"],
-            target: HostTarget::Tool(TOOL_EDIT_FILE),
+            name: TOOL_EDIT_FILE.to_owned(),
+            params: vec!["path".to_owned(), "edits".to_owned()],
+            target: HostTarget::Tool(TOOL_EDIT_FILE.to_owned()),
         },
         HostFn {
-            name: TOOL_BASH,
-            params: &["command", "timeout"],
+            name: TOOL_BASH.to_owned(),
+            params: vec!["command".to_owned(), "timeout".to_owned()],
             target: match policy {
                 ToolPolicy::ReadOnly => HostTarget::Refuse(NO_BASH_READ_ONLY),
-                ToolPolicy::Full | ToolPolicy::Offline => HostTarget::Tool(TOOL_BASH),
+                ToolPolicy::Full | ToolPolicy::Offline => HostTarget::Tool(TOOL_BASH.to_owned()),
             },
         },
         HostFn {
-            name: TOOL_CODEMODE,
-            params: &[],
+            name: TOOL_CODEMODE.to_owned(),
+            params: Vec::new(),
             target: HostTarget::Refuse(NO_NESTED_CODEMODE),
         },
         HostFn {
-            name: STORE_NAME,
-            params: &["key", "value"],
+            name: STORE_NAME.to_owned(),
+            params: vec!["key".to_owned(), "value".to_owned()],
             target: HostTarget::Store,
         },
         HostFn {
-            name: LOAD_NAME,
-            params: &["key"],
+            name: LOAD_NAME.to_owned(),
+            params: vec!["key".to_owned()],
             target: HostTarget::Load,
         },
-    ]
+    ];
+    functions.extend(mcp.exposed_tools().map(|tool| HostFn {
+        name: tool.exposed.clone(),
+        params: tool.params.clone(),
+        target: HostTarget::Tool(tool.exposed.clone()),
+    }));
+    functions
 }
 
-/// `ALL_TOOLS`: the advertised tools as `{name, description}` dicts, from the
-/// same list the provider sees.
-fn all_tools(policy: ToolPolicy) -> MontyObject {
+/// `ALL_TOOLS`: the advertised tools and the MCP tools as `{name,
+/// description}` dicts, from the same list the provider sees.
+fn all_tools(policy: ToolPolicy, mcp: &McpRegistry) -> MontyObject {
     let tools = policy
         .schemas(SchemaMode::Standard)
         .into_iter()
@@ -447,7 +463,19 @@ fn all_tools(policy: ToolPolicy) -> MontyObject {
                 ),
             ])),
             ChatCompletionTool::Custom { .. } => None,
-        });
+        })
+        .chain(mcp.exposed_tools().map(|tool| {
+            MontyObject::dict([
+                (
+                    MontyObject::string("name"),
+                    MontyObject::string(tool.exposed.as_str()),
+                ),
+                (
+                    MontyObject::string("description"),
+                    MontyObject::string(tool.description.as_str()),
+                ),
+            ])
+        }));
     MontyObject::list(tools)
 }
 
@@ -545,12 +573,12 @@ async fn drive_function_call(
     };
     let tool_name = match &function.target {
         HostTarget::Refuse(message) => return answer(call, state, Err((*message).to_owned())),
-        HostTarget::Tool(tool_name) => *tool_name,
+        HostTarget::Tool(tool_name) => tool_name.clone(),
         HostTarget::Store => return drive_store(call, function, dispatch, state),
         HostTarget::Load => return drive_load(call, function, dispatch, state),
     };
 
-    let args = call_args_to_json(tool_name, function.params, &call.args).and_then(|args| {
+    let args = call_args_to_json(&tool_name, &function.params, &call.args).and_then(|args| {
         if tool_name == TOOL_EDIT_FILE {
             edit_file_args(args)
         } else {
@@ -587,7 +615,7 @@ async fn drive_function_call(
         dispatch.policy,
         dispatch.mode,
         dispatch.root_dir,
-        tool_name,
+        &tool_name,
         &raw_args,
         dispatch.ctx,
     )
@@ -604,7 +632,7 @@ fn drive_store(
     dispatch: &Dispatch<'_>,
     state: &mut RunState,
 ) -> Result<RunProgress, MontyException> {
-    let args = match call_args_to_json(STORE_NAME, function.params, &call.args) {
+    let args = match call_args_to_json(STORE_NAME, &function.params, &call.args) {
         Ok(args) => args,
         Err(err) => return settle_error(call, state, ExcType::TypeError, err),
     };
@@ -688,7 +716,7 @@ fn drive_load(
     dispatch: &Dispatch<'_>,
     state: &mut RunState,
 ) -> Result<RunProgress, MontyException> {
-    let args = match call_args_to_json(LOAD_NAME, function.params, &call.args) {
+    let args = match call_args_to_json(LOAD_NAME, &function.params, &call.args) {
         Ok(args) => args,
         Err(err) => return settle_error(call, state, ExcType::TypeError, err),
     };
@@ -844,7 +872,7 @@ fn arg_count(args: &Value) -> usize {
 
 /// The call's arguments as the JSON object the tool's schema expects:
 /// positionals mapped to the parameter names in order, kwargs by name.
-fn call_args_to_json(name: &str, params: &[&str], args: &CallArgs) -> Result<Value, String> {
+fn call_args_to_json(name: &str, params: &[String], args: &CallArgs) -> Result<Value, String> {
     let mut map = Map::new();
     for (index, value) in args.args().enumerate() {
         let Some(param) = params.get(index) else {
@@ -854,7 +882,7 @@ fn call_args_to_json(name: &str, params: &[&str], args: &CallArgs) -> Result<Val
                 args.args().len()
             ));
         };
-        map.insert((*param).to_owned(), to_json(&value, 0));
+        map.insert(param.to_owned(), to_json(&value, 0));
     }
     for (key, value) in args.kwargs() {
         let Some(key) = key.as_str() else {
@@ -862,7 +890,7 @@ fn call_args_to_json(name: &str, params: &[&str], args: &CallArgs) -> Result<Val
                 "Tool '{name}' was called with a keyword argument that is not a string"
             ));
         };
-        if !params.contains(&key) {
+        if !params.iter().any(|param| param == key) {
             return Err(format!(
                 "Tool '{name}' has no parameter '{key}'. Parameters: {}",
                 params.join(", ")

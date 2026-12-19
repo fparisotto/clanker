@@ -14,6 +14,7 @@ use clanker::compaction::CompactionSettings;
 use clanker::llamacpp_client::{
     ChatMessage, LlamaCppClient, Model, Object, ReasoningEffort, RequestOptions, Usage,
 };
+use clanker::mcp::McpRegistry;
 use clanker::skills::{Skill, SkillRegistry, SkillScope};
 use clanker::tools::{
     ApprovalGate, ApprovalMode, BLOCKED, Decision, INTERRUPTED, SchemaMode, ToolPolicy, WebConfig,
@@ -77,6 +78,7 @@ fn new_state_in(root_dir: &Path, policy: ToolPolicy, mode: SchemaMode) -> Arc<Mu
         RequestOptions::default(),
         CompactionSettings::for_context_window(65536),
         SkillRegistry::default(),
+        Arc::new(McpRegistry::default()),
     );
     state.push_message(ChatMessage::user_message("read both files"));
     Arc::new(Mutex::new(state))
@@ -710,6 +712,7 @@ fn small_state(root_dir: &Path, policy: ToolPolicy) -> AgentState {
         options,
         settings,
         SkillRegistry::default(),
+        Arc::new(McpRegistry::default()),
     )
 }
 

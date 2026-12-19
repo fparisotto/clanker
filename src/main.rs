@@ -349,6 +349,7 @@ async fn boot_session(
     .with_approval(approval);
     println!("{}", ui.notice(&bash_line()?));
     print_skills(&state, &ui).await;
+    print_mcp(&state, &ui).await;
     Ok(Session {
         approval,
         web,
@@ -388,6 +389,28 @@ async fn print_skills(state: &Arc<Mutex<AgentState>>, ui: &Ui) {
     println!("{}", ui.skills_summary(loaded, warnings));
     if project > 0 {
         println!("{}", ui.skills_untrusted(project));
+    }
+}
+
+/// The startup MCP line: the servers and tools that connected, and the
+/// warnings of the servers and entries that failed. A session with no MCP
+/// config prints nothing.
+async fn print_mcp(state: &Arc<Mutex<AgentState>>, ui: &Ui) {
+    let (servers, tools, diagnostics) = {
+        let state = state.lock().await;
+        let registry = state.mcp();
+        (
+            registry.server_count(),
+            registry.tool_count(),
+            registry.diagnostics().to_vec(),
+        )
+    };
+    if servers == 0 && diagnostics.is_empty() {
+        return;
+    }
+    println!("{}", ui.mcp_summary(servers, tools, diagnostics.len()));
+    for diagnostic in &diagnostics {
+        println!("{}", ui.notice(diagnostic));
     }
 }
 

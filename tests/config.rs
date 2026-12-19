@@ -144,6 +144,87 @@ fn test_load_resolves_skill_paths() {
     assert_eq!(skills[2], PathBuf::from("/abs"));
 }
 
+/// Sets `CLANKER_MCP_CONFIG` for the duration of a test and restores the
+/// previous value. Edition 2024 makes env mutation unsafe; the variable is
+/// test-private.
+struct McpConfigEnv {
+    saved: Option<String>,
+}
+
+impl McpConfigEnv {
+    fn new(value: Option<&str>) -> Self {
+        let saved = std::env::var("CLANKER_MCP_CONFIG").ok();
+        match value {
+            Some(value) => unsafe { std::env::set_var("CLANKER_MCP_CONFIG", value) },
+            None => unsafe { std::env::remove_var("CLANKER_MCP_CONFIG") },
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for McpConfigEnv {
+    fn drop(&mut self) {
+        match self.saved.take() {
+            Some(value) => unsafe { std::env::set_var("CLANKER_MCP_CONFIG", value) },
+            None => unsafe { std::env::remove_var("CLANKER_MCP_CONFIG") },
+        }
+    }
+}
+
+#[test]
+fn test_mcp_precedence_cli_env_file() {
+    // CLI beats env.
+    let _guard = McpConfigEnv::new(Some("/env.json"));
+    let from_cli = cli(&["clanker", "--mcp", "/cli.json"]);
+    assert_eq!(from_cli.mcp, Some(PathBuf::from("/cli.json")));
+    // Env beats the file layer.
+    let from_env = cli(&["clanker"]);
+    assert_eq!(from_env.mcp, Some(PathBuf::from("/env.json")));
+    let file: Overrides = toml::from_str("mcp = \"/file.json\"").expect("parse");
+    assert_eq!(
+        from_env.merge(file).resolve().expect("resolve").mcp_path,
+        Some(PathBuf::from("/env.json"))
+    );
+    // A file layer survives when neither CLI nor env names a path.
+    let _guard = McpConfigEnv::new(None);
+    let file: Overrides = toml::from_str("mcp = \"/file.json\"").expect("parse");
+    assert_eq!(
+        Overrides::default()
+            .merge(file)
+            .resolve()
+            .expect("resolve")
+            .mcp_path,
+        Some(PathBuf::from("/file.json"))
+    );
+}
+
+#[test]
+fn test_mcp_relative_path_resolves_in_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "mcp = \"rel.json\"").expect("write");
+    let overrides = config::load(Some(&path)).expect("load");
+    assert_eq!(overrides.mcp, Some(dir.path().join("rel.json")));
+}
+
+#[test]
+fn test_default_mcp_path() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "model = \"m\"").expect("write");
+    // A missing default `mcp.json` beside the config file is silent.
+    let overrides = config::load(Some(&path)).expect("load");
+    assert_eq!(overrides.mcp, None);
+    // A present one loads.
+    std::fs::write(dir.path().join("mcp.json"), "{}").expect("write");
+    let overrides = config::load(Some(&path)).expect("load");
+    assert_eq!(overrides.mcp, Some(dir.path().join("mcp.json")));
+    // An explicit missing path is kept: the boot diagnostic names it.
+    std::fs::write(&path, "mcp = \"missing.json\"").expect("write");
+    let overrides = config::load(Some(&path)).expect("load");
+    assert_eq!(overrides.mcp, Some(dir.path().join("missing.json")));
+}
+
 fn configuration() -> Configuration {
     config::Overrides::default()
         .resolve()

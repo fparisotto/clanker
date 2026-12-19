@@ -29,41 +29,24 @@ pub const DEFAULT_PROVIDER_URL: &str = "http://localhost:8100";
 #[serde(deny_unknown_fields)]
 pub struct Overrides {
     pub provider_url: Option<String>,
-
     pub api_key: Option<String>,
-
     pub read_timeout: Option<u64>,
-
     pub model: Option<String>,
-
     pub show_reasoning: Option<bool>,
-
     pub show_summary: Option<bool>,
-
     pub context_window: Option<usize>,
-
     pub reserve_tokens: Option<usize>,
-
     pub keep_recent_tokens: Option<usize>,
-
     pub no_auto_compact: Option<bool>,
-
     pub profile: Option<ToolPolicy>,
-
     pub tool_strict: Option<bool>,
-
     pub yolo: Option<bool>,
-
     pub skills: Option<Vec<PathBuf>>,
-
     pub no_skills: Option<bool>,
-
+    pub mcp: Option<PathBuf>,
     pub searxng_url: Option<String>,
-
     pub crawl4ai_url: Option<String>,
-
     pub crawl4ai_token: Option<String>,
-
     pub allow_local_fetch: Option<bool>,
 
     #[serde(default)]
@@ -75,43 +58,25 @@ pub struct Overrides {
 #[derive(Debug, Clone)]
 pub struct Configuration {
     pub provider_url: Url,
-
     pub api_key: Option<String>,
-
     pub read_timeout: u64,
-
     pub model: Option<String>,
-
     pub show_reasoning: bool,
-
     pub show_summary: bool,
-
     pub context_window: Option<usize>,
-
     pub reserve_tokens: Option<usize>,
-
     pub keep_recent_tokens: Option<usize>,
-
     pub no_auto_compact: bool,
-
     pub profile: ToolPolicy,
-
     pub tool_strict: bool,
-
     pub yolo: bool,
-
     pub skills: Vec<PathBuf>,
-
     pub no_skills: bool,
-
+    pub mcp_path: Option<PathBuf>,
     pub searxng_url: Option<String>,
-
     pub crawl4ai_url: Option<String>,
-
     pub crawl4ai_token: Option<String>,
-
     pub allow_local_fetch: bool,
-
     pub request: RequestOptions,
 }
 
@@ -134,6 +99,7 @@ impl From<&CliOptions> for Overrides {
             // An explicit `--skills` replaces the file's list.
             skills: (!cli.skills.is_empty()).then(|| cli.skills.clone()),
             no_skills: cli.no_skills,
+            mcp: cli.mcp.clone(),
             searxng_url: cli.searxng_url.clone(),
             crawl4ai_url: cli.crawl4ai_url.clone(),
             crawl4ai_token: cli.crawl4ai_token.clone(),
@@ -163,6 +129,7 @@ impl Overrides {
             yolo: self.yolo.or(other.yolo),
             skills: self.skills.or(other.skills),
             no_skills: self.no_skills.or(other.no_skills),
+            mcp: self.mcp.or(other.mcp),
             searxng_url: self.searxng_url.or(other.searxng_url),
             crawl4ai_url: self.crawl4ai_url.or(other.crawl4ai_url),
             crawl4ai_token: self.crawl4ai_token.or(other.crawl4ai_token),
@@ -209,6 +176,7 @@ impl Overrides {
             yolo: self.yolo.unwrap_or(false),
             skills: self.skills.unwrap_or_default(),
             no_skills: self.no_skills.unwrap_or(false),
+            mcp_path: self.mcp,
             searxng_url: self.searxng_url,
             crawl4ai_url: self.crawl4ai_url,
             crawl4ai_token: self.crawl4ai_token,
@@ -240,25 +208,36 @@ pub fn load(explicit: Option<&Path>) -> anyhow::Result<Overrides> {
     let Some(path) = config_path(explicit) else {
         return Ok(Overrides::default());
     };
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Overrides::default());
-        }
+    let mut overrides = match std::fs::read_to_string(&path) {
+        Ok(text) => toml::from_str(&text)
+            .with_context(|| format!("Fail to parse the config file {}", path.display()))?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Overrides::default(),
         Err(err) => {
             return Err(err)
                 .with_context(|| format!("Fail to read the config file {}", path.display()));
         }
     };
-    let mut overrides: Overrides = toml::from_str(&text)
-        .with_context(|| format!("Fail to parse the config file {}", path.display()))?;
+    let base = path.parent().unwrap_or(Path::new("."));
     if let Some(skills) = overrides.skills.as_mut() {
-        let base = path.parent().unwrap_or(Path::new("."));
         for skill in skills {
             *skill = expand_config_path(skill, base);
         }
     }
+    if let Some(mcp) = overrides.mcp.as_mut() {
+        *mcp = expand_config_path(mcp, base);
+    }
+    // The default `mcp.json` beside the config file is silent when missing;
+    // only an explicit path that is missing warns, at boot.
+    if overrides.mcp.is_none() {
+        let default = default_mcp_path(&path);
+        overrides.mcp = default.exists().then_some(default);
+    }
     Ok(overrides)
+}
+
+/// The default MCP config path: `mcp.json` beside the config file.
+pub fn default_mcp_path(config_file: &Path) -> PathBuf {
+    config_file.with_file_name("mcp.json")
 }
 
 /// The compaction defaults for a context window, with the configuration

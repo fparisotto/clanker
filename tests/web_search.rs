@@ -7,6 +7,7 @@ mod common;
 use std::path::Path;
 
 use clanker::codemode::CodemodeStore;
+use clanker::mcp::McpRegistry;
 use clanker::tools::ApprovalGate;
 use clanker::tools::SchemaMode;
 use clanker::tools::TOOL_WEB_SEARCH;
@@ -43,6 +44,7 @@ async fn search(config: &WebConfig, args: Value) -> Result<clanker::tools::ToolO
             store: &CodemodeStore::default(),
             web: config,
             taint: &Taint::default(),
+            mcp: &McpRegistry::default(),
         },
     )
     .await
@@ -298,6 +300,7 @@ async fn a_successful_search_sets_the_taint_flag() -> anyhow::Result<()> {
             store: &CodemodeStore::default(),
             web: &config(&url),
             taint: &taint,
+            mcp: &McpRegistry::default(),
         },
     )
     .await

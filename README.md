@@ -49,6 +49,7 @@ clanker [OPTIONS] <COMMAND>
 | `--yolo` | env `CLANKER_YOLO`, off | Run bash commands without asking. Off means: ask for every command. |
 | `--skills <path>` | none | Load skills from this path, repeatable. A path may be a skills directory or a single `.md` file. |
 | `--no-skills` | env `CLANKER_NO_SKILLS`, off | Do not scan the project and user skill directories; `--skills` paths still load. |
+| `--mcp <path>` | env `CLANKER_MCP_CONFIG`, else `mcp.json` beside the config file | Path of the MCP server config. |
 | `--searxng-url` | env `SEARXNG_BASE_URL` | Base URL of the SearXNG instance `web_search` queries, e.g. `https://searx.example`. |
 | `--crawl4ai-url` | env `CRAWL4AI_BASE_URL` | Base URL of a Crawl4AI instance the `web_fetch` quality gate falls back to. |
 | `--crawl4ai-token` | env `CRAWL4AI_API_TOKEN` | Bearer token of the Crawl4AI instance, when it wants one. |
@@ -78,7 +79,10 @@ temperature = 0.7
 Skill paths resolve inside the file: `~` is the home directory, a relative
 path is the config file's own directory; `--skills` paths on the command line
 stay relative to the working directory, and an explicit `--skills` replaces
-the file's list. `api_key` may live in the file; it is stored in plain text,
+the file's list. `mcp = "path"` names the MCP server config, resolving like
+the skill paths; the default `mcp.json` beside the config file loads when it
+exists, a missing default is silent and a missing explicit path warns.
+`api_key` may live in the file; it is stored in plain text,
 so `chmod 600` it, or prefer `CLANKER_PROVIDER_API_KEY`.
 
 ### Chat commands
@@ -101,6 +105,7 @@ so `chmod 600` it, or prefer `CLANKER_PROVIDER_API_KEY`.
 | `CLANKER_TOOL_STRICT` | default for `--tool-strict`. |
 | `CLANKER_YOLO` | default for `--yolo`. |
 | `CLANKER_NO_SKILLS` | default for `--no-skills`. |
+| `CLANKER_MCP_CONFIG` | default for `--mcp`. |
 | `SEARXNG_BASE_URL` | default for `--searxng-url`. |
 | `CRAWL4AI_BASE_URL` | default for `--crawl4ai-url`. |
 | `CRAWL4AI_API_TOKEN` | default for `--crawl4ai-token`. |
@@ -182,6 +187,30 @@ Project-scoped skills are untrusted instructions from the repository you are in:
 
 The arguments of a tool call are checked against the schema the tool advertised, before the tool runs. A missing property, a typo in a name, a number in the wrong place gets an answer naming the property path and the shape to resend, and the tool does not run. `--tool-strict` sends the schemas in the shape grammar-constrained decoding asks for: every property required, the optional ones written as nullable, `strict: true` on the tool. A server that builds a grammar from such a schema generates calls that fit it. Turn it on only for a server you measured against it: the check above is the net for the rest.
 
+### MCP servers
+
+clanker reads an MCP config at boot — `--mcp PATH` / `CLANKER_MCP_CONFIG`, else `mcp = "path"` in `config.toml`, else `mcp.json` beside it — and connects every enabled server in the cross-agent `mcpServers` shape: a `command` entry is a stdio server, a `url` entry a streamable-HTTP server.
+
+```json
+{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": { "GITHUB_TOKEN": "${GITHUB_TOKEN}" }
+    },
+    "sentry": {
+      "url": "https://mcp.sentry.dev/mcp",
+      "headers": { "Authorization": "Bearer ${SENTRY_TOKEN}" }
+    }
+  }
+}
+```
+
+`${VAR}` expands from the process environment inside `env` and `headers` values: an HTTP server's bearer token is a config header, and there is no OAuth. An unset variable fails that one server with a warning, and the session starts without it. A server entry may carry `cwd` and `enabled: false`, and `exposure`: `codemode` (default) binds the server's tools into `codemode` scripts as `mcp__<server>__<tool>`, `direct` additionally advertises them to the model. Keys clanker does not read are kept, so another agent's config file loads as-is.
+
+A failed server is a startup warning naming the reason, with the stderr tail of a stdio server. The profiles govern the MCP tools like the built-ins: `read-only` admits only tools annotated read-only and not destructive, `offline` admits stdio servers only. Deferred: OAuth, project-level configs and their trust gate, resources and prompts, server notifications, elicitation and sampling, request cancellation.
+
 ### Interrupting a turn
 
 Ctrl-C stops the turn that is running. The transcript stops where it is, `◆ interrupted by
@@ -222,6 +251,7 @@ Context size is measured from the server-reported prompt size. When it passes `c
 | `src/web_fetch.rs` | The guarded fetch-and-clean pipeline and the Crawl4AI fallback. |
 | `src/ssrf.rs` | The SSRF guard: scheme allowlist, address ranges, DNS pinning. |
 | `src/skills.rs` | Skill discovery, frontmatter parse, validation, registry. |
+| `src/mcp.rs` | The MCP config, the stdio and HTTP clients, the tool registry. |
 | `src/compaction.rs` | History summarization. |
 | `src/ui.rs` | Terminal renderer. |
 | `engines/` | Engine containers, model recipes, benchmarks. |

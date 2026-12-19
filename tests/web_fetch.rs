@@ -11,6 +11,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use clanker::codemode::CodemodeStore;
+use clanker::mcp::McpRegistry;
 use clanker::ssrf;
 use clanker::tools::ApprovalGate;
 use clanker::tools::Decision;
@@ -53,6 +54,7 @@ async fn fetch_url(config: &WebConfig, url: &str) -> Result<ToolOutput, String> 
             store: &CodemodeStore::default(),
             web: config,
             taint: &Taint::default(),
+            mcp: &McpRegistry::default(),
         },
     )
     .await
@@ -484,6 +486,7 @@ async fn a_successful_fetch_sets_the_taint_flag() -> anyhow::Result<()> {
             store: &CodemodeStore::default(),
             web: &config(),
             taint: &taint,
+            mcp: &McpRegistry::default(),
         },
     )
     .await
@@ -516,6 +519,7 @@ async fn a_fetch_inside_a_script_taints_the_scripts_bash_call() -> anyhow::Resul
             store: &CodemodeStore::default(),
             web: &config(),
             taint: &taint,
+            mcp: &McpRegistry::default(),
         },
     )
     .await

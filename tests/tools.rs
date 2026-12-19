@@ -3,6 +3,7 @@ mod common;
 use clanker::agent::Output;
 use clanker::codemode::CodemodeStore;
 use clanker::llamacpp_client::{ChatCompletionTool, FunctionTool};
+use clanker::mcp::McpRegistry;
 use clanker::tools::{
     ApprovalGate, BASH_DEFAULT_TIMEOUT_SECS, BLOCKED, BashArgs, Decision, ReadFileArgs, SchemaMode,
     TOOL_BASH, TOOL_CODEMODE, TOOL_EDIT_FILE, TOOL_GREP, TOOL_LIST_DIR, TOOL_READ_FILE,
@@ -50,6 +51,7 @@ async fn call(policy: ToolPolicy, root: &Path, name: &str, args: Value) -> ToolC
                 store: &CodemodeStore::default(),
                 web: &WebConfig::default(),
                 taint: &Taint::default(),
+                mcp: &McpRegistry::default(),
             },
         )
         .await,
@@ -75,6 +77,7 @@ async fn call_in(
                 store: &CodemodeStore::default(),
                 web: &WebConfig::default(),
                 taint: &Taint::default(),
+                mcp: &McpRegistry::default(),
             },
         )
         .await,
@@ -104,6 +107,7 @@ async fn data_of(
             store: &CodemodeStore::default(),
             web: &WebConfig::default(),
             taint: &Taint::default(),
+            mcp: &McpRegistry::default(),
         },
     )
     .await?
@@ -804,6 +808,7 @@ async fn test_tool_call_bash_failure_output() -> anyhow::Result<()> {
             store: &CodemodeStore::default(),
             web: &WebConfig::default(),
             taint: &Taint::default(),
+            mcp: &McpRegistry::default(),
         },
     )
     .await
@@ -1216,6 +1221,7 @@ async fn test_read_only_dispatch_refuses_write_tools() -> anyhow::Result<()> {
                 store: &CodemodeStore::default(),
                 web: &WebConfig::default(),
                 taint: &Taint::default(),
+                mcp: &McpRegistry::default(),
             },
         )
         .await
@@ -1268,6 +1274,7 @@ async fn test_handle_tool_call_rejects_invalid_args() -> anyhow::Result<()> {
                 store: &CodemodeStore::default(),
                 web: &WebConfig::default(),
                 taint: &Taint::default(),
+                mcp: &McpRegistry::default(),
             },
         )
         .await
@@ -1292,6 +1299,7 @@ async fn test_handle_tool_call_rejects_unknown_tool() -> anyhow::Result<()> {
             store: &CodemodeStore::default(),
             web: &WebConfig::default(),
             taint: &Taint::default(),
+            mcp: &McpRegistry::default(),
         },
     )
     .await
@@ -1314,6 +1322,7 @@ async fn test_handle_tool_call_rejects_unknown_tool() -> anyhow::Result<()> {
             store: &CodemodeStore::default(),
             web: &WebConfig::default(),
             taint: &Taint::default(),
+            mcp: &McpRegistry::default(),
         },
     )
     .await
@@ -2099,6 +2108,7 @@ async fn test_ask_gate_allow_runs_the_command() -> anyhow::Result<()> {
             store: &CodemodeStore::default(),
             web: &WebConfig::default(),
             taint: &Taint::default(),
+            mcp: &McpRegistry::default(),
         },
     )
     .await
@@ -2123,6 +2133,7 @@ async fn test_ask_gate_block_does_not_run_the_command() -> anyhow::Result<()> {
             store: &CodemodeStore::default(),
             web: &WebConfig::default(),
             taint: &Taint::default(),
+            mcp: &McpRegistry::default(),
         },
     )
     .await
@@ -2152,6 +2163,7 @@ async fn test_a_rejected_bash_call_never_asks_the_user() -> anyhow::Result<()> {
             store: &CodemodeStore::default(),
             web: &WebConfig::default(),
             taint: &Taint::default(),
+            mcp: &McpRegistry::default(),
         },
     )
     .await
@@ -2181,6 +2193,7 @@ async fn test_read_only_refuses_bash_without_asking_the_user() -> anyhow::Result
             store: &CodemodeStore::default(),
             web: &WebConfig::default(),
             taint: &Taint::default(),
+            mcp: &McpRegistry::default(),
         },
     )
     .await

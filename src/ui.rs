@@ -18,26 +18,17 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::oneshot;
 use tracing::debug;
+
 const RESET: &str = "\x1b[0m";
-
 const CLEAR_LINE: &str = "\r\x1b[2K";
-
 const BOLD: &str = "1";
-
 const DIM: &str = "2";
-
 const DIM_ITALIC: &str = "2;3";
-
 const RED: &str = "31";
-
 const GREEN: &str = "32";
-
 const YELLOW: &str = "33";
-
 const CYAN: &str = "36";
-
 const BOLD_MAGENTA: &str = "1;35";
-
 const MAX_TITLE_CHARS: usize = 100;
 
 /// Minimum interval between two repaints of a streaming message: tokens
@@ -335,6 +326,15 @@ impl Ui {
         self.paint(
             DIM,
             &format!("◆ skills: {loaded} loaded · {warnings} warnings"),
+        )
+    }
+
+    /// One line naming the MCP servers that connected, the tools they offer
+    /// and the warnings of the servers that failed.
+    pub fn mcp_summary(&self, servers: usize, tools: usize, warnings: usize) -> String {
+        self.paint(
+            DIM,
+            &format!("◆ mcp: {servers} servers, {tools} tools · {warnings} warnings"),
         )
     }
 
