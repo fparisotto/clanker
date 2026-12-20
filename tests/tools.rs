@@ -506,8 +506,9 @@ async fn test_tool_call_write_file_new_path() -> anyhow::Result<()> {
 
     let escape = tempdir.path().join("missing/../../escape.txt");
     let args = json!({"path": escape, "content": "hello"});
-    // The ancestor `missing` does not exist, so the write itself fails here. The resolved
-    // check is covered by test_tool_call_write_file_refuses_parent_escape.
+    // The '..' tail resolves outside the root: the lexical check refuses it
+    // before anything is created. The same shape with an existing ancestor is
+    // covered by test_tool_call_write_file_refuses_parent_escape.
     assert!(
         call(ToolPolicy::Full, tempdir.path(), TOOL_WRITE_FILE, args)
             .await
@@ -557,20 +558,114 @@ async fn test_tool_call_write_file_refuses_symlink_escape() -> anyhow::Result<()
     std::os::unix::fs::symlink(outside.path(), root.path().join("link"))?;
     std::os::unix::fs::symlink(&inner, root.path().join("inner_link"))?;
 
-    // `root/link` points outside: canonicalize follows it, so the write is refused.
+    // `root/link` points outside: the component is a symlink, refused.
     let args = json!({"path": root.path().join("link/x.txt"), "content": "x"});
     let err = call(ToolPolicy::Full, root.path(), TOOL_WRITE_FILE, args)
         .await
         .expect_err("symlink escape");
-    assert!(err.contains("is not a child of root dir"), "{err}");
+    assert!(err.contains("contains a symlink"), "{err}");
     assert!(!tokio::fs::try_exists(outside.path().join("x.txt")).await?);
 
-    // A link that stays inside the root is a normal write.
+    // A symlinked parent is refused even when it stays inside the root: the
+    // write boundary resolves no symlinks at all.
     let args = json!({"path": root.path().join("inner_link/ok.txt"), "content": "x"});
-    call(ToolPolicy::Full, root.path(), TOOL_WRITE_FILE, args)
+    let err = call(ToolPolicy::Full, root.path(), TOOL_WRITE_FILE, args)
         .await
-        .expect("inside link");
-    assert_eq!(tokio::fs::read_to_string(inner.join("ok.txt")).await?, "x");
+        .expect_err("symlinked parent");
+    assert!(err.contains("contains a symlink"), "{err}");
+    assert!(!tokio::fs::try_exists(inner.join("ok.txt")).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_tool_call_write_file_refuses_dangling_symlink() -> anyhow::Result<()> {
+    // The escape the old check-then-write allowed: `out` is a dangling
+    // symlink, the containment check saw a missing path, and the write
+    // followed the link outside the root.
+    let root = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    let outside_target = outside.path().join("outside.txt");
+    std::os::unix::fs::symlink(&outside_target, root.path().join("out"))?;
+    let args = json!({"path": root.path().join("out"), "content": "escaped"});
+    let err = call(ToolPolicy::Full, root.path(), TOOL_WRITE_FILE, args)
+        .await
+        .expect_err("dangling symlink");
+    assert!(err.contains("contains a symlink"), "{err}");
+    assert!(
+        !tokio::fs::try_exists(&outside_target).await?,
+        "the write must not reach through the dangling symlink"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_tool_call_write_file_refuses_dangling_symlink_parent() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    let missing = outside.path().join("missing-dir");
+    std::os::unix::fs::symlink(&missing, root.path().join("link"))?;
+    let args = json!({"path": root.path().join("link/file.txt"), "content": "escaped"});
+    let err = call(ToolPolicy::Full, root.path(), TOOL_WRITE_FILE, args)
+        .await
+        .expect_err("dangling symlink parent");
+    assert!(err.contains("contains a symlink"), "{err}");
+    assert!(
+        !tokio::fs::try_exists(&missing).await?,
+        "the write must not create the dangling link's target"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_tool_call_edit_file_refuses_symlinked_paths() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+
+    // A dangling symlink as the target: refused, nothing created.
+    let outside = tempfile::tempdir()?;
+    let outside_target = outside.path().join("outside.txt");
+    std::os::unix::fs::symlink(&outside_target, root.path().join("dangle"))?;
+    let args =
+        json!({"path": root.path().join("dangle"), "edits": [{"oldText": "a", "newText": "b"}]});
+    let err = call(ToolPolicy::Full, root.path(), TOOL_EDIT_FILE, args)
+        .await
+        .expect_err("dangling symlink");
+    assert!(err.contains("contains a symlink"), "{err}");
+    assert!(!tokio::fs::try_exists(&outside_target).await?);
+
+    // A symlinked parent, inside the root: also refused.
+    let dir = root.path().join("dir");
+    tokio::fs::create_dir(&dir).await?;
+    tokio::fs::write(dir.join("f.txt"), "beta\n").await?;
+    std::os::unix::fs::symlink(&dir, root.path().join("dirlink"))?;
+    tokio::fs::write(dir.join("f.txt"), "beta\n").await?;
+    let args = json!({"path": root.path().join("dirlink/f.txt"), "edits": [{"oldText": "beta", "newText": "gamma"}]});
+    let err = call(ToolPolicy::Full, root.path(), TOOL_EDIT_FILE, args)
+        .await
+        .expect_err("symlinked parent");
+    assert!(err.contains("contains a symlink"), "{err}");
+    assert_eq!(
+        tokio::fs::read_to_string(dir.join("f.txt")).await?,
+        "beta\n",
+        "the edit must not reach through the symlinked parent"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_tool_call_write_file_keeps_the_original_mode() -> anyhow::Result<()> {
+    // The atomic replace must not reset the mode of an existing file.
+    use std::os::unix::fs::PermissionsExt;
+    let tempdir = tempfile::tempdir()?;
+    let target = tempdir.path().join("script.sh");
+    tokio::fs::write(&target, "old\n").await?;
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))?;
+    let args = json!({"path": target, "content": "new\n"});
+    call(ToolPolicy::Full, tempdir.path(), TOOL_WRITE_FILE, args)
+        .await
+        .expect("overwrite");
+    let mode = std::fs::metadata(&target)?.permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o755, "the mode must survive the atomic replace");
+    assert_eq!(tokio::fs::read_to_string(&target).await?, "new\n");
     Ok(())
 }
 

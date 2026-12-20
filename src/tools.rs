@@ -2,13 +2,25 @@
 //! approval gate of the bash tool, and the dispatch that executes the calls.
 
 use std::collections::BTreeMap;
+use std::ffi::CStr;
+use std::ffi::CString;
+use std::ffi::OsString;
+use std::io::Read;
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::fd::FromRawFd;
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use crate::agent::Output;
 use crate::agent::{escape_attr, escape_xml};
@@ -1692,41 +1704,362 @@ fn web_fetch_tool(mode: SchemaMode) -> FunctionTool {
     }
 }
 
-async fn is_inside_root(root: &Path, path: &Path) -> anyhow::Result<bool> {
-    let canonical_root = tokio::fs::canonicalize(root).await?;
-    let mut existing = path;
-    let mut missing = Vec::new();
-    while !tokio::fs::try_exists(existing).await? {
-        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
-            return Ok(false);
-        };
-        missing.push(name);
-        existing = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
+// ---------------------------------------------------------------------------
+// The write boundary of `write_file` and `edit_file`
+//
+// The target is resolved as an `openat` chain from the session root: every
+// component is opened `O_NOFOLLOW`, so a symlink — dangling or not, final
+// component or parent — is refused by the kernel, and `.`/`..` are resolved
+// lexically before anything is created, so a refused path leaves nothing
+// behind. The writes happen on the pinned fds, so nothing can swap the path
+// between check and use. The replace is a temp file in the pinned parent,
+// renamed over the target: a failed write leaves the original untouched.
+// ---------------------------------------------------------------------------
+
+/// `openat` with an explicit mode.
+fn openat(
+    dirfd: libc::c_int,
+    name: &CStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> std::io::Result<libc::c_int> {
+    // Safety: `name` is NUL-terminated by `CStr`; `dirfd` is valid for the call.
+    let fd = unsafe { libc::openat(dirfd, name.as_ptr(), flags, mode) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    let mut canonical_path = tokio::fs::canonicalize(existing).await?;
-    canonical_path.extend(missing.iter().rev());
-    Ok(canonical_path.starts_with(&canonical_root))
+    Ok(fd)
 }
 
-async fn ensure_inside_root(root_dir: &Path, path: &Path) -> Result<(), String> {
-    if !is_inside_root(root_dir, path).await.map_err(|err| {
-        format!(
-            "Fail to check if path '{}' is inside root dir '{}', error: {err}",
-            path.display(),
-            root_dir.display()
-        )
-    })? {
-        return Err(format!(
-            "Path '{}' is not a child of root dir '{}', only sub paths are allowed",
-            path.display(),
-            root_dir.display()
-        ));
+/// `mkdirat` under `dirfd`.
+fn mkdirat(dirfd: libc::c_int, name: &CStr, mode: libc::mode_t) -> std::io::Result<()> {
+    // Safety: `name` is NUL-terminated; `dirfd` is valid for the call.
+    let result = unsafe { libc::mkdirat(dirfd, name.as_ptr(), mode) };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// `renameat` between two directory fds.
+fn renameat(
+    olddirfd: libc::c_int,
+    old: &CStr,
+    newdirfd: libc::c_int,
+    new: &CStr,
+) -> std::io::Result<()> {
+    // Safety: both names are NUL-terminated; both fds are valid for the call.
+    let result = unsafe { libc::renameat(olddirfd, old.as_ptr(), newdirfd, new.as_ptr()) };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// `unlinkat` under `dirfd`.
+fn unlinkat(dirfd: libc::c_int, name: &CStr) -> std::io::Result<()> {
+    // Safety: `name` is NUL-terminated; `dirfd` is valid for the call.
+    let result = unsafe { libc::unlinkat(dirfd, name.as_ptr(), 0) };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// `fchmod` on an open fd.
+fn fchmod(fd: libc::c_int, mode: libc::mode_t) -> std::io::Result<()> {
+    // Safety: `fd` is a valid open fd for the call.
+    let result = unsafe { libc::fchmod(fd, mode) };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// `fstatat` under `dirfd` with explicit flags.
+fn fstatat(dirfd: libc::c_int, name: &CStr, flags: libc::c_int) -> std::io::Result<libc::stat> {
+    // Safety: `name` is NUL-terminated; `dirfd` is valid for the call; the
+    // zeroed `stat` is plain storage `fstatat` fills.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    let result = unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut stat, flags) };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(stat)
+}
+
+/// One resolved write target under the session root: the pinned parent
+/// directory and the final component. The fd belongs to the value; `Drop`
+/// closes it.
+struct RootTarget {
+    dir_fd: libc::c_int,
+    name: CString,
+}
+
+impl Drop for RootTarget {
+    fn drop(&mut self) {
+        // Safety: `dir_fd` is opened once per target and closed here, the
+        // only place that closes it.
+        unsafe {
+            libc::close(self.dir_fd);
+        }
+    }
+}
+
+impl RootTarget {
+    /// Resolve `path` under `root` for reading and writing: the canonical
+    /// root fd, descended component by component with `mkdirat` for missing
+    /// parents, and the final component kept as a name.
+    fn resolve(root: &Path, path: &Path) -> Result<Self, String> {
+        let canonical_root = std::fs::canonicalize(root)
+            .map_err(|err| format!("Cannot resolve root dir '{}': {err}", root.display()))?;
+        let names = lexical_names(&canonical_root, path)?;
+        let parents = &names[..names.len() - 1];
+        let name = &names[names.len() - 1];
+        let root_c = CString::new(canonical_root.as_os_str().as_bytes())
+            .map_err(|_| "The root dir path contains a NUL byte".to_owned())?;
+        let mut dir_fd = openat(
+            libc::AT_FDCWD,
+            &root_c,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            0,
+        )
+        .map_err(|err| format!("Cannot open root dir '{}': {err}", canonical_root.display()))?;
+        for parent in parents {
+            let next = match descend_dir(dir_fd, parent, path) {
+                Ok(next) => next,
+                Err(err) => {
+                    // Safety: `dir_fd` is this value's fd; the partial chain
+                    // closes before the error leaves.
+                    unsafe {
+                        libc::close(dir_fd);
+                    }
+                    return Err(err);
+                }
+            };
+            // Safety: `dir_fd` is this value's fd and `next` replaces it.
+            unsafe {
+                libc::close(dir_fd);
+            }
+            dir_fd = next;
+        }
+        Ok(Self {
+            dir_fd,
+            name: name.clone(),
+        })
+    }
+
+    /// The target's content: it must exist as a regular file.
+    fn read(&self, path: &Path) -> Result<String, String> {
+        let display = path.display();
+        let fd = openat(
+            self.dir_fd,
+            &self.name,
+            libc::O_RDONLY | libc::O_NOFOLLOW,
+            0,
+        )
+        .map_err(|err| {
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                format!("Could not read file at '{display}': {err}")
+            } else {
+                component_error_at(self.dir_fd, path, &self.name, err)
+            }
+        })?;
+        let stat = match fstatat(self.dir_fd, &self.name, libc::AT_SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(err) => {
+                // Safety: `fd` is this call's fd and no one else closes it.
+                unsafe {
+                    libc::close(fd);
+                }
+                return Err(format!("Failed to stat '{display}': {err}"));
+            }
+        };
+        if !stat_is(stat.st_mode, libc::S_IFREG) {
+            // Safety: `fd` is this call's fd, the target is not a regular
+            // file, and no one else closes it.
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(format!("Target '{display}' is not a regular file"));
+        }
+        // Safety: `fd` is valid and unowned; `OwnedFd` takes it over and
+        // closes it on drop.
+        let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let mut content = String::new();
+        file.read_to_string(&mut content)
+            .map_err(|err| format!("Could not read file at '{display}': {err}"))?;
+        Ok(content)
+    }
+
+    /// Replace the target with `content`: a temp file in the pinned parent,
+    /// written in full, the original's mode kept when it exists, then renamed
+    /// over it. A failure anywhere leaves the original untouched.
+    fn write_atomic(&self, path: &Path, content: &str) -> Result<(), String> {
+        let display = path.display();
+        let original_mode = match fstatat(self.dir_fd, &self.name, libc::AT_SYMLINK_NOFOLLOW) {
+            Ok(stat) => {
+                if stat_is(stat.st_mode, libc::S_IFLNK) {
+                    return Err(symlink_error(path, &self.name));
+                }
+                if !stat_is(stat.st_mode, libc::S_IFREG) {
+                    return Err(format!("Target '{display}' is not a regular file"));
+                }
+                Some(stat.st_mode & 0o7777)
+            }
+            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => None,
+            Err(err) => return Err(format!("Failed to stat '{display}': {err}")),
+        };
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let tmp = CString::new(format!(".clanker-write-{}-{nanos}.tmp", std::process::id()))
+            .map_err(|err| format!("Failed to build a temp name for '{display}': {err}"))?;
+        let result = (|| -> std::io::Result<()> {
+            // Safety: `openat`'s fd is valid and unowned; `OwnedFd` takes it
+            // over and closes it on drop, on success and failure alike.
+            let mut file = std::fs::File::from(unsafe {
+                OwnedFd::from_raw_fd(openat(
+                    self.dir_fd,
+                    &tmp,
+                    libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+                    0o666,
+                )?)
+            });
+            file.write_all(content.as_bytes())?;
+            if let Some(mode) = original_mode {
+                fchmod(file.as_raw_fd(), mode)?;
+            }
+            renameat(self.dir_fd, &tmp, self.dir_fd, &self.name)
+        })();
+        match result {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let _ = unlinkat(self.dir_fd, &tmp);
+                Err(format!("Failed to write '{display}': {err}"))
+            }
+        }
+    }
+}
+
+/// The file-type check of a `stat` mode: `mode & S_IFMT == kind`.
+fn stat_is(mode: libc::mode_t, kind: libc::mode_t) -> bool {
+    mode & libc::S_IFMT == kind
+}
+
+/// Open one parent component under `dirfd`, creating it when missing:
+/// `O_NOFOLLOW` refuses a symlink at the kernel, and the retry after a
+/// racing `mkdirat` re-checks it, so a swapped component cannot slip in.
+fn descend_dir(dirfd: libc::c_int, name: &CStr, path: &Path) -> Result<libc::c_int, String> {
+    let display = path.display();
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+    match openat(dirfd, name, flags, 0) {
+        Ok(fd) => Ok(fd),
+        Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {
+            match mkdirat(dirfd, name, 0o777) {
+                Ok(()) => {}
+                Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
+                Err(err) => {
+                    return Err(format!(
+                        "Failed to create directory '{}' of '{display}': {err}",
+                        name.to_string_lossy()
+                    ));
+                }
+            }
+            openat(dirfd, name, flags, 0).map_err(|err| component_error_at(dirfd, path, name, err))
+        }
+        Err(err) => Err(component_error_at(dirfd, path, name, err)),
+    }
+}
+
+/// The error of one refused component. `O_NOFOLLOW` refuses a symlink with
+/// `ELOOP`, but `O_DIRECTORY` over a symlink-to-directory can report
+/// `ENOTDIR` first, so the no-follow stat decides: a link is the symlink
+/// refusal, anything else is the syscall's own error.
+fn component_error_at(dirfd: libc::c_int, path: &Path, name: &CStr, err: std::io::Error) -> String {
+    let is_link = err.raw_os_error() == Some(libc::ELOOP)
+        || (err.raw_os_error() == Some(libc::ENOTDIR)
+            && fstatat(dirfd, name, libc::AT_SYMLINK_NOFOLLOW)
+                .is_ok_and(|stat| stat_is(stat.st_mode, libc::S_IFLNK)));
+    if is_link {
+        symlink_error(path, name)
+    } else {
+        format!(
+            "Failed to open '{}' of '{}': {err}",
+            name.to_string_lossy(),
+            path.display()
+        )
+    }
+}
+
+fn symlink_error(path: &Path, name: &CStr) -> String {
+    format!(
+        "Path '{}' contains a symlink ('{}'): write and edit refuse \
+         symlinked paths, dangling or not",
+        path.display(),
+        name.to_string_lossy()
+    )
+}
+
+/// The component names of `path` under `canonical_root`, with `.` dropped
+/// and `..` resolved lexically: an absolute target must sit under the root,
+/// a relative target must not pop above it. Nothing touches the filesystem,
+/// so a refused path leaves nothing behind.
+fn lexical_names(canonical_root: &Path, path: &Path) -> Result<Vec<CString>, String> {
+    let outside = || {
+        format!(
+            "Path '{}' is not a child of root dir '{}', only sub paths are allowed",
+            path.display(),
+            canonical_root.display()
+        )
+    };
+    let mut stack: Vec<OsString> = Vec::new();
+    if path.is_absolute() {
+        for component in path.components() {
+            match component {
+                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+                Component::ParentDir => {
+                    stack.pop();
+                }
+                Component::Normal(name) => stack.push(name.to_owned()),
+            }
+        }
+        let root_names: Vec<OsString> = canonical_root
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => Some(name.to_owned()),
+                _ => None,
+            })
+            .collect();
+        if !stack.starts_with(&root_names) {
+            return Err(outside());
+        }
+        stack.drain(..root_names.len());
+    } else {
+        for component in path.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if stack.is_empty() {
+                        return Err(outside());
+                    }
+                    stack.pop();
+                }
+                Component::Normal(name) => stack.push(name.to_owned()),
+                _ => return Err(outside()),
+            }
+        }
+    }
+    if stack.is_empty() {
+        return Err(format!("Path '{}' is the root dir itself", path.display()));
+    }
+    stack
+        .iter()
+        .map(|name| {
+            CString::new(name.as_os_str().as_bytes())
+                .map_err(|_| format!("Path '{}' contains a NUL byte", path.display()))
+        })
+        .collect()
 }
 
 /// The structured result of `bash`: the exit code and the output streams, as
@@ -1793,22 +2126,16 @@ async fn bash_output(args: &BashArgs) -> Result<ToolOutput, String> {
 async fn write_file_output(root_dir: &Path, args: &WriteFileArgs) -> Result<ToolOutput, String> {
     let path_str = args.path.as_str();
     let path = std::path::Path::new(path_str);
-    ensure_inside_root(root_dir, path).await?;
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(parent_dir) = parent {
-        tokio::fs::create_dir_all(parent_dir)
-            .await
-            .map_err(|e| format!("Failed to create parent directories for {path_str}: {e}"))?;
-    }
-    let content = args.content.as_str();
-    tokio::fs::write(path, content)
-        .await
-        .map_err(|e| format!("Failed to save content to path {path_str}: {e}"))?;
+    let target = RootTarget::resolve(root_dir, path)?;
+    target.write_atomic(path, args.content.as_str())?;
     Ok(ToolOutput {
-        text: format!("Successfully wrote {} bytes to {path_str}", content.len()),
+        text: format!(
+            "Successfully wrote {} bytes to {path_str}",
+            args.content.len()
+        ),
         data: Some(json!({
             "path": path_str,
-            "bytes_written": content.len(),
+            "bytes_written": args.content.len(),
         })),
     })
 }
@@ -2179,19 +2506,14 @@ async fn grep_output(args: &GrepArgs) -> Result<ToolOutput, String> {
 /// text reports. All-or-nothing: any failed precondition returns `Err`.
 async fn edit_file_output(root_dir: &Path, args: &EditFileArgs) -> Result<ToolOutput, String> {
     let path = Path::new(&args.path);
-    ensure_inside_root(root_dir, path).await?;
 
     let edits = &args.edits;
     if edits.is_empty() {
         return Err("Missing or invalid 'edits' argument (must be a non-empty array)".to_owned());
     }
 
-    let old_content = tokio::fs::read_to_string(&path).await.map_err(|e| {
-        format!(
-            "Could not read file at path: {}, error: {e}",
-            path.to_string_lossy()
-        )
-    })?;
+    let target = RootTarget::resolve(root_dir, path)?;
+    let old_content = target.read(path)?;
 
     let mut spans: Vec<(usize, usize, usize, Edit)> = Vec::with_capacity(edits.len());
     for (edit_index, edit) in edits.iter().enumerate() {
@@ -2235,12 +2557,7 @@ async fn edit_file_output(root_dir: &Path, args: &EditFileArgs) -> Result<ToolOu
         );
     }
 
-    tokio::fs::write(&path, new_content).await.map_err(|e| {
-        format!(
-            "Could not write new content at path: {}, error: {e}",
-            path.to_string_lossy()
-        )
-    })?;
+    target.write_atomic(path, &new_content)?;
     Ok(ToolOutput {
         text: format!(
             "Successfully replaced {} block(s) in {}",
