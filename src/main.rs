@@ -857,7 +857,7 @@ async fn run_turn(
     let turn = turn?;
     if turn.is_interrupted() {
         // Dropping the future closes the response stream and kills the running
-        // command (`kill_on_drop`).
+        // command's process group.
         response.abort();
         let filled = state.lock().await.fill_unanswered_tool_calls(INTERRUPTED);
         debug!("turn interrupted by Ctrl-C, {filled} tool calls answered as interrupted");

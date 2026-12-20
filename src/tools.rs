@@ -13,6 +13,7 @@ use std::os::fd::FromRawFd;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -55,7 +56,6 @@ use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
 use tokio::io::BufReader;
-use tokio::process::Command;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -2216,6 +2216,26 @@ fn lexical_names(canonical_root: &Path, path: &Path) -> Result<Vec<CString>, Str
         .collect()
 }
 
+/// The bash child, killed as a process group when dropped: `kill_on_drop`
+/// takes only the direct child, so a timeout or a cancelled turn would leave
+/// the command's descendants running.
+struct BashChild(tokio::process::Child);
+
+impl Drop for BashChild {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.id() {
+            // The child leads its own process group (`process_group(0)`), so
+            // its pid is the pgid, and `id()` is `Some` only while the child
+            // is unreaped, so the pid cannot have been reused.
+            // `kill_process_group` is nightly, so this is the one `unsafe`
+            // block; `kill_on_drop` still takes the direct child.
+            unsafe {
+                libc::killpg(pid as i32, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 /// The structured result of `bash`: the exit code and the output streams, as
 /// Pi reports them. A failed command is a value, not an error: the model
 /// reads the `--- FAILED ---` text, a script reads `exit_code`.
@@ -2225,23 +2245,32 @@ async fn bash_output(args: &BashArgs) -> Result<ToolOutput, String> {
     let Some(bash) = BASH.as_ref() else {
         return Err(NO_BASH.to_owned());
     };
-    let mut child = Command::new(bash)
+    let mut process = std::process::Command::new(bash);
+    process
         .arg("-c")
         .arg(command)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|err| format!("Failed to spawn command, error: {err}"))?;
+        // The child leads its own process group, so the drop's `killpg` takes
+        // the whole tree, not just the direct child.
+        .process_group(0);
+    let mut child = BashChild(
+        tokio::process::Command::from(process)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|err| format!("Failed to spawn command, error: {err}"))?,
+    );
 
     // Drain both pipes while the command runs: the caps apply to the stream,
     // so a chatty command cannot exhaust memory before they apply.
     let stdout = child
+        .0
         .stdout
         .take()
         .ok_or_else(|| "The command's stdout pipe is missing".to_owned())?;
     let stderr = child
+        .0
         .stderr
         .take()
         .ok_or_else(|| "The command's stderr pipe is missing".to_owned())?;
@@ -2257,7 +2286,7 @@ async fn bash_output(args: &BashArgs) -> Result<ToolOutput, String> {
     ));
 
     let duration = Duration::from_secs(limit.unwrap_or(BASH_DEFAULT_TIMEOUT_SECS));
-    let status = match timeout(duration, child.wait()).await {
+    let status = match timeout(duration, child.0.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(err)) => return Err(format!("Failed to wait on child: {err}")),
         Err(_) => {

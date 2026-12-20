@@ -970,6 +970,32 @@ async fn test_tool_call_bash_timeout_kills_command() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn test_tool_call_bash_timeout_kills_the_process_tree() -> anyhow::Result<()> {
+    // The bash child leads its own process group, so the timeout's kill takes
+    // the whole tree: a background descendant does not survive it.
+    let marker = std::env::temp_dir().join(format!("clanker-tree-{}", std::process::id()));
+    let _ = std::fs::remove_file(&marker);
+    let command = format!(
+        "(sleep 2 && touch '{path}') & sleep 5",
+        path = marker.display()
+    );
+    let args = json!({"command": command, "timeout": 1});
+    let err = call(ToolPolicy::Full, Path::new("/"), TOOL_BASH, args)
+        .await
+        .expect_err("timeout");
+    assert!(err.contains("and was killed"), "{err}");
+    // The descendant would touch the marker at two seconds; give it that long
+    // after the kill, then check it never did.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        !marker.exists(),
+        "the background descendant survived the timeout"
+    );
+    let _ = std::fs::remove_file(&marker);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_tool_call_bash_timeout_string() -> anyhow::Result<()> {
     // A timeout the model sent as a numeric string is accepted.
     let args = json!({"command": "sleep 0.2", "timeout": "5"});
