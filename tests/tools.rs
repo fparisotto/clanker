@@ -996,6 +996,45 @@ async fn test_tool_call_bash_timeout_kills_the_process_tree() -> anyhow::Result<
 }
 
 #[tokio::test]
+async fn test_tool_call_bash_kills_background_job_after_shell_exits() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let marker = root.path().join("marker");
+    let command = format!(
+        "(sleep 1 && touch '{}') >/dev/null 2>&1 &",
+        marker.display()
+    );
+    let args = json!({"command": command, "timeout": 5});
+    call(ToolPolicy::Full, Path::new("/"), TOOL_BASH, args)
+        .await
+        .expect("the shell exits while its background job is pending");
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(
+        !marker.exists(),
+        "the background job survived after the shell exited"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_tool_call_bash_cancellation_kills_reaped_process_group() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let marker = root.path().join("marker");
+    let command = format!("(sleep 1 && touch '{}') &", marker.display());
+    let args = json!({"command": command, "timeout": 5});
+    let task =
+        tokio::spawn(async move { call(ToolPolicy::Full, Path::new("/"), TOOL_BASH, args).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    task.abort();
+    let _ = task.await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(
+        !marker.exists(),
+        "cancellation left a descendant in the reaped process group"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_tool_call_bash_timeout_string() -> anyhow::Result<()> {
     // A timeout the model sent as a numeric string is accepted.
     let args = json!({"command": "sleep 0.2", "timeout": "5"});

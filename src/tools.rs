@@ -2222,20 +2222,75 @@ fn lexical_names(canonical_root: &Path, path: &Path) -> Result<Vec<CString>, Str
 /// The bash child, killed as a process group when dropped: `kill_on_drop`
 /// takes only the direct child, so a timeout or a cancelled turn would leave
 /// the command's descendants running.
-struct BashChild(tokio::process::Child);
+struct BashChild {
+    child: tokio::process::Child,
+    pgid: i32,
+    group_killed: bool,
+}
+
+impl BashChild {
+    async fn wait_for_exit(&self) -> std::io::Result<()> {
+        loop {
+            if self.poll_exit()? {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn poll_exit(&self) -> std::io::Result<bool> {
+        // Safety: `siginfo_t` is plain storage that `waitid` initializes.
+        // `WNOWAIT` leaves the child waitable, so its pid and pgid cannot be
+        // reused before the group is signaled and `Child::wait` reaps it.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                self.pgid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if result == 0 {
+            // Safety: a successful `waitid` call initialized `info`; for a
+            // child exit event the pid member of the siginfo union is valid.
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+
+    fn kill_group(&mut self) -> std::io::Result<()> {
+        if self.group_killed {
+            return Ok(());
+        }
+        // The child leads its own process group (`process_group(0)`), so the
+        // pid captured at spawn is the pgid. A surviving descendant keeps that
+        // group alive; if no group remains, ESRCH means there is nothing to kill.
+        // `kill_process_group` is nightly, so this is the one `unsafe` block;
+        // `kill_on_drop` still takes the direct child as a fallback.
+        let result = unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
+        if result == 0 {
+            self.group_killed = true;
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            self.group_killed = true;
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }
+}
 
 impl Drop for BashChild {
     fn drop(&mut self) {
-        if let Some(pid) = self.0.id() {
-            // The child leads its own process group (`process_group(0)`), so
-            // its pid is the pgid, and `id()` is `Some` only while the child
-            // is unreaped, so the pid cannot have been reused.
-            // `kill_process_group` is nightly, so this is the one `unsafe`
-            // block; `kill_on_drop` still takes the direct child.
-            unsafe {
-                libc::killpg(pid as i32, libc::SIGKILL);
-            }
-        }
+        let _ = self.kill_group();
     }
 }
 
@@ -2258,40 +2313,68 @@ async fn bash_output(args: &BashArgs) -> Result<ToolOutput, String> {
         // The child leads its own process group, so the drop's `killpg` takes
         // the whole tree, not just the direct child.
         .process_group(0);
-    let mut child = BashChild(
-        tokio::process::Command::from(process)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|err| format!("Failed to spawn command, error: {err}"))?,
-    );
+    let child = tokio::process::Command::from(process)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|err| format!("Failed to spawn command, error: {err}"))?;
+    let pgid = child
+        .id()
+        .map(|pid| pid as i32)
+        .ok_or_else(|| "The bash child has no process group id".to_owned())?;
+    let mut child = BashChild {
+        child,
+        pgid,
+        group_killed: false,
+    };
 
     // Drain both pipes while the command runs: the caps apply to the stream,
     // so a chatty command cannot exhaust memory before they apply.
     let stdout = child
-        .0
+        .child
         .stdout
         .take()
         .ok_or_else(|| "The command's stdout pipe is missing".to_owned())?;
     let stderr = child
-        .0
+        .child
         .stderr
         .take()
         .ok_or_else(|| "The command's stderr pipe is missing".to_owned())?;
-    let stdout_task = tokio::spawn(drain_tail(
-        stdout,
-        BASH_MAX_OUTPUT_LINES,
-        BASH_MAX_OUTPUT_BYTES,
-    ));
-    let stderr_task = tokio::spawn(drain_tail(
-        stderr,
-        BASH_MAX_OUTPUT_LINES,
-        BASH_MAX_OUTPUT_BYTES,
-    ));
 
     let duration = Duration::from_secs(limit.unwrap_or(BASH_DEFAULT_TIMEOUT_SECS));
-    let status = match timeout(duration, child.0.wait()).await {
-        Ok(Ok(status)) => status,
-        Ok(Err(err)) => return Err(format!("Failed to wait on child: {err}")),
+    let result = timeout(duration, async {
+        let wait = async {
+            child
+                .wait_for_exit()
+                .await
+                .map_err(|err| format!("Failed to wait on child: {err}"))?;
+            child
+                .kill_group()
+                .map_err(|err| format!("Failed to kill the command's process group: {err}"))?;
+            let status = child
+                .child
+                .wait()
+                .await
+                .map_err(|err| format!("Failed to wait on child: {err}"))?;
+            Ok(status)
+        };
+        let stdout = async move {
+            drain_tail(stdout, BASH_MAX_OUTPUT_LINES, BASH_MAX_OUTPUT_BYTES)
+                .await
+                .map(|tail| tail.render())
+                .map_err(|err| format!("Failed to read the command's stdout: {err}"))
+        };
+        let stderr = async move {
+            drain_tail(stderr, BASH_MAX_OUTPUT_LINES, BASH_MAX_OUTPUT_BYTES)
+                .await
+                .map(|tail| tail.render())
+                .map_err(|err| format!("Failed to read the command's stderr: {err}"))
+        };
+        tokio::try_join!(wait, stdout, stderr)
+    })
+    .await;
+    let (status, stdout, stderr) = match result {
+        Ok(Ok(result)) => result,
+        Ok(Err(err)) => return Err(err),
         Err(_) => {
             return Err(format!(
                 "Process took longer than {:?} and was killed.",
@@ -2300,8 +2383,6 @@ async fn bash_output(args: &BashArgs) -> Result<ToolOutput, String> {
         }
     };
 
-    let stdout = join_tail(stdout_task, "stdout").await?;
-    let stderr = join_tail(stderr_task, "stderr").await?;
     let exit_code = status.code().unwrap_or(-1);
     let text = if status.success() {
         format!("--- SUCCESS ---\n\nSTDOUT:\n{stdout}\n\nSTDERR:\n{stderr}")
@@ -2338,19 +2419,6 @@ where
     }
     tail.finish_stream();
     Ok(tail)
-}
-
-/// Join one drain task: the pipes close when the command exits, so a task
-/// that is still running when the child is done has finished or failed.
-async fn join_tail(
-    task: tokio::task::JoinHandle<std::io::Result<Tail>>,
-    name: &str,
-) -> Result<String, String> {
-    let tail = task
-        .await
-        .map_err(|err| format!("Failed to read the command's {name}: {err}"))?
-        .map_err(|err| format!("Failed to read the command's {name}: {err}"))?;
-    Ok(tail.render())
 }
 
 /// The structured result of `write_file`: the path and the byte count the
