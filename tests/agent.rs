@@ -13,6 +13,7 @@ use clanker::codemode::CodemodeStore;
 use clanker::compaction::CompactionSettings;
 use clanker::llamacpp_client::{
     ChatMessage, LlamaCppClient, Model, Object, ReasoningEffort, RequestOptions, Usage,
+    parse_sse_line,
 };
 use clanker::mcp::McpRegistry;
 use clanker::skills::{Skill, SkillRegistry, SkillScope};
@@ -249,7 +250,7 @@ async fn test_execute_stops_at_max_loop() -> anyhow::Result<()> {
         delta(
             json!({"tool_calls": [{"index": 0, "id": "call_l", "type": "function",
                     "function": {"name": "list_dir", "arguments": args}}]}),
-            None,
+            Some("tool_calls"),
         ),
         usage_chunk(10, 5, None, 0),
     ]);
@@ -460,6 +461,58 @@ async fn test_execute_reports_stream_failure() -> anyhow::Result<()> {
         "{msg}"
     );
     assert_eq!(state.lock().await.history().count(), 2);
+    server.await??;
+    Ok(())
+}
+
+#[test]
+fn test_parse_sse_line_keeps_only_chunks_and_reports_the_rest() {
+    // Keep-alives and the exact done marker carry nothing; a malformed
+    // payload or a chunk that does not parse is an error, because skipping
+    // it would make a truncated stream look complete.
+    assert!(parse_sse_line(":keep-alive").is_none());
+    assert!(parse_sse_line("event: ping").is_none());
+    assert!(parse_sse_line("data: [DONE]").is_none());
+    assert!(parse_sse_line("data:").is_none());
+    assert!(parse_sse_line("data: {not json}").unwrap().is_err());
+    assert!(
+        parse_sse_line("data: {\"choices\": \"broken\"}")
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        parse_sse_line("data: {\"error\": {\"message\": \"busy\"}}")
+            .unwrap()
+            .is_err()
+    );
+    let chunk = parse_sse_line(&format!("data: {}", delta(json!({"content": "hi"}), None)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(chunk.choices.len(), 1);
+}
+
+#[tokio::test]
+async fn test_a_stream_without_a_terminal_chunk_is_an_error() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    // A truncated stream: content, then the connection ends — no finish
+    // chunk. It must not surface as a partial success.
+    let body = format!("data: {}\n\n", delta(json!({"content": "hi"}), None));
+    let (url, server) = fake_server(vec![body]).await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
+    let (tx, _rx) = mpsc::channel(100);
+    let err = execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+        &WebConfig::default(),
+    )
+    .await
+    .expect_err("truncated stream");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("terminal chunk"), "{msg}");
     server.await??;
     Ok(())
 }

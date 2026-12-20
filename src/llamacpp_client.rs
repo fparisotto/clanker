@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::codec::{FramedRead, LinesCodec};
 use tokio_util::io::StreamReader;
-use tracing::warn;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default read timeout of `--read-timeout`.
@@ -658,22 +657,26 @@ pub fn pick_model(models: &ModelsResponse, target: Option<&str>) -> anyhow::Resu
     Ok(result.context("Model not found")?.clone())
 }
 
-/// Parse one line of an SSE stream. `Some(Ok)` for a chunk, `Some(Err)` for an
-/// in-band `error` payload, `None` for anything the stream carries no meaning
-/// for: keep-alives, `[DONE]`, lines that do not parse.
+/// Parse one line of an SSE stream. `Some(Ok)` for a chunk, `Some(Err)` for
+/// an in-band `error` payload, a malformed payload, or a chunk that does not
+/// parse; `None` for the exact done marker, empty payloads, and lines that
+/// carry no `data:`/`error:` payload (comments and other keep-alives). A
+/// dropped chunk would make a truncated stream look complete, so anything
+/// else is an error, not a skip.
 pub fn parse_sse_line(line: &str) -> Option<anyhow::Result<ChatResponse>> {
     let payload = line
         .strip_prefix("data:")
         .or_else(|| line.strip_prefix("error:"))?
         .trim();
-    if payload.starts_with("[DONE]") {
+    if payload == "[DONE]" || payload.is_empty() {
         return None;
     }
     let value: Value = match serde_json::from_str(payload) {
         Ok(value) => value,
         Err(err) => {
-            warn!("Skip stream line that is not JSON, line: {payload}, error: {err}");
-            return None;
+            return Some(Err(anyhow!(
+                "Stream line is not JSON, line: {payload}, error: {err}"
+            )));
         }
     };
     if let Some(error) = value.get("error") {
@@ -685,10 +688,9 @@ pub fn parse_sse_line(line: &str) -> Option<anyhow::Result<ChatResponse>> {
     }
     match serde_json::from_value(value) {
         Ok(response) => Some(Ok(response)),
-        Err(err) => {
-            warn!("Skip stream chunk that does not parse, line: {payload}, error: {err}");
-            None
-        }
+        Err(err) => Some(Err(anyhow!(
+            "Stream chunk does not parse, line: {payload}, error: {err}"
+        ))),
     }
 }
 

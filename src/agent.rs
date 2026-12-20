@@ -1221,6 +1221,13 @@ async fn inner_execute(
         }
     }
 
+    // A stream that ends without a terminal chunk is truncated: accepting it
+    // would return a partial response, or a call assembled from partial
+    // fragments, as a success.
+    if finish_reason.is_none() {
+        anyhow::bail!("The response stream ended without a terminal chunk");
+    }
+
     // A nameless fragment cannot become a call; a call without an id gets a
     // synthetic one.
     let tool_calls = fragments
