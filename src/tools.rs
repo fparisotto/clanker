@@ -2569,6 +2569,17 @@ async fn list_dir_output(args: &ListDirArgs) -> Result<ToolOutput, String> {
         return Err(format!("Not a directory: {}", path.display()));
     }
 
+    // The walk is blocking filesystem work: it runs off the runtime thread,
+    // so a large tree cannot delay approvals, interrupts, or other sessions.
+    let path = args.path.clone();
+    tokio::task::spawn_blocking(move || list_dir_blocking(&path))
+        .await
+        .map_err(|err| format!("Unable to list dir, error: {err}"))?
+}
+
+fn list_dir_blocking(path: &str) -> Result<ToolOutput, String> {
+    let path = Path::new(path);
+
     let walker = WalkBuilder::new(path)
         .max_depth(Some(1))
         .hidden(false)
@@ -2616,7 +2627,7 @@ async fn list_dir_output(args: &ListDirArgs) -> Result<ToolOutput, String> {
     Ok(ToolOutput {
         text: output,
         data: Some(json!({
-            "path": args.path,
+            "path": path,
             "entries": entries.iter().map(|entry| json!({
                 "name": entry.name,
                 "is_dir": entry.is_dir,
@@ -2629,9 +2640,19 @@ async fn list_dir_output(args: &ListDirArgs) -> Result<ToolOutput, String> {
 /// The structured result of `grep`: the matches, the count, and the walk
 /// errors the text appends.
 async fn grep_output(args: &GrepArgs) -> Result<ToolOutput, String> {
-    let root = Path::new(&args.root);
-    let glob = args.glob.as_str();
-    let regex = args.regex.as_str();
+    // The walk and the search are blocking work: they run off the runtime
+    // thread, so an expensive search cannot delay approvals, interrupts, or
+    // other sessions.
+    let root = args.root.clone();
+    let glob = args.glob.clone();
+    let regex = args.regex.clone();
+    tokio::task::spawn_blocking(move || grep_blocking(&root, &glob, &regex))
+        .await
+        .map_err(|err| format!("The search failed: {err}"))?
+}
+
+fn grep_blocking(root: &str, glob: &str, regex: &str) -> Result<ToolOutput, String> {
+    let root = Path::new(root);
 
     let matcher = RegexMatcher::new(regex).map_err(|err| format!("Invalid regex, error: {err}"))?;
 

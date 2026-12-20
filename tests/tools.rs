@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -1092,6 +1092,46 @@ async fn test_tool_call_list_dir_errors() -> anyhow::Result<()> {
         .await
         .expect("empty dir"),
         "(Directory is empty)\n"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_grep_does_not_block_the_runtime_thread() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    // A tree large enough that the search takes measurable time: the scan of
+    // every file dominates, so the files carry bulk the regex walks past.
+    let content = "filler line for the search\n".repeat(6000);
+    for index in 0..500 {
+        let path = tempdir.path().join(format!("file_{index:04}.txt"));
+        std::fs::write(&path, &content)?;
+    }
+    let counter = Arc::new(AtomicUsize::new(0));
+    let ticking = {
+        let counter = counter.clone();
+        tokio::spawn(async move {
+            loop {
+                counter.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+    };
+    // The heartbeat runs only while the search does not occupy the runtime
+    // thread: a search that walks and searches inline would starve it. The
+    // regex matches nothing, so the search walks the whole tree instead of
+    // stopping at the match cap.
+    let args = json!({
+        "root": tempdir.path().display().to_string(),
+        "glob": "**/*.txt",
+        "regex": "no_such_needle",
+    });
+    let result = call(ToolPolicy::Full, tempdir.path(), "grep", args).await;
+    let ticks = counter.load(Ordering::Relaxed);
+    ticking.abort();
+    result.expect("grep");
+    assert!(
+        ticks > 5,
+        "the search blocked the runtime thread: {ticks} ticks"
     );
     Ok(())
 }
