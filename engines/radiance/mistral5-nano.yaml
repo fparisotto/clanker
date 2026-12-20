@@ -26,7 +26,6 @@ models:
     # (ttm.pages_limit, amdgpu.gttsize).
     placement: expert_tiered
     host-pool-mib: 45056
-    embedding-placement: ram
     # Text only: the vision tower stays off the card and out of host RAM, and image inputs are
     # refused.
     mm-max-patches: 0
@@ -46,6 +45,8 @@ models:
     draft-depth-load: on
     draft-depth-load-from: 4
     draft-hybrid: on
+    # The template accepts low, high and max; OpenAI clients also send medium and xhigh.
+    reasoning-effort-map: {medium: high, xhigh: max}
     # Mistral's recommended sampling.
     temp: 1.0
     top-p: 1.0

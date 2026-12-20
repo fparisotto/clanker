@@ -33,8 +33,10 @@ models:
     host-pool-mib: 12288
     # Text only: no vision tower in VRAM and no media buffers. Image inputs are refused.
     mm-max-patches: 0
-    # The drafter's model card depth.
-    num-speculative-tokens: 3
+    # The model card's drafting and prefix-cache settings: the container's drafter depth, an
+    # adaptive verify window, and a 2 GiB host tier for evicted prefixes.
+    draft-window: adaptive
+    prefix-cache-mib: 2048
     # UkisAI trained and measured Swift at this effort; a request that names an effort keeps it.
     reasoning-effort: xhigh
     # UkisAI's sampling.
