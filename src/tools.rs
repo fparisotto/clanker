@@ -35,7 +35,6 @@ use crate::web_fetch;
 use crate::web_search;
 
 use anyhow::Context;
-use chrono::Local;
 use grep_regex::RegexMatcher;
 use grep_searcher::Searcher;
 use grep_searcher::sinks::UTF8;
@@ -2935,12 +2934,8 @@ async fn cap_fetch_content(content: &str) -> (String, Option<Spill>) {
         .rev()
         .find(|&index| content.is_char_boundary(index))
         .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!(
-        "clanker-web-fetch-{}.md",
-        Local::now().format("%Y%m%d%H%M%S%3f")
-    ));
-    match tokio::fs::write(&path, content).await {
-        Ok(()) => (
+    match crate::spill::write_async("web-fetch", "md", content.as_bytes()).await {
+        Ok(path) => (
             content[..end].to_owned(),
             Some(Spill::Written {
                 path: path.display().to_string(),

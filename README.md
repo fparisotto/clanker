@@ -155,7 +155,7 @@ through to an older session would restore a history the user did not choose.
 | Tool | Policy | Description |
 | --- | --- | --- |
 | `read_file` | read | Numbered lines, 50 KiB per call, `offset`/`limit` paging. Lines over 4 KiB are cut at a character boundary. |
-| `list_dir` | read | One directory level, `.git` and gitignored entries skipped. |
+| `list_dir` | read | One directory level; `.git` skipped, hidden entries included. |
 | `grep` | read | Regex over a glob, at most 200 matching lines. |
 | `codemode` | read + write | Runs a Python script in a sandbox. The script calls the other tools as async functions, batches with `asyncio.gather`, and filters large output before it reaches the conversation. `bash` inside a script passes the same approval gate, and is not available under the read-only profile. |
 | `write_file` | write | Create or overwrite, parent directories created. |
@@ -282,6 +282,7 @@ Context size is measured from the server-reported prompt size. When it passes `c
 | Path | Role |
 | --- | --- |
 | `src/main.rs` | CLI: arguments, commands, chat loop. |
+| `src/turn.rs` | One interactive turn: the approval gate, the Ctrl-C watcher, the agent task, the renderer, and the cleanup that keeps the agent task from outliving the turn. |
 | `src/agent.rs` | Agent loop, system prompt, session state, token ledger. |
 | `src/llamacpp_client.rs` | HTTP/SSE client for the provider. |
 | `src/tools.rs` | Tool schemas, the approval gate of the bash tool, dispatch, the web tool config. |

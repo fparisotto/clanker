@@ -1395,13 +1395,9 @@ fn cap_result_text(text: String) -> String {
         .unwrap_or(text.len());
     let head = &text[..end];
     let tail = &text[start..];
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
-    let path = std::env::temp_dir().join(format!("clanker-mcp-{nanos}.txt"));
     let omitted = text.len().saturating_sub(MCP_MAX_RESULT_BYTES);
-    match std::fs::write(&path, &text) {
-        Ok(()) => format!(
+    match crate::spill::write("mcp", "txt", text.as_bytes()) {
+        Ok(path) => format!(
             "{head}\n[... {omitted} bytes omitted ...]\n{tail}\n[result truncated at \
              {MCP_MAX_RESULT_BYTES} bytes, {} bytes total, full result at {}]",
             text.len(),

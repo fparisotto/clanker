@@ -52,8 +52,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 use tokio::time::timeout;
 const SCRIPT_NAME: &str = "codemode.py";
 
@@ -1090,12 +1088,8 @@ fn spill_if_large(output: String) -> String {
     let half = MAX_OUTPUT_CHARS / 2;
     let head: String = output.chars().take(half).collect();
     let tail: String = output.chars().skip(total - half).collect();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
-    let path = std::env::temp_dir().join(format!("clanker-codemode-{nanos}.txt"));
-    match std::fs::write(&path, &output) {
-        Ok(()) => format!(
+    match crate::spill::write("codemode", "txt", output.as_bytes()) {
+        Ok(path) => format!(
             "{head}\n[... {} characters omitted ...]\n{tail}\n[output truncated, \
              {total} characters total, full output at {}]",
             total - MAX_OUTPUT_CHARS,

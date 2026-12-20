@@ -19,6 +19,7 @@ pub mod llamacpp_client;
 pub mod mcp;
 pub mod session;
 pub mod skills;
+pub mod spill;
 pub mod ssrf;
 pub mod tools;
 pub mod turn;
