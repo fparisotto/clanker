@@ -615,6 +615,58 @@ fn blocked_and_allowed_addresses() {
     }
 }
 
+#[test]
+fn ipv6_special_use_ranges_and_boundaries() {
+    let blocked = [
+        Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0x7f00, 1), // deprecated IPv4-compatible
+        Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0x7f00, 1), // NAT64
+        Ipv6Addr::new(0x0064, 0xff9b, 1, 0, 0, 0, 0, 1), // local-use NAT64
+        Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 1), // discard-only
+        Ipv6Addr::new(0x0100, 0, 0, 1, 0, 0, 0, 1), // dummy prefix
+        Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 1), // IETF protocol assignments
+        Ipv6Addr::new(
+            0x2001, 0x01ff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+        ),
+        Ipv6Addr::new(0x2001, 0x0002, 0, 0, 0, 0, 0, 1), // benchmarking
+        Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), // documentation
+        Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 1),      // 6to4
+        Ipv6Addr::new(0x2d00, 0, 0, 0, 0, 0, 0, 1),      // reserved global unicast
+        Ipv6Addr::new(0x3000, 0, 0, 0, 0, 0, 0, 1),
+        Ipv6Addr::new(0x3f00, 0, 0, 0, 0, 0, 0, 1),
+        Ipv6Addr::new(0x3ffc, 0, 0, 0, 0, 0, 0, 1),
+        Ipv6Addr::new(0x3ffe, 0, 0, 0, 0, 0, 0, 1), // returned 6bone
+        Ipv6Addr::new(
+            0x3fff, 0x0fff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+        ),
+        Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 1), // documentation
+        Ipv6Addr::new(0x5f00, 0, 0, 0, 0, 0, 0, 1), // SRv6 SIDs
+        Ipv6Addr::new(0x5f00, 0x0100, 0, 0, 0, 0, 0, 1), // returned 6bone /8
+        Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 1), // deprecated site-local
+        Ipv6Addr::new(
+            0xfeff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+        ),
+    ];
+    for addr in blocked {
+        assert!(ssrf::is_blocked(IpAddr::V6(addr)), "{addr} must be blocked");
+    }
+
+    let allowed = [
+        Ipv6Addr::new(0x2001, 0x4860, 0, 0, 0, 0, 0, 0x8888), // public DNS
+        Ipv6Addr::new(0x2001, 0x0200, 0, 0, 0, 0, 0, 1),      // just above 2001::/23
+        Ipv6Addr::new(0x2001, 0x0db7, 0xffff, 0, 0, 0, 0, 1), // below documentation
+        Ipv6Addr::new(0x3fff, 0x1000, 0, 0, 0, 0, 0, 1),      // above 3fff::/20
+        Ipv6Addr::new(0x0100, 0, 0, 2, 0, 0, 0, 1),           // outside the /64 special ranges
+        Ipv6Addr::new(0x0064, 0xff9b, 0, 1, 0, 0, 0, 1),      // outside NAT64 /96
+        Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x0808, 0x0808), // public IPv4-mapped
+    ];
+    for addr in allowed {
+        assert!(
+            !ssrf::is_blocked(IpAddr::V6(addr)),
+            "{addr} must be allowed"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_guard_refuses_the_shared_range() {
     // The finding's URL: `http://100.64.0.1/` passed the old guard, because

@@ -48,6 +48,40 @@ use tokio::net::lookup_host;
 const LOCAL_HINT: &str = "Pass --allow-local-fetch (or set CLANKER_ALLOW_LOCAL_FETCH=1) to \
     allow local and private addresses";
 
+// Non-public special-use, transition and reserved prefixes. Transition
+// mechanisms are blocked even when their embedded IPv4 address is public: a
+// NAT64 or 6to4 relay can otherwise turn a public-looking destination into a
+// private one.
+const BLOCKED_V6_PREFIXES: &[(Ipv6Addr, u32)] = &[
+    (Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0), 96), // deprecated IPv4-compatible
+    (Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0), 96), // NAT64 well-known
+    (Ipv6Addr::new(0x0064, 0xff9b, 1, 0, 0, 0, 0, 0), 48), // NAT64 local-use
+    (Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0), 64), // discard-only
+    (Ipv6Addr::new(0x0100, 0, 0, 1, 0, 0, 0, 0), 64), // dummy prefix
+    (Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 23), // IETF protocol assignments
+    (Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0), 32), // documentation
+    (Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16), // 6to4 transition
+    (Ipv6Addr::new(0x2d00, 0, 0, 0, 0, 0, 0, 0), 8), // reserved global unicast
+    (Ipv6Addr::new(0x2e00, 0, 0, 0, 0, 0, 0, 0), 7),
+    (Ipv6Addr::new(0x3000, 0, 0, 0, 0, 0, 0, 0), 5),
+    (Ipv6Addr::new(0x3800, 0, 0, 0, 0, 0, 0, 0), 6),
+    (Ipv6Addr::new(0x3c00, 0, 0, 0, 0, 0, 0, 0), 7),
+    (Ipv6Addr::new(0x3e00, 0, 0, 0, 0, 0, 0, 0), 8),
+    (Ipv6Addr::new(0x3f00, 0, 0, 0, 0, 0, 0, 0), 9),
+    (Ipv6Addr::new(0x3f80, 0, 0, 0, 0, 0, 0, 0), 10),
+    (Ipv6Addr::new(0x3fc0, 0, 0, 0, 0, 0, 0, 0), 11),
+    (Ipv6Addr::new(0x3fe0, 0, 0, 0, 0, 0, 0, 0), 12),
+    (Ipv6Addr::new(0x3ff0, 0, 0, 0, 0, 0, 0, 0), 13),
+    (Ipv6Addr::new(0x3ff8, 0, 0, 0, 0, 0, 0, 0), 14),
+    (Ipv6Addr::new(0x3ffc, 0, 0, 0, 0, 0, 0, 0), 15),
+    (Ipv6Addr::new(0x3ffe, 0, 0, 0, 0, 0, 0, 0), 16), // returned 6bone
+    (Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0), 20), // documentation
+    (Ipv6Addr::new(0x5f00, 0, 0, 0, 0, 0, 0, 0), 8),  // 6bone / SRv6 SIDs
+    (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),  // unique-local
+    (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10), // link-local
+    (Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10), // deprecated site-local
+];
+
 /// Step 1: http and https only.
 pub fn check_scheme(url: &Url) -> Result<(), String> {
     match url.scheme() {
@@ -70,8 +104,9 @@ pub fn is_blocked(addr: IpAddr) -> bool {
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || in_prefix(&v6, 0xfc00, 0xfe00) // fc00::/7, unique local
-                || in_prefix(&v6, 0xfe80, 0xffc0) // fe80::/10, link-local
+                || BLOCKED_V6_PREFIXES
+                    .iter()
+                    .any(|(prefix, len)| in_v6_prefix(&v6, *prefix, *len))
         }
     }
 }
@@ -97,8 +132,8 @@ pub async fn resolve(host: &str, port: u16, allow_local: bool) -> Result<Vec<Soc
             if is_blocked(addr.ip()) {
                 return Err(format!(
                     "Refusing to fetch '{host}': it resolves to {}, which is in a blocked \
-                     address range (loopback, private, shared, link-local or unique-local). \
-                     {LOCAL_HINT}",
+                     address range (special-use, loopback, private, shared, link-local or \
+                     unique-local). {LOCAL_HINT}",
                     addr.ip()
                 ));
             }
@@ -266,7 +301,12 @@ fn in_v4_prefix(v4: &Ipv4Addr, prefix: u32, mask: u32) -> bool {
     u32::from(*v4) & mask == prefix
 }
 
-/// True when the leading bits of `v6` match `prefix` under `mask`.
-fn in_prefix(v6: &Ipv6Addr, prefix: u16, mask: u16) -> bool {
-    v6.segments()[0] & mask == prefix
+/// True when the leading `prefix_len` bits of `v6` match `prefix`.
+fn in_v6_prefix(v6: &Ipv6Addr, prefix: Ipv6Addr, prefix_len: u32) -> bool {
+    let mask = if prefix_len == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix_len)
+    };
+    u128::from(*v6) & mask == u128::from(prefix) & mask
 }
