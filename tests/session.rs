@@ -512,9 +512,74 @@ fn test_a_torn_last_line_is_skipped() -> anyhow::Result<()> {
     let path = files(dir.path())?[0].clone();
     std::fs::write(
         &path,
-        format!("{}\n{{\"type\":\"mess", std::fs::read_to_string(&path)?),
+        format!("{}{{\"type\":\"mess", std::fs::read_to_string(&path)?),
     )?;
     assert_eq!(session::load(&path)?.messages.len(), 1);
+    Ok(())
+}
+
+/// A corrupted line that is not the last one is corruption, not a torn write:
+/// the load fails naming the path and line instead of dropping the entry
+/// silently.
+#[test]
+fn test_a_corrupted_middle_line_is_an_error() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut state = state_in(dir.path())?;
+    state.push_message(ChatMessage::user_message("one"));
+    state.push_message(ChatMessage::user_message("two"));
+    let path = files(dir.path())?[0].clone();
+    let mut lines: Vec<String> = std::fs::read_to_string(&path)?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    lines[1] = "{\"type\":\"mess".to_owned();
+    std::fs::write(&path, lines.join("\n") + "\n")?;
+    let err = match session::load(&path) {
+        Ok(_) => panic!("a corrupted middle line is refused"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("line 2"), "{err}");
+    assert!(err.contains(&path.display().to_string()), "{err}");
+    Ok(())
+}
+
+/// The finding's harmful case: a malformed summary silently left the
+/// pre-compaction messages in place, restoring an oversized history. It is
+/// corruption now, not a skip.
+#[test]
+fn test_a_corrupted_summary_entry_is_an_error() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("corrupt.jsonl");
+    std::fs::write(
+        &path,
+        "{\"type\":\"session\",\"version\":1,\"id\":\"00000000-0000-0000-0000-000000000000\", \"created\":\"2026-01-02T15:04:05Z\",\"cwd\":\"/tmp\"}\n\
+         {\"type\":\"summary\",\"tokens_before\":\n\
+         {\"type\":\"message\",\"timestamp\":\"2026-01-02T15:04:05Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+    )?;
+    let err = match session::load(&path) {
+        Ok(_) => panic!("a corrupted summary is refused"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("line 2"), "{err}");
+    Ok(())
+}
+
+/// The listing is a browse: a corrupted file leaves it instead of showing a
+/// partial label.
+#[test]
+fn test_the_listing_skips_a_corrupted_file() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut state = state_in(dir.path())?;
+    state.push_message(ChatMessage::user_message("one"));
+    state.push_message(ChatMessage::user_message("two"));
+    let path = files(dir.path())?[0].clone();
+    let mut lines: Vec<String> = std::fs::read_to_string(&path)?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    lines[1] = "{\"type\":\"mess".to_owned();
+    std::fs::write(&path, lines.join("\n") + "\n")?;
+    assert!(session::list(&log_dir(dir.path()))?.is_empty());
     Ok(())
 }
 

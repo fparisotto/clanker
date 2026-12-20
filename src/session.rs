@@ -482,12 +482,14 @@ pub fn open(request: &Request, root: &Path, cwd: &Path) -> anyhow::Result<Option
 
 /// Read a session file back.
 ///
-/// A line that fails to parse is skipped, not fatal: a process killed mid-write
-/// leaves a truncated last line, and the rest of the session is still good. The
-/// first line must be a `session` header with a version this reader knows, or
-/// the file is not a session and the error names the path. Each `summary`
-/// clears the accumulated messages and starts fresh from its own, so the
-/// returned history is the last summary plus its tail.
+/// Only a torn final line is skipped: a process killed mid-write leaves it
+/// incomplete, and the rest of the session is still good. A malformed earlier
+/// line is corruption: the load fails naming the path and line, because
+/// skipping a message or a summary silently would restore a history that
+/// never was. The first line must be a `session` header with a version this
+/// reader knows, or the file is not a session and the error names the path.
+/// Each `summary` clears the accumulated messages and starts fresh from its
+/// own, so the returned history is the last summary plus its tail.
 pub fn load(path: &Path) -> anyhow::Result<RestoredSession> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("Fail to read the session file {}", path.display()))?;
@@ -527,10 +529,26 @@ pub fn load(path: &Path) -> anyhow::Result<RestoredSession> {
         file_ops: FileOps::default(),
         tainted: false,
     };
-    for line in lines {
-        // A torn last line degrades to "lost", not "unusable".
-        let Ok(entry) = serde_json::from_str::<Entry>(line) else {
-            continue;
+    let mut lines = lines.enumerate().peekable();
+    while let Some((index, line)) = lines.next() {
+        let entry = match serde_json::from_str::<Entry>(line) {
+            Ok(entry) => entry,
+            Err(_) if lines.peek().is_none() => {
+                // A torn last line degrades to "lost", not "unusable".
+                eprintln!(
+                    "torn line {} of session file {}: skipped",
+                    index + 2,
+                    path.display()
+                );
+                continue;
+            }
+            Err(err) => {
+                anyhow::bail!(
+                    "The session file {} is corrupted at line {}: {err}",
+                    path.display(),
+                    index + 2
+                );
+            }
         };
         match entry {
             Entry::Message { message, .. } => restored.messages.push(message),
@@ -647,9 +665,20 @@ fn read_info(path: &Path) -> anyhow::Result<SessionInfo> {
     let mut name = None;
     let mut preview = None;
     let mut messages = 0;
-    for line in lines {
-        let Ok(entry) = serde_json::from_str::<Entry>(line) else {
-            continue;
+    let mut lines = lines.enumerate().peekable();
+    while let Some((index, line)) = lines.next() {
+        let entry = match serde_json::from_str::<Entry>(line) {
+            Ok(entry) => entry,
+            // The listing is a browse: a torn final line loses that entry, and
+            // a corrupted file leaves the listing through `list`.
+            Err(_) if lines.peek().is_none() => continue,
+            Err(err) => {
+                anyhow::bail!(
+                    "The session file {} is corrupted at line {}: {err}",
+                    path.display(),
+                    index + 2
+                );
+            }
         };
         match entry {
             Entry::Message { message, .. } => {
