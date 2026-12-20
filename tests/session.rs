@@ -586,6 +586,39 @@ fn test_the_directory_is_keyed_by_the_working_directory() {
     );
 }
 
+/// `/repo/app` and `/repo-app` used to encode to the same name, so their
+/// sessions shared one directory. The escape of `-` and `%` makes the
+/// encoding injective, and it runs over the path bytes, so invalid UTF-8
+/// keeps its identity where the display text would go lossy.
+#[test]
+fn test_distinct_working_directories_never_share_a_directory() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    assert_ne!(
+        session::encode_cwd(Path::new("/repo/app")),
+        session::encode_cwd(Path::new("/repo-app"))
+    );
+    assert_eq!(
+        session::encode_cwd(Path::new("/repo-app")),
+        "--repo%2Dapp--"
+    );
+
+    // A literal `%2D` must not read as the escape of `-`.
+    assert_ne!(
+        session::encode_cwd(Path::new("/repo/a%2Db")),
+        session::encode_cwd(Path::new("/repo/a-b"))
+    );
+
+    // Invalid UTF-8: the display text maps both byte sequences below to the
+    // same replacement character, the bytes do not.
+    let invalid = Path::new(OsStr::from_bytes(b"/repo/\xFF"));
+    assert_ne!(
+        session::encode_cwd(invalid),
+        session::encode_cwd(Path::new("/repo/\u{FFFD}"))
+    );
+}
+
 /// `/sessions` lists newest first and reads the first user message as the label
 /// for a session that has no name.
 #[test]

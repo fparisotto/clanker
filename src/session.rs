@@ -12,6 +12,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::compaction::FileOps;
@@ -438,13 +439,28 @@ pub fn dir(root: &Path, cwd: &Path) -> PathBuf {
     root.join(encode_cwd(cwd))
 }
 
-/// The directory name of `cwd`: the leading `/` stripped, `/`, `\` and `:`
-/// replaced by `-`, wrapped in `--`, so `/home/dev/app` becomes
-/// `--home-dev-app--`.
+/// The directory name of `cwd`: the leading `/` stripped, the separator
+/// characters `/`, `\` and `:` replaced by `-`, and the two characters that
+/// would then read as an escape — `%` and `-` — percent-escaped, wrapped in
+/// `--`, so `/home/dev/app` becomes `--home-dev-app--` and `/home/dev-app`
+/// becomes `--home-dev%2Dapp--`. The mapping runs over the path bytes, not
+/// the lossy display text, and it is injective: distinct working directories
+/// never share a session directory.
 pub fn encode_cwd(cwd: &Path) -> String {
-    let text = cwd.display().to_string();
-    let text = text.strip_prefix('/').unwrap_or(&text);
-    format!("--{}--", text.replace(['/', '\\', ':'], "-"))
+    let bytes = cwd.as_os_str().as_bytes();
+    let bytes = bytes.strip_prefix(b"/").unwrap_or(bytes);
+    let mut name = String::with_capacity(bytes.len() + 4);
+    name.push_str("--");
+    for &byte in bytes {
+        match byte {
+            b'/' | b'\\' | b':' => name.push('-'),
+            b'%' => name.push_str("%25"),
+            b'-' => name.push_str("%2D"),
+            byte => name.push(byte as char),
+        }
+    }
+    name.push_str("--");
+    name
 }
 
 /// Open the session a [`Request`] names, in the directory of `cwd` under
