@@ -468,7 +468,13 @@ Mistral's own MXFP4 (bit-exact), a 2-bit MTP draft head. No KL figure is publish
 - Answer checks: the same six as for Swift Qwen 4, the secret word at the start of a
   180,160-token prompt. All passed.
 - Start to `/health`: 105 s. No amdgpu reset or fault.
-- Result: `20261220-105609-mistral5nano-2.11.0.jsonl`.
+- A second run with a one-second sampler (2026-12-20, 4,926 tok/s prefill, 69 to 87 tok/s
+  decode). Startup (104 s): 3.2 to 3.5 GiB of RAM available while the file is read. Serving:
+  5.3 to 5.5 GiB available, 46.7 GiB resident in the server, no swap. The CPU is busy 0.2 cores
+  (at most 1.2 of 16), the server process 0.1 cores. The GPU is 94 to 100% busy at 181 W
+  (63 to 308 W).
+- Results: `20261220-105609-mistral5nano-2.11.0.jsonl` and
+  `20261220-115955-mistral5nano-2.11.0-monitor.jsonl`.
 
 **Swift Inkling 2 Mini**, `swift-inkling.yaml` unchanged. The two `RADIANCE_REL_*` switches still
 exist in 2.11.0. Against the 2.9.0 run of 2026-12-12:
