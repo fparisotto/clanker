@@ -86,6 +86,10 @@ const STDERR_TAIL_BYTES: usize = 2 * 1024;
 /// full text spills to a temp file the result names.
 const MCP_MAX_RESULT_BYTES: usize = 20 * 1024;
 
+/// The most bytes one SSE event may carry: a JSON-RPC reply, tool schemas
+/// included, is far below it.
+const SSE_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
 /// The cap of the prompt section.
 const PROMPT_SECTION_MAX: usize = 4 * 1024;
 
@@ -1489,34 +1493,85 @@ async fn drain_stderr(mut stderr: ChildStderr, tail: Arc<Mutex<String>>) {
     }
 }
 
-/// Scan an event-stream response for the `data:` frame whose `id` matches,
-/// then drop the response: closing the stream is fine for streamable HTTP. A
-/// `data:` frame that is not JSON is the `endpoint` announcement of the
-/// deprecated HTTP+SSE transport: fail at once, naming the transport.
+/// Scan an event-stream response for the event whose `data:` frame carries
+/// the `id`, then drop the response: closing the stream is fine for
+/// streamable HTTP. Events follow their line framing: consecutive `data:`
+/// lines join with newlines until the blank line that ends the event. The
+/// buffer is byte-based and capped, so a multibyte character split across
+/// network chunks stays whole inside one line, and a server that sends
+/// neither a complete event nor one within the cap is refused. A frame that
+/// is not JSON is the `endpoint` announcement of the deprecated HTTP+SSE
+/// transport: fail at once, naming the transport.
 async fn read_sse_reply(response: reqwest::Response, id: u32) -> Result<Value, String> {
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut data: Vec<u8> = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|err| format!("The response stream failed: {err}"))?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(index) = buffer.find('\n') {
-            let line = buffer[..index].trim_end_matches('\r').to_owned();
-            buffer.drain(..=index);
-            let Some(data) = line.strip_prefix("data:") else {
+        buffer.extend_from_slice(&chunk);
+        if buffer.len() > SSE_MAX_FRAME_BYTES {
+            return Err(frame_cap_error());
+        }
+        while let Some(index) = buffer.iter().position(|&byte| byte == b'\n') {
+            let line = buffer.drain(..=index).collect::<Vec<u8>>();
+            let line = String::from_utf8_lossy(&line)
+                .trim_end_matches('\r')
+                .to_owned();
+            if line.is_empty() {
+                // The blank line ends the event: dispatch what accumulated.
+                if let Some(value) = dispatch_event(&data, id)? {
+                    return Ok(value);
+                }
+                data.clear();
+                continue;
+            }
+            let Some(payload) = line.strip_prefix("data:") else {
                 continue;
             };
-            let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
-                return Err(
-                    "the server sent a non-JSON event frame: it may speak the deprecated \
-                     HTTP+SSE transport, which clanker does not support; use a \
-                     streamable-HTTP endpoint"
-                        .to_owned(),
-                );
-            };
-            if value.get("id").and_then(Value::as_u64) == Some(u64::from(id)) {
-                return Ok(value);
+            data.extend_from_slice(payload.trim().as_bytes());
+            data.push(b'\n');
+            if data.len() > SSE_MAX_FRAME_BYTES {
+                return Err(frame_cap_error());
             }
         }
     }
-    Err("the server closed the stream without answering".to_owned())
+    // A final line without its newline still belongs to the last event.
+    if !buffer.is_empty() {
+        let line = String::from_utf8_lossy(&buffer)
+            .trim_end_matches('\r')
+            .to_owned();
+        if let Some(payload) = line.strip_prefix("data:") {
+            data.extend_from_slice(payload.trim().as_bytes());
+            data.push(b'\n');
+        }
+    }
+    match dispatch_event(&data, id)? {
+        Some(value) => Ok(value),
+        None => Err("the server closed the stream without answering".to_owned()),
+    }
+}
+
+/// One event's accumulated data: the JSON frame whose `id` matches, or
+/// `None` to keep scanning.
+fn dispatch_event(data: &[u8], id: u32) -> Result<Option<Value>, String> {
+    if data.is_empty() {
+        return Ok(None);
+    }
+    let frame = String::from_utf8_lossy(data);
+    let Ok(value) = serde_json::from_str::<Value>(frame.trim()) else {
+        return Err(
+            "the server sent a non-JSON event frame: it may speak the deprecated \
+             HTTP+SSE transport, which clanker does not support; use a \
+             streamable-HTTP endpoint"
+                .to_owned(),
+        );
+    };
+    if value.get("id").and_then(Value::as_u64) == Some(u64::from(id)) {
+        return Ok(Some(value));
+    }
+    Ok(None)
+}
+
+fn frame_cap_error() -> String {
+    format!("the server sent an event larger than the {SSE_MAX_FRAME_BYTES} byte cap")
 }

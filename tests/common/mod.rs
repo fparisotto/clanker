@@ -200,6 +200,10 @@ pub struct WebResponse {
     pub content_type: &'static str,
     pub headers: Vec<(&'static str, String)>,
     pub body: Vec<u8>,
+    /// The body written in parts, with a pause between them: a multibyte
+    /// character can straddle a part, the way a network splits it. Empty:
+    /// the body is written in one piece.
+    pub chunks: Vec<Vec<u8>>,
 }
 
 impl WebResponse {
@@ -210,6 +214,7 @@ impl WebResponse {
             content_type,
             headers: Vec::new(),
             body: body.into(),
+            chunks: Vec::new(),
         }
     }
 
@@ -225,6 +230,7 @@ impl WebResponse {
             content_type: "text/plain",
             headers: vec![("location", location.into())],
             body: Vec::new(),
+            chunks: Vec::new(),
         }
     }
 
@@ -232,6 +238,13 @@ impl WebResponse {
     #[must_use]
     pub fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Self {
         self.headers.push((name, value.into()));
+        self
+    }
+
+    /// Write the body in these parts, with a pause between them.
+    #[must_use]
+    pub fn with_chunks(mut self, chunks: Vec<Vec<u8>>) -> Self {
+        self.chunks = chunks;
         self
     }
 }
@@ -261,7 +274,14 @@ pub async fn fake_web_server(
             }
             head.push_str("\r\n");
             socket.write_all(head.as_bytes()).await?;
-            socket.write_all(&response.body).await?;
+            if response.chunks.is_empty() {
+                socket.write_all(&response.body).await?;
+            } else {
+                for chunk in &response.chunks {
+                    socket.write_all(chunk).await?;
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            }
             socket.shutdown().await?;
         }
         Ok(requests)

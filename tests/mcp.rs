@@ -954,6 +954,80 @@ async fn test_http_legacy_sse_frame_is_named() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn test_http_sse_reply_survives_a_split_multibyte_character() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    // The error message carries a multibyte character, and the body is split
+    // between the character's two bytes: decoding each network chunk on its
+    // own would replace both halves with U+FFFD.
+    let frame = "data: {\"id\": 2, \"error\": {\"message\": \"échec\"}}\n\n";
+    let body = frame.as_bytes();
+    let split = body.iter().position(|&byte| byte == 0xC3).expect("the é");
+    let stream = common::WebResponse::text("text/event-stream", frame)
+        .with_chunks(vec![body[..split + 1].to_vec(), body[split + 1..].to_vec()]);
+    let (url, handle) = fake_web_server(vec![
+        common::WebResponse::text("application/json", &init_body()),
+        notify_response(),
+        stream,
+    ])
+    .await?;
+    let path = http_mcp(&dir, &url, json!({}));
+    let registry = mcp::connect(Some(&path)).await?;
+    handle.await??;
+    assert_eq!(registry.server_count(), 0);
+    let diagnostics = registry.diagnostics();
+    assert_eq!(diagnostics.len(), 1);
+    assert!(diagnostics[0].contains("échec"), "{diagnostics:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_http_sse_joins_the_data_lines_of_one_event() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    // One event whose JSON spans two `data:` lines: the spec joins them with
+    // newlines, and the reply is the joined frame.
+    let sse = "data: {\"id\": 2,\ndata:  \"result\": {\"tools\": []}}\n\n";
+    let (url, handle) = fake_web_server(vec![
+        common::WebResponse::text("application/json", &init_body()),
+        notify_response(),
+        common::WebResponse::text("text/event-stream", sse),
+    ])
+    .await?;
+    let path = http_mcp(&dir, &url, json!({}));
+    let registry = mcp::connect(Some(&path)).await?;
+    handle.await??;
+    assert_eq!(registry.server_count(), 1);
+    assert_eq!(registry.tool_count(), 0);
+    assert!(
+        registry.diagnostics().is_empty(),
+        "{:?}",
+        registry.diagnostics()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_http_sse_frame_over_the_cap_is_refused() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    // A `data:` line that never completes and exceeds the cap: the buffer is
+    // bounded, so the server is refused instead of growing memory.
+    let frame = format!("data: {}", "x".repeat(4 * 1024 * 1024 + 16));
+    let (url, handle) = fake_web_server(vec![
+        common::WebResponse::text("application/json", &init_body()),
+        notify_response(),
+        common::WebResponse::text("text/event-stream", &frame),
+    ])
+    .await?;
+    let path = http_mcp(&dir, &url, json!({}));
+    let registry = mcp::connect(Some(&path)).await?;
+    handle.await??;
+    assert_eq!(registry.server_count(), 0);
+    let diagnostics = registry.diagnostics();
+    assert_eq!(diagnostics.len(), 1);
+    assert!(diagnostics[0].contains("byte cap"), "{diagnostics:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_http_404_reinits_once() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let not_found = common::WebResponse {
@@ -961,6 +1035,7 @@ async fn test_http_404_reinits_once() -> anyhow::Result<()> {
         content_type: "application/json",
         headers: Vec::new(),
         body: b"{}".to_vec(),
+        chunks: Vec::new(),
     };
     let (url, handle) = fake_web_server(vec![
         common::WebResponse::text("application/json", &init_body())
