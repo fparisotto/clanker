@@ -940,7 +940,7 @@ pub async fn execute(
     store: &CodemodeStore,
     web: &WebConfig,
 ) -> anyhow::Result<()> {
-    const MAX_EXECUTE_LOOP: u32 = 200;
+    const MAX_EXECUTE_LOOP: u32 = 400;
 
     let mut loop_counter: u32 = 0;
     let mut overflow_recovered = false;

@@ -244,7 +244,7 @@ async fn test_execute_stops_on_length() -> anyhow::Result<()> {
 async fn test_execute_stops_at_max_loop() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
     // The model asks for the same tool call every turn, so the loop only
-    // ends on its own cap: 201 turns is one past MAX_EXECUTE_LOOP.
+    // ends on its own cap: 401 turns is one past MAX_EXECUTE_LOOP.
     let args = json!({"path": tempdir.path()}).to_string();
     let body = sse(&[
         delta(
@@ -254,7 +254,7 @@ async fn test_execute_stops_at_max_loop() -> anyhow::Result<()> {
         ),
         usage_chunk(10, 5, None, 0),
     ]);
-    let (url, server) = fake_server(vec![body; 201]).await?;
+    let (url, server) = fake_server(vec![body; 401]).await?;
 
     let client = LlamaCppClient::new(url.as_str())?;
     let state = new_state(tempdir.path(), ToolPolicy::Full);
@@ -280,13 +280,13 @@ async fn test_execute_stops_at_max_loop() -> anyhow::Result<()> {
     .expect_err("max loop");
     assert_eq!(err.to_string(), "Max execute iterations reach, aborting...");
     // One turn is a tool call, its result and the summary of the response.
-    assert_eq!(drain.await?, 3 * 201);
-    // The system prompt and the user message, then 201 turns of
+    assert_eq!(drain.await?, 3 * 401);
+    // The system prompt and the user message, then 401 turns of
     // (assistant, tool result).
-    assert_eq!(state.lock().await.history().count(), 2 + 2 * 201);
+    assert_eq!(state.lock().await.history().count(), 2 + 2 * 401);
     assert_eq!(
         state.lock().await.tokens().row(TokenReason::Agent).calls,
-        201
+        401
     );
     server.await??;
     Ok(())
