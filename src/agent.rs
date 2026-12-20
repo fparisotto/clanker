@@ -144,6 +144,11 @@ pub enum Output {
         success: bool,
         output: String,
     },
+    /// A restored tool result; its original success status was not persisted.
+    ReplayToolResult {
+        name: String,
+        output: String,
+    },
 
     /// A `bash` command the user has to allow or block; the answer comes back
     /// on `reply`. `reason` is set when the session fetched web content.
@@ -645,7 +650,7 @@ impl AgentState {
                 include_usage: true,
             }),
             tools,
-            parallel_tool_calls: Some(true),
+            parallel_tool_calls: Some(false),
             cache_prompt: Some(true),
             response_format: None,
             timings_per_token: Some(true),
@@ -774,7 +779,9 @@ pub fn parse_slash_command(input: &str) -> Option<Slash> {
         return Some(Slash::Copy);
     }
     match input.strip_prefix("/resume") {
-        Some(rest) if !rest.trim().is_empty() => Some(Slash::Resume(rest.trim().to_owned())),
+        Some(rest) if rest.starts_with(char::is_whitespace) && !rest.trim().is_empty() => {
+            Some(Slash::Resume(rest.trim().to_owned()))
+        }
         _ => None,
     }
     .or_else(|| match input.strip_prefix("/name") {
@@ -865,6 +872,27 @@ pub async fn build_system_prompt(
     Ok(parts.join("\n\n"))
 }
 
+/// Render terminal controls visibly, preserving newlines for multiline
+/// commands. Color sequences added by the UI are applied after this escaping.
+pub fn escape_terminal(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '\n' {
+            escaped.push(c);
+        } else if c.is_control() {
+            let code = c as u32;
+            if code <= 0xff {
+                escaped.push_str(&format!("\\x{code:02x}"));
+            } else {
+                escaped.push_str(&format!("\\u{{{code:x}}}"));
+            }
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
+}
+
 /// Escape the XML markup characters of text. The web tools reuse it for their
 /// provenance wrapper.
 pub fn escape_xml(text: &str) -> String {
@@ -916,6 +944,16 @@ pub async fn execute(
 
     let mut loop_counter: u32 = 0;
     let mut overflow_recovered = false;
+    let mut used_call_ids: HashSet<String> = {
+        let state = state.lock().await;
+        state
+            .history()
+            .filter_map(|message| message.tool_calls.as_deref())
+            .flatten()
+            .filter_map(|call| call.id.clone())
+            .collect()
+    };
+    let mut next_synthetic_call_id = 0u64;
     loop {
         let compaction_start = {
             let state = state.lock().await;
@@ -950,7 +988,15 @@ pub async fn execute(
             &state.lock().await.history().collect::<Vec<_>>()
         );
 
-        let response = match inner_execute(client, request, TokenReason::Agent, &event_sender).await
+        let response = match inner_execute(
+            client,
+            request,
+            TokenReason::Agent,
+            &event_sender,
+            &mut used_call_ids,
+            &mut next_synthetic_call_id,
+        )
+        .await
         {
             Ok(response) => response,
             Err(err) if is_context_overflow(&err) => {
@@ -1048,7 +1094,9 @@ pub async fn execute(
                     let listed = commands
                         .iter()
                         .enumerate()
-                        .map(|(index, command)| format!("{}. {}", index + 1, command))
+                        .map(|(index, command)| {
+                            format!("{}. {}", index + 1, escape_terminal(command))
+                        })
                         .collect::<Vec<_>>()
                         .join("\n");
                     event_sender
@@ -1164,6 +1212,8 @@ async fn inner_execute(
     request: ChatRequest,
     reason: TokenReason,
     event_sender: &Sender<Output>,
+    used_call_ids: &mut HashSet<String>,
+    next_synthetic_call_id: &mut u64,
 ) -> anyhow::Result<Response> {
     let mut stream = match client.chat_streaming(request).await {
         Ok(stream) => stream,
@@ -1260,12 +1310,36 @@ async fn inner_execute(
         anyhow::bail!("The response stream ended without a terminal chunk");
     }
 
+    // Reserve provider IDs before choosing names for nameless fragments.
+    for (id, _, _) in fragments.values() {
+        if let Some(id) = id {
+            let _ = used_call_ids.insert(id.clone());
+        }
+    }
     // A nameless fragment cannot become a call; a call without an id gets a
-    // synthetic one.
+    // synthetic one that is unused in this session.
     let tool_calls = fragments
         .into_iter()
         .filter_map(|(index, (id, name, args))| {
-            Some((id.unwrap_or_else(|| format!("call_{index}")), name?, args))
+            let name = name?;
+            let id = match id {
+                Some(id) => id,
+                None => {
+                    let preferred = format!("call_{index}");
+                    if used_call_ids.insert(preferred.clone()) {
+                        preferred
+                    } else {
+                        loop {
+                            let candidate = format!("call_{next_synthetic_call_id}");
+                            *next_synthetic_call_id += 1;
+                            if used_call_ids.insert(candidate.clone()) {
+                                break candidate;
+                            }
+                        }
+                    }
+                }
+            };
+            Some((id, name, args))
         })
         .collect();
 

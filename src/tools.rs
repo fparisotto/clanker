@@ -591,10 +591,16 @@ pub async fn handle_tool_call(
 
     match name {
         TOOL_GREP => grep_output(&parse_args(name, args)?).await,
-        TOOL_WRITE_FILE => write_file_output(root_dir, &parse_args(name, args)?).await,
+        TOOL_WRITE_FILE => {
+            let args: WriteFileArgs = parse_args(name, args)?;
+            write_file_output(root_dir, args).await
+        }
         TOOL_LIST_DIR => list_dir_output(&parse_args(name, args)?).await,
         TOOL_READ_FILE => read_file_output(&parse_args(name, args)?).await,
-        TOOL_EDIT_FILE => edit_file_output(root_dir, &parse_args(name, args)?).await,
+        TOOL_EDIT_FILE => {
+            let args: EditFileArgs = parse_args(name, args)?;
+            edit_file_output(root_dir, args).await
+        }
         TOOL_CODEMODE => {
             let args: CodemodeArgs = parse_args(name, args)?;
             // Boxed: the cycle only has a finite size through the box.
@@ -1864,20 +1870,20 @@ fn bash_tool(mode: SchemaMode) -> FunctionTool {
 fn codemode_tool(mode: SchemaMode, policy: ToolPolicy) -> FunctionTool {
     let surface = match policy {
         ToolPolicy::ReadOnly => concat!(
-            "Available in the script: read_file(path, offset=None, limit=None), ",
+            "Policy-allowed calls in the script: read_file(path, offset=None, limit=None), ",
             "list_dir(path), grep(root, glob, regex), web_search(query, num_results, ",
             "recency_filter, domain_filter), web_fetch(url). They are async: await them, or ",
             "batch with asyncio.gather. Shell commands are not available in scripts."
         ),
         ToolPolicy::Offline => concat!(
-            "Available in the script: read_file(path, offset=None, limit=None), ",
+            "Policy-allowed calls in the script: read_file(path, offset=None, limit=None), ",
             "list_dir(path), grep(root, glob, regex), write_file(path, content), ",
             "edit_file(path, edits) with edits a list of (oldText, newText) tuples, and ",
             "bash(command) whose commands pass the same checks as a direct ",
             "bash call. They are async: await them, or batch with asyncio.gather."
         ),
         ToolPolicy::Full => concat!(
-            "Available in the script: read_file(path, offset=None, limit=None), ",
+            "Policy-allowed calls in the script: read_file(path, offset=None, limit=None), ",
             "list_dir(path), grep(root, glob, regex), web_search(query, num_results, ",
             "recency_filter, domain_filter), web_fetch(url), write_file(path, content), ",
             "edit_file(path, edits) with edits a list of (oldText, newText) tuples, and ",
@@ -1892,7 +1898,7 @@ fn codemode_tool(mode: SchemaMode, policy: ToolPolicy) -> FunctionTool {
 Batch independent calls in one script instead of many tool round-trips; only what you print \
 or return comes back, so filter, join and count in the script.
 
-{surface} ALL_TOOLS lists name and description of every tool, MCP tools included when the \
+{surface} The host binds every tool; calls refused by the active policy return the same error as a direct call. ALL_TOOLS lists name and description of every tool, MCP tools included when the \
 session has any; call an MCP tool by the name ALL_TOOLS lists.
 
 store(key, value) keeps a small JSON value across codemode calls, load(key) reads one back \
@@ -1900,7 +1906,7 @@ store(key, value) keeps a small JSON value across codemode calls, load(key) read
 succeeds. 256 KiB per value, 1 MiB total.
 
 print() collects your output. No filesystem, network, or imports beyond the sandbox modules \
-(json, re, math, collections, itertools, datetime, ...). Limits: 60s, 200 tool calls."
+(json, re, math, collections, itertools, datetime, ...). Limits: 90 s wall clock, 60 s sandbox execution, 200 tool calls."
         ),
         parameters: Some(tool_schema::<CodemodeArgs>(mode)),
         strict: mode.strict_flag(),
@@ -2096,7 +2102,7 @@ impl RootTarget {
         let fd = openat(
             self.dir_fd,
             &self.name,
-            libc::O_RDONLY | libc::O_NOFOLLOW,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
             0,
         )
         .map_err(|err| {
@@ -2106,27 +2112,15 @@ impl RootTarget {
                 component_error_at(self.dir_fd, path, &self.name, err)
             }
         })?;
-        let stat = match fstatat(self.dir_fd, &self.name, libc::AT_SYMLINK_NOFOLLOW) {
-            Ok(stat) => stat,
-            Err(err) => {
-                // Safety: `fd` is this call's fd and no one else closes it.
-                unsafe {
-                    libc::close(fd);
-                }
-                return Err(format!("Failed to stat '{display}': {err}"));
-            }
-        };
-        if !stat_is(stat.st_mode, libc::S_IFREG) {
-            // Safety: `fd` is this call's fd, the target is not a regular
-            // file, and no one else closes it.
-            unsafe {
-                libc::close(fd);
-            }
+        // Safety: `fd` is valid and unowned; `OwnedFd` takes it over and
+        // closes it on drop, including metadata and read failures.
+        let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let metadata = file
+            .metadata()
+            .map_err(|err| format!("Failed to stat '{display}': {err}"))?;
+        if !metadata.is_file() {
             return Err(format!("Target '{display}' is not a regular file"));
         }
-        // Safety: `fd` is valid and unowned; `OwnedFd` takes it over and
-        // closes it on drop.
-        let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
         let mut content = String::new();
         file.read_to_string(&mut content)
             .map_err(|err| format!("Could not read file at '{display}': {err}"))?;
@@ -2515,21 +2509,24 @@ where
 
 /// The structured result of `write_file`: the path and the byte count the
 /// text reports.
-async fn write_file_output(root_dir: &Path, args: &WriteFileArgs) -> Result<ToolOutput, String> {
-    let path_str = args.path.as_str();
-    let path = std::path::Path::new(path_str);
-    let target = RootTarget::resolve(root_dir, path)?;
-    target.write_atomic(path, args.content.as_str())?;
-    Ok(ToolOutput {
-        text: format!(
-            "Successfully wrote {} bytes to {path_str}",
-            args.content.len()
-        ),
-        data: Some(json!({
-            "path": path_str,
-            "bytes_written": args.content.len(),
-        })),
+async fn write_file_output(root_dir: &Path, args: WriteFileArgs) -> Result<ToolOutput, String> {
+    let root_dir = root_dir.to_owned();
+    let path_str = args.path;
+    let content = args.content;
+    tokio::task::spawn_blocking(move || {
+        let path = Path::new(&path_str);
+        let target = RootTarget::resolve(&root_dir, path)?;
+        target.write_atomic(path, &content)?;
+        Ok(ToolOutput {
+            text: format!("Successfully wrote {} bytes to {path_str}", content.len()),
+            data: Some(json!({
+                "path": path_str,
+                "bytes_written": content.len(),
+            })),
+        })
     })
+    .await
+    .map_err(|err| format!("The write task failed: {err}"))?
 }
 
 /// Read one line into `buf`, its line ending removed. `None` at end of file, else
@@ -2617,7 +2614,16 @@ async fn read_file_output(args: &ReadFileArgs) -> Result<ToolOutput, String> {
             path.display()
         )
     };
-    let mut reader = BufReader::new(File::open(path).await.map_err(read_error)?);
+    let file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .await
+        .map_err(read_error)?;
+    if !file.metadata().await.map_err(read_error)?.is_file() {
+        return Err(format!("File is not a regular file: {}", path.display()));
+    }
+    let mut reader = BufReader::new(file);
     // Binary detection is a NUL byte in the first `BufReader` buffer, 8 KiB.
     if reader.fill_buf().await.map_err(read_error)?.contains(&0) {
         return Err(format!(
@@ -2942,7 +2948,14 @@ fn grep_blocking(root: &str, glob: &str, regex: &str) -> Result<ToolOutput, Stri
 
 /// The structured result of `edit_file`: the path and the block count the
 /// text reports. All-or-nothing: any failed precondition returns `Err`.
-async fn edit_file_output(root_dir: &Path, args: &EditFileArgs) -> Result<ToolOutput, String> {
+async fn edit_file_output(root_dir: &Path, args: EditFileArgs) -> Result<ToolOutput, String> {
+    let root_dir = root_dir.to_owned();
+    tokio::task::spawn_blocking(move || edit_file_sync(&root_dir, &args))
+        .await
+        .map_err(|err| format!("The edit task failed: {err}"))?
+}
+
+fn edit_file_sync(root_dir: &Path, args: &EditFileArgs) -> Result<ToolOutput, String> {
     let path = Path::new(&args.path);
 
     let edits = &args.edits;

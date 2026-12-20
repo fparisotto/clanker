@@ -236,6 +236,7 @@ fn test_notice_and_error() {
         ui.error(&err),
         "✗ Fail to call chat api: connection refused"
     );
+    assert_eq!(ui.error(&anyhow!("bad\x1b[2J")), "✗ bad\\x1b[2J");
 
     let ui = ui.with_ansi(true);
     assert_eq!(
@@ -248,6 +249,14 @@ fn test_notice_and_error() {
 fn test_clip() {
     assert_eq!(clip(&"é".repeat(5), 3), "ééé…");
     assert_eq!(clip("abc", 3), "abc");
+}
+
+#[test]
+fn test_terminal_controls_are_visible() {
+    assert_eq!(
+        clanker::agent::escape_terminal("a\x1b[2J\r\t\n"),
+        "a\\x1b[2J\\x0d\\x09\n"
+    );
 }
 
 #[test]
@@ -265,6 +274,10 @@ fn test_approval_lines() {
     );
     let long = "cargo test --all".repeat(10);
     assert_eq!(ui.approval_request(&long, None), format!("◆ bash · {long}"));
+    assert_eq!(
+        ui.approval_request("echo ok\x1b[2J\r\t", None),
+        "◆ bash · echo ok\\x1b[2J\\x0d\\x09"
+    );
     assert_eq!(
         ui.approval_choices(false),
         "  allow once [a] · block [b] · allow all this session [s]"
@@ -892,7 +905,8 @@ async fn test_replay_renders_like_a_turn() -> anyhow::Result<()> {
     assert!(drawn.contains("user · fix it"), "{drawn:?}");
     assert!(drawn.contains("reading the file"), "{drawn:?}");
     assert!(drawn.contains("● read_file src/main.rs"), "{drawn:?}");
-    assert!(drawn.contains("└ ok · 2 lines"), "{drawn:?}");
+    assert!(drawn.contains("└ result · 2 lines"), "{drawn:?}");
+    assert!(!drawn.contains("└ ok · 2 lines"), "{drawn:?}");
     assert!(!drawn.contains("sys"), "{drawn:?}");
     Ok(())
 }

@@ -152,10 +152,10 @@ impl FileOps {
     /// The file lists as the lines of the summary message.
     pub fn render(&self) -> String {
         let mut out = String::new();
-        let read_only: Vec<&str> = self
+        let read_only: Vec<String> = self
             .read
             .difference(&self.modified)
-            .map(String::as_str)
+            .map(|path| escape_xml(path))
             .collect();
         if !read_only.is_empty() {
             out.push_str(&format!(
@@ -164,7 +164,7 @@ impl FileOps {
             ));
         }
         if !self.modified.is_empty() {
-            let modified: Vec<&str> = self.modified.iter().map(String::as_str).collect();
+            let modified: Vec<String> = self.modified.iter().map(|path| escape_xml(path)).collect();
             out.push_str(&format!(
                 "\n\n<modified-files>\n{}\n</modified-files>",
                 modified.join("\n")
@@ -259,7 +259,8 @@ pub fn serialize_for_summary(messages: &[ChatMessage]) -> String {
 /// The history message that carries a summary and the file lists.
 pub fn summary_message(summary: &str, file_ops: &FileOps) -> ChatMessage {
     ChatMessage::user_message(format!(
-        "{SUMMARY_PREFIX}{summary}{}{SUMMARY_SUFFIX}",
+        "{SUMMARY_PREFIX}{}{}{SUMMARY_SUFFIX}",
+        escape_xml(summary),
         file_ops.render()
     ))
 }

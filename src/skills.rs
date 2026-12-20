@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::agent::escape_attr;
+use crate::agent::{escape_attr, escape_xml};
 
 use anyhow::Context;
 use ignore::WalkBuilder;
@@ -203,15 +203,15 @@ pub async fn expand_skill_command(
     let content = tokio::fs::read_to_string(&skill.file_path)
         .await
         .map_err(|err| anyhow::anyhow!("{}: {err}", skill.file_path.display()))?;
-    let body = strip_frontmatter(&content).trim();
+    let body = escape_xml(strip_frontmatter(&content).trim());
+    let base_dir = escape_xml(&skill.base_dir.display().to_string());
     let location = escape_attr(&skill.file_path.display().to_string());
     let name = escape_attr(name);
     let block = format!(
-        "<skill name=\"{name}\" location=\"{location}\">\nReferences are relative to {}.\n\n{body}\n</skill>",
-        skill.base_dir.display()
+        "<skill name=\"{name}\" location=\"{location}\">\nReferences are relative to {base_dir}.\n\n{body}\n</skill>"
     );
     Ok(match args {
-        Some(args) => format!("{block}\n\n{args}"),
+        Some(args) => format!("{block}\n\n{}", escape_xml(args)),
         None => block,
     })
 }

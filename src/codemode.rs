@@ -233,42 +233,130 @@ pub fn preview_bash_commands(script: &str) -> Vec<String> {
     let mut commands = Vec::new();
     let mut rest = script;
     while let Some(start) = rest.find("bash(") {
-        rest = &rest[start + "bash(".len()..];
-        let rest = rest.trim_start();
-        let Some(quote) = rest.chars().next() else {
+        let after = &rest[start + "bash(".len()..];
+        let trimmed = after.trim_start();
+        let Some(first) = trimmed.chars().next() else {
             break;
         };
-        if quote != '"' && quote != '\'' {
+        if first != '"' && first != '\'' {
+            // Raw, byte, formatted, and other prefixed literals need a real
+            // lexer. Do not scan their contents as separate commands.
+            if trimmed
+                .chars()
+                .nth(1)
+                .is_some_and(|c| c == '"' || c == '\'')
+            {
+                break;
+            }
+            rest = after;
             continue;
         }
-        let mut body = String::new();
-        let mut iter = rest.char_indices().peekable();
-        iter.next();
-        let mut closed = false;
-        while let Some((_, c)) = iter.next() {
-            match c {
-                '\\' => {
-                    // The escape consumes the next character: without it an
-                    // escaped quote would close the string, and slicing bytes
-                    // past the backslash could cut a multibyte character.
-                    body.push('\\');
-                    match iter.next() {
-                        Some((_, escaped)) => body.push(escaped),
-                        None => break,
-                    }
-                }
-                c if c == quote => {
-                    closed = true;
-                    break;
-                }
-                _ => body.push(c),
-            }
-        }
-        if closed {
-            commands.push(body);
-        }
+        let Some((command, consumed)) = parse_preview_command(trimmed) else {
+            break;
+        };
+        commands.push(command);
+        // Continue after the closing parenthesis, not inside the literal.
+        rest = &trimmed[consumed..];
     }
     commands
+}
+
+fn parse_preview_command(rest: &str) -> Option<(String, usize)> {
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let chars: Vec<char> = rest.chars().collect();
+    if chars.get(1) == Some(&quote) && chars.get(2) == Some(&quote) {
+        return None;
+    }
+    let mut body = String::new();
+    let mut index = 1;
+    while index < chars.len() {
+        let c = chars[index];
+        index += 1;
+        match c {
+            '\\' => {
+                if index == chars.len() {
+                    return None;
+                }
+                let escaped = chars[index];
+                index += 1;
+                match escaped {
+                    '\n' => {}
+                    '\r' => {
+                        if chars.get(index) == Some(&'\n') {
+                            index += 1;
+                        }
+                    }
+                    '\\' | '\'' | '"' => body.push(escaped),
+                    'a' => body.push('\x07'),
+                    'b' => body.push('\x08'),
+                    'f' => body.push('\x0c'),
+                    'n' => body.push('\n'),
+                    'r' => body.push('\r'),
+                    't' => body.push('\t'),
+                    'v' => body.push('\x0b'),
+                    'x' => body.push(decode_hex_escape(&chars, &mut index, 2)?),
+                    'u' => body.push(decode_hex_escape(&chars, &mut index, 4)?),
+                    'U' => body.push(decode_hex_escape(&chars, &mut index, 8)?),
+                    '0'..='7' => {
+                        let start = index - 1;
+                        let mut end = start + 1;
+                        while end < chars.len()
+                            && end < start + 3
+                            && matches!(chars[end], '0'..='7')
+                        {
+                            end += 1;
+                        }
+                        let octal: String = chars[start..end].iter().collect();
+                        let c = u32::from_str_radix(&octal, 8)
+                            .ok()
+                            .and_then(char::from_u32)?;
+                        body.push(c);
+                        index = end;
+                    }
+                    // Named Unicode escapes need the Unicode name database.
+                    'N' => return None,
+                    other => {
+                        body.push('\\');
+                        body.push(other);
+                    }
+                }
+            }
+            c if c == quote => {
+                let mut next = index;
+                while next < chars.len() && chars[next].is_whitespace() {
+                    next += 1;
+                }
+                if chars.get(next) != Some(&')') {
+                    return None;
+                }
+                let consumed = rest
+                    .char_indices()
+                    .nth(next + 1)
+                    .map_or(rest.len(), |(offset, _)| offset);
+                return Some((body, consumed));
+            }
+            _ => body.push(c),
+        }
+    }
+    None
+}
+
+fn decode_hex_escape(chars: &[char], index: &mut usize, digits: usize) -> Option<char> {
+    let end = (*index).checked_add(digits)?;
+    if end > chars.len() {
+        return None;
+    }
+    let hex: String = chars[*index..end].iter().collect();
+    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(&hex, 16).ok()?;
+    let c = char::from_u32(value)?;
+    *index = end;
+    Some(c)
 }
 
 /// Run one script in the sandbox and shape the result for the model.

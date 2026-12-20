@@ -361,6 +361,56 @@ async fn test_execute_synthesizes_missing_tool_call_id() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn test_synthetic_ids_do_not_reuse_across_responses() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let args = json!({"path": tempdir.path()}).to_string();
+    let call = || {
+        delta(
+            json!({"tool_calls": [{"index": 0, "type": "function",
+                    "function": {"name": "list_dir", "arguments": args.clone()}}]}),
+            None,
+        )
+    };
+    let first = sse(&[call(), tool_calls_done()]);
+    let second = sse(&[call(), tool_calls_done()]);
+    let third = sse(&[delta(json!({"content": "done"}), None), stop()]);
+    let (url, server) = fake_server(vec![first, second, third]).await?;
+
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
+    let (tx, _rx) = mpsc::channel(100);
+    execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+        &WebConfig::default(),
+    )
+    .await?;
+
+    let state = state.lock().await;
+    let calls: Vec<_> = state
+        .history()
+        .filter_map(|message| message.tool_calls.as_deref())
+        .flatten()
+        .map(|call| call.id.as_deref())
+        .collect();
+    assert_eq!(calls, [Some("call_0"), Some("call_1")]);
+    drop(state);
+
+    let requests = server.await??;
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request["parallel_tool_calls"] == false),
+        "sequential dispatch must not advertise parallel calls"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_execute_ignores_tool_call_delta_without_index() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
     // A delta with no index cannot be placed in the accumulating call list,
@@ -2506,6 +2556,12 @@ fn test_parse_slash_command() {
     // The quirk pinned: `/compactor` is not a command, the model reads it.
     assert_eq!(parse_slash_command("/compactor"), None);
     assert_eq!(parse_slash_command("/compactx"), None);
+    assert_eq!(parse_slash_command("/resumefoo"), None);
+    assert_eq!(parse_slash_command("/resume"), None);
+    assert_eq!(
+        parse_slash_command("/resume 019b2f4e"),
+        Some(Slash::Resume("019b2f4e".to_owned()))
+    );
     assert_eq!(parse_slash_command("/dump extra"), None);
     assert_eq!(parse_slash_command("hello /dump"), None);
 }

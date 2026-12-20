@@ -11,6 +11,7 @@
 //! connect with a name instead of a timeout.
 //!
 //! A configured server is operator config, so MCP results carry no web taint.
+//! Profiles filter tools; they do not sandbox the server process or its access.
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;

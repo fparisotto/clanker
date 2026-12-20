@@ -211,7 +211,7 @@ for page in pages:
     print(page["title"], len(page["content"]))
 ```
 
-The script surface follows the policy: the read tools and the web tools are always bound; `write_file`, `edit_file` and `bash` bind only under the write policy. Nested calls go through the same dispatch as direct calls, so schema validation, policy refusal and the approval gate apply: a `bash` inside a script asks the same question, and a tainted session asks even under `--yolo`. `codemode` itself is bound but refused: scripts do not recurse.
+The script surface follows the policy for built-in tools: policy-allowed calls are listed in the tool description. The host binds the full built-in and MCP tool surface so a refused name returns the same dispatch error as a direct call; this is not a process sandbox. `ALL_TOOLS` lists the names visible to the script. Nested calls go through the same dispatch as direct calls, so schema validation, policy refusal and the approval gate apply: a `bash` inside a script asks the same question, and a tainted session asks even under `--yolo`. `codemode` itself is bound but refused: scripts do not recurse.
 
 `ALL_TOOLS` lists the tools the session advertises. `store(key, value)` and `load(key)` carry small state between calls of one session, 256 KiB per value and 1 MiB total, and a write commits only when the script completes. The limits: 40 KiB of final output inline in bytes, including framing and markers; past it head and tail stay and the full final message spills to a temp file the result names; 90 s wall clock; 60 s of sandbox execution; a 64 MiB memory ceiling, soft, the sandbox raises `MemoryError` past it; 200 tool round trips. A failed script keeps its partial output and a summary of the calls it made, so the model can see how far it got. Spill files are created exclusively with owner-only `0600` permissions and retained for the user to read; clanker does not delete them itself, and the OS temp cleanup policy applies.
 
@@ -228,6 +228,8 @@ The arguments of a tool call are checked against the schema the tool advertised,
 ### MCP servers
 
 clanker reads an MCP config at boot — `--mcp PATH` / `CLANKER_MCP_CONFIG`, else `mcp = "path"` in `config.toml`, else `mcp.json` beside it — and connects every enabled server in the cross-agent `mcpServers` shape: a `command` entry is a stdio server, a `url` entry a streamable-HTTP server. The deprecated HTTP+SSE transport (other agents' `"type": "sse"`) is not supported: such a server fails the connect with a diagnostic naming it, so point the config at the server's streamable-HTTP endpoint.
+
+Configured MCP servers are trusted operator configuration. `read-only` and `offline` filter advertised and dispatched tools; they do not sandbox a stdio server's process, filesystem, network, or credentials. Use an independently confined server when its configuration or output is untrusted.
 
 ```json
 {

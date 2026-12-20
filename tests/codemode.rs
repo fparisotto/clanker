@@ -506,7 +506,27 @@ async fn the_preview_consumes_escaped_characters() {
     let commands = clanker::codemode::preview_bash_commands(
         "a = await bash(\"echo \\\"hi\\\"\")\nb = await bash(\"\\é\")\n",
     );
-    assert_eq!(commands, ["echo \\\"hi\\\"", "\\é"]);
+    assert_eq!(commands, ["echo \"hi\"", "\\é"]);
+    let commands = clanker::codemode::preview_bash_commands(r#"await bash("echo\n\x41\u03b1")"#);
+    assert_eq!(commands, ["echo\nAα"]);
+    assert_eq!(
+        clanker::codemode::preview_bash_commands(r#"await bash("")"#),
+        [""]
+    );
+    assert_eq!(
+        clanker::codemode::preview_bash_commands(r#"await bash("echo bash(\"nested\")")"#,),
+        ["echo bash(\"nested\")"]
+    );
+    assert!(
+        clanker::codemode::preview_bash_commands(
+            r#"await bash("echo" "joined"); await bash("later")"#,
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        clanker::codemode::preview_bash_commands(r#"await bash("a\0b\101")"#),
+        ["a\0bA"]
+    );
 }
 
 #[tokio::test]

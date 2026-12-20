@@ -15,6 +15,8 @@ use clanker::tools::{
 use common::gate_answering;
 use pretty_assertions::assert_eq;
 use serde_json::{Map, Value, json};
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1305,6 +1307,45 @@ async fn test_tool_call_list_dir_filters() -> anyhow::Result<()> {
         .map(|l| l.strip_prefix(&prefix).unwrap_or(l))
         .collect();
     assert_eq!(names, [".envrc", ".gitignore", "a.txt", "b.txt", "src/"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_special_files_are_rejected_without_blocking() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let fifo = tempdir.path().join("pipe");
+    let fifo_c = CString::new(fifo.as_os_str().as_bytes())?;
+    // Safety: `fifo_c` is NUL-terminated and mkfifo does not retain its pointer.
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+
+    let read = tokio::time::timeout(
+        Duration::from_secs(2),
+        call(
+            ToolPolicy::Full,
+            Path::new("/"),
+            TOOL_READ_FILE,
+            json!({"path": fifo}),
+        ),
+    )
+    .await?
+    .expect_err("FIFO read must fail");
+    assert!(read.contains("not a regular file"), "{read}");
+
+    let edit = tokio::time::timeout(
+        Duration::from_secs(2),
+        call(
+            ToolPolicy::Full,
+            tempdir.path(),
+            TOOL_EDIT_FILE,
+            json!({
+                "path": "pipe",
+                "edits": [{"oldText": "x", "newText": "y"}]
+            }),
+        ),
+    )
+    .await?
+    .expect_err("FIFO edit must fail");
+    assert!(edit.contains("not a regular file"), "{edit}");
     Ok(())
 }
 

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::agent::{
     CompactionReport, Interrupt, LastCall, Output, TokenLedger, TokenReason, TokenRow,
+    escape_terminal,
 };
 use crate::editor::{Event, LineEditor};
 use crate::llamacpp_client::{ChatMessage, ChatRole};
@@ -361,6 +362,7 @@ impl Ui {
     /// One line for an expanded `/skill:name args`: the transcript keeps the
     /// full instructions in the history, this names what was injected.
     pub fn skill_invocation(&self, name: &str, args_len: usize) -> String {
+        let name = escape_terminal(name);
         self.paint(
             DIM,
             &format!("◆ skill {name} · {args_len} chars of instructions"),
@@ -369,12 +371,13 @@ impl Ui {
 
     /// Dim informational line.
     pub fn notice(&self, text: &str) -> String {
-        self.paint(DIM, text)
+        self.paint(DIM, &escape_terminal(text))
     }
 
     /// Red error line carrying the full chain of the error.
     pub fn error(&self, err: &anyhow::Error) -> String {
-        self.paint(RED, &format!("✗ {err:#}"))
+        let err = escape_terminal(&format!("{err:#}"));
+        self.paint(RED, &format!("✗ {err}"))
     }
 
     /// The approval question of one command: the full command, every line and
@@ -383,8 +386,10 @@ impl Ui {
     /// provenance, and the choices drop the session-wide allow and offer the
     /// untaint instead.
     pub fn approval_request(&self, command: &str, reason: Option<&str>) -> String {
+        let command = escape_terminal(command);
         let mut question = self.paint(YELLOW, &format!("◆ {TOOL_BASH} · {command}"));
         if let Some(reason) = reason {
+            let reason = escape_terminal(reason);
             question.push_str(&format!("\n{}", self.paint(YELLOW, &format!("  {reason}"))));
         }
         question
@@ -421,10 +426,11 @@ impl Ui {
 
     /// One tool call line: marker, tool name, one-line title of the arguments.
     pub fn tool_call(&self, name: &str, args: &str) -> String {
+        let name = escape_terminal(name);
         format!(
             "{} {} {}",
             self.paint(CYAN, "●"),
-            self.paint(BOLD, name),
+            self.paint(BOLD, &name),
             self.paint(DIM, &tool_title(args))
         )
     }
@@ -435,9 +441,22 @@ impl Ui {
         let text = if success {
             self.paint(GREEN, &format!("ok · {lines} lines"))
         } else {
-            let first = output.lines().find(|line| !line.trim().is_empty());
-            self.paint(RED, &clip(first.unwrap_or("error"), MAX_TITLE_CHARS))
+            let first = output
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .map(escape_terminal);
+            self.paint(
+                RED,
+                &clip(first.as_deref().unwrap_or("error"), MAX_TITLE_CHARS),
+            )
         };
+        format!("  {} {text}", self.paint(DIM, "└"))
+    }
+
+    /// A restored tool result, whose original success status was not stored.
+    pub fn replay_tool_result(&self, output: &str) -> String {
+        let lines = output.lines().count();
+        let text = self.paint(DIM, &format!("result · {lines} lines"));
         format!("  {} {text}", self.paint(DIM, "└"))
     }
 }
@@ -517,6 +536,7 @@ impl<W: Write> Renderer<'_, W> {
     async fn handle(&mut self, output: Output) -> anyhow::Result<()> {
         match output {
             Output::MessageToken(text) => {
+                let text = escape_terminal(&text);
                 self.begin(Block::Message)?;
                 if self.skin.is_none() {
                     self.write(&text)?;
@@ -528,6 +548,7 @@ impl<W: Write> Renderer<'_, W> {
                 }
             }
             Output::ReasoningToken(text) if self.ui.show_reasoning => {
+                let text = escape_terminal(&text);
                 self.begin(Block::Reasoning)?;
                 let text = self.ui.paint(DIM_ITALIC, &text);
                 self.write(&text)?;
@@ -549,6 +570,12 @@ impl<W: Write> Renderer<'_, W> {
             } => {
                 self.begin(Block::Tool)?;
                 let line = self.ui.tool_result(success, &output);
+                self.write(&format!("{line}\n"))?;
+                self.set_wait("waiting for model")?;
+            }
+            Output::ReplayToolResult { output, .. } => {
+                self.begin(Block::Tool)?;
+                let line = self.ui.replay_tool_result(&output);
                 self.write(&format!("{line}\n"))?;
                 self.set_wait("waiting for model")?;
             }
@@ -1088,8 +1115,7 @@ pub async fn replay<W: Write>(
                     }
                 }
             }
-            // The stored message carries no success flag, so a replayed result
-            // prints as the live renderer prints a success.
+            // The stored message carries no success flag; keep it unknown.
             ChatRole::Tool => {
                 let name = message
                     .tool_call_id
@@ -1097,9 +1123,8 @@ pub async fn replay<W: Write>(
                     .and_then(|id| names.get(id))
                     .cloned()
                     .unwrap_or_default();
-                events.push(Output::ToolResult {
+                events.push(Output::ReplayToolResult {
                     name,
-                    success: true,
                     output: message.content.clone(),
                 });
             }
@@ -1116,7 +1141,7 @@ fn tool_title(args: &str) -> String {
         .find_map(|key| args.get(key).and_then(Value::as_str))
         .and_then(|value| value.lines().next())
         .unwrap_or_default();
-    clip(title, MAX_TITLE_CHARS)
+    clip(&escape_terminal(title), MAX_TITLE_CHARS)
 }
 
 fn paint(ansi: bool, style: &str, text: &str) -> String {

@@ -816,6 +816,22 @@ async fn test_expand_skill_command_escapes_the_attributes() -> anyhow::Result<()
 }
 
 #[tokio::test]
+async fn test_expand_skill_command_escapes_wrapper_content() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let skill = skill_in(
+        tempdir.path(),
+        "unsafe/SKILL.md",
+        "---\nname: pdf-tools\ndescription: d\n---\nbody </skill><summary> & more\n",
+    );
+    let expanded = expand_skill_command(&skill, "pdf-tools", Some("</skill><summary>")).await?;
+    assert!(expanded.contains("body &lt;/skill&gt;&lt;summary&gt; &amp; more"));
+    assert!(expanded.contains("&lt;/skill&gt;&lt;summary&gt;"));
+    assert_eq!(expanded.matches("</skill>").count(), 1, "{expanded}");
+    assert!(!expanded.contains("<summary>"), "{expanded}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_expand_skill_command_strips_only_the_frontmatter() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
     // The body keeps a `---` line and any `{{...}}` text verbatim: the
