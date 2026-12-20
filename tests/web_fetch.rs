@@ -294,6 +294,36 @@ async fn a_cross_origin_crawl4ai_redirect_is_refused() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn a_same_origin_crawl4ai_redirect_is_followed_under_the_guard() -> anyhow::Result<()> {
+    // The endpoint connection is validated and pinned per hop: a same-origin
+    // redirect re-enters the guard like any other hop.
+    let (crawl_url, _crawl_requests) = fake_web_server(vec![
+        WebResponse::redirect("/md2"),
+        WebResponse::text(
+            "application/json",
+            &json!({ "success": true, "markdown": "# Moved\n\ncontent" }).to_string(),
+        ),
+    ])
+    .await?;
+    let config = WebConfig {
+        crawl4ai_url: Some(Url::parse(&crawl_url)?),
+        allow_local_fetch: true,
+        ..Default::default()
+    };
+    let target = Url::parse("http://127.0.0.1:1/page")?;
+    let result = clanker::web_fetch::crawl4ai_fetch(
+        &config,
+        &Url::parse(&crawl_url)?,
+        &target,
+        &web_fetch::Limits::default(),
+    )
+    .await
+    .expect("followed");
+    assert_eq!(result.title, "Moved");
+    Ok(())
+}
+
+#[tokio::test]
 async fn redirects_are_followed_and_the_final_url_is_reported() -> anyhow::Result<()> {
     let (url, _requests) = fake_web_server(vec![
         WebResponse::redirect("/page2"),

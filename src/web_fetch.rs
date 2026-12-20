@@ -27,9 +27,6 @@ const BODY_CAP: usize = 5 * 1024 * 1024;
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
      Chrome/131.0.0.0 Safari/537.36";
 
-/// The most redirect hops one fetch follows; each hop re-enters the guard.
-const MAX_REDIRECTS: usize = 5;
-
 /// One fetched page, cleaned.
 #[derive(Debug, Clone)]
 pub struct FetchResult {
@@ -87,82 +84,51 @@ pub async fn fetch_page(
     Ok(internal)
 }
 
-/// The guarded GET: every hop resolves and range-checks its URL, pins the
-/// connection to the validated addresses, and re-enters the loop on a
-/// redirect. A public URL that 302s to `127.0.0.1` is the bypass this stops.
+/// The guarded GET lives in `ssrf::get` — the one implementation `web_search`
+/// and `web_fetch` share; this keeps the content handling. A public URL that
+/// 302s to `127.0.0.1` is refused at the hop, like a direct one.
 async fn fetch_internal(
     config: &WebConfig,
     start: &Url,
     limits: &Limits,
 ) -> Result<FetchResult, String> {
-    let mut url = start.clone();
-    let mut hops = 0;
-    loop {
-        let addrs = ssrf::validate(&url, config.allow_local_fetch).await?;
-        let host = url
-            .host_str()
-            .ok_or_else(|| format!("Refusing to fetch '{url}': the URL has no host"))?
-            .to_owned();
-        let mut builder = reqwest::Client::builder()
-            .redirect(Policy::none())
-            .user_agent(USER_AGENT)
-            .timeout(limits.timeout);
-        // DNS pinning: connect to the exact validated addresses. An IP-literal
-        // host needs no pin; no addresses means a proxy intercepts the URL.
-        if !addrs.is_empty() && host.parse::<std::net::IpAddr>().is_err() {
-            builder = builder.resolve_to_addrs(&host, &addrs);
-        }
-        let client = builder
-            .build()
-            .map_err(|err| format!("Fail to build the HTTP client: {err}"))?;
-        let response = client
-            .get(url.clone())
-            .send()
-            .await
-            .map_err(|err| format!("Fetch of '{url}' failed: {err}"))?;
-        if let Some(location) = redirect_target(&response) {
-            hops += 1;
-            if hops > MAX_REDIRECTS {
-                return Err(format!(
-                    "'{start}' redirected more than {MAX_REDIRECTS} times, giving up"
-                ));
-            }
-            url = url.join(&location).map_err(|err| {
-                format!("Invalid redirect Location '{location}' on '{url}': {err}")
-            })?;
-            continue;
-        }
-        let status = response.status();
-        if !status.is_success() {
-            return Err(format!("Fetch of '{url}' failed: HTTP {status}"));
-        }
-        let content_type = content_type_of(&response);
-        let body = read_capped(response, limits.body_cap, &url).await?;
-        let text = String::from_utf8_lossy(&body).into_owned();
-        let ct = content_type.as_str();
-        return Ok(match ct {
-            "text/html" | "application/xhtml+xml" => {
-                let (title, markdown) = clean_html(&text, url.as_str())?;
-                FetchResult {
-                    url: url.to_string(),
-                    title,
-                    content: markdown,
-                }
-            }
-            // No content type: the servers that send none mean text.
-            c if c.is_empty() || is_text_like(c) => FetchResult {
-                url: url.to_string(),
-                title: String::new(),
-                content: text,
-            },
-            c => {
-                return Err(format!(
-                    "Unsupported content type '{c}' for '{url}': web_fetch reads HTML, plain \
-                     text, JSON and markdown; PDF, image and archive extraction is not supported"
-                ));
-            }
-        });
+    let (response, url) = ssrf::get(
+        start,
+        config.allow_local_fetch,
+        limits.timeout,
+        Some(USER_AGENT),
+    )
+    .await?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("Fetch of '{url}' failed: HTTP {status}"));
     }
+    let content_type = content_type_of(&response);
+    let body = read_capped(response, limits.body_cap, &url).await?;
+    let text = String::from_utf8_lossy(&body).into_owned();
+    let ct = content_type.as_str();
+    Ok(match ct {
+        "text/html" | "application/xhtml+xml" => {
+            let (title, markdown) = clean_html(&text, url.as_str())?;
+            FetchResult {
+                url: url.to_string(),
+                title,
+                content: markdown,
+            }
+        }
+        // No content type: the servers that send none mean text.
+        c if c.is_empty() || is_text_like(c) => FetchResult {
+            url: url.to_string(),
+            title: String::new(),
+            content: text,
+        },
+        c => {
+            return Err(format!(
+                "Unsupported content type '{c}' for '{url}': web_fetch reads HTML, plain \
+                     text, JSON and markdown; PDF, image and archive extraction is not supported"
+            ));
+        }
+    })
 }
 
 /// The lowercased media type of a response, without its parameters.
@@ -227,37 +193,29 @@ fn clean_html(html: &str, url: &str) -> Result<(String, String), String> {
     Ok((article.title, markdown))
 }
 
-/// The `Location` of a redirection response, when it carries one.
-fn redirect_target(response: &reqwest::Response) -> Option<String> {
-    if !response.status().is_redirection() {
-        return None;
-    }
-    response
-        .headers()
-        .get(reqwest::header::LOCATION)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
-}
-
 // ---------------------------------------------------------------------------
 // The Crawl4AI fallback: a `POST {base}/md` call that returns markdown for a
 // URL. The envelope is flat:
 // `{url, filter, query, cache, markdown, success}`, no `title` field, so the
 // title comes from the first `# ` heading. The token never appears in error
 // text: a parser message can echo the body.
+//
+// Limitation: the target is fetched by the Crawl4AI server from its own
+// network. The guard validates and pins the connection to the configured
+// endpoint; what that endpoint can reach is its own network's business.
 // ---------------------------------------------------------------------------
 /// The most redirect hops the `/md` call follows; only same-origin ones.
 const CRAWL4AI_MAX_REDIRECTS: usize = 5;
 
 /// Fetch `target` through the configured Crawl4AI instance and return its
-/// markdown. Both URLs pass the SSRF guard.
+/// markdown. The connection to the endpoint passes the SSRF guard per hop;
+/// the target itself is fetched by the Crawl4AI server (see the banner).
 pub async fn crawl4ai_fetch(
     config: &WebConfig,
     base: &Url,
     target: &Url,
     limits: &Limits,
 ) -> Result<FetchResult, String> {
-    ssrf::validate(base, config.allow_local_fetch).await?;
     ssrf::validate(target, config.allow_local_fetch).await?;
 
     let body = json!({ "url": target.as_str(), "f": "fit" }).to_string();
@@ -266,9 +224,18 @@ pub async fn crawl4ai_fetch(
         .map_err(|err| format!("Invalid Crawl4AI endpoint URL: {err}"))?;
     let mut hops = 0;
     loop {
-        let client = reqwest::Client::builder()
+        // The endpoint connection is direct: validated and pinned per hop,
+        // like every other direct fetch. The same-origin check below stays:
+        // a hop must remain in the endpoint's own URL space.
+        let addrs = ssrf::validate(&url, config.allow_local_fetch).await?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| format!("Refusing to fetch '{url}': the URL has no host"))?
+            .to_owned();
+        let builder = reqwest::Client::builder()
             .redirect(Policy::none())
-            .timeout(limits.crawl4ai_timeout)
+            .timeout(limits.crawl4ai_timeout);
+        let client = ssrf::pin(builder, &host, &addrs)
             .build()
             .map_err(|err| format!("Fail to build the HTTP client: {err}"))?;
         let mut request = client
@@ -284,7 +251,7 @@ pub async fn crawl4ai_fetch(
                 &format!("Crawl4AI request to '{url}' failed: {err}"),
             )
         })?;
-        if let Some(location) = redirect_target(&response) {
+        if let Some(location) = ssrf::redirect_target(&response) {
             hops += 1;
             if hops > CRAWL4AI_MAX_REDIRECTS {
                 return Err(redact(

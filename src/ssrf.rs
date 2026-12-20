@@ -11,10 +11,12 @@
 //!    169.254.169.254 lives), unique local, unspecified, multicast,
 //!    broadcast and the other special-use ranges (documentation,
 //!    benchmarking, reserved).
-//! 3. DNS pinning: the caller connects to the exact validated addresses
-//!    (`ClientBuilder::resolve_to_addrs`), so a second resolution of the name
-//!    cannot answer private (DNS rebinding / TOCTOU).
-//! 4. Redirects are followed manually, every hop re-validated through 1-2.
+//! 3. DNS pinning: the guarded `get` connects to the exact validated
+//!    addresses (`ClientBuilder::resolve_to_addrs`), so a second resolution
+//!    of the name cannot answer private (DNS rebinding / TOCTOU).
+//! 4. Redirects are followed manually up to `MAX_REDIRECTS`, every hop
+//!    re-validated through 1-2. `web_search` and `web_fetch` share `get`,
+//!    so both carry the same policy.
 //!
 //! `allow_local` (`--allow-local-fetch`) lifts step 2 for the user's explicit
 //! opt-in; steps 1, 3 and 4 always apply.
@@ -34,10 +36,12 @@ use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use http::Uri;
 use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::Url;
+use reqwest::redirect::Policy;
 use tokio::net::lookup_host;
 /// The hint the refusal carries.
 const LOCAL_HINT: &str = "Pass --allow-local-fetch (or set CLANKER_ALLOW_LOCAL_FETCH=1) to \
@@ -117,6 +121,86 @@ pub async fn validate(url: &Url, allow_local: bool) -> Result<Vec<SocketAddr>, S
         .port_or_known_default()
         .ok_or_else(|| format!("Refusing to fetch '{url}': no default port for its scheme"))?;
     resolve(host, port, allow_local).await
+}
+
+/// The most redirect hops one guarded request follows; each hop re-enters
+/// the guard.
+pub const MAX_REDIRECTS: usize = 5;
+
+/// The one guarded GET: every hop resolves and range-checks its URL, the
+/// connection pins to the validated addresses, and redirects are followed
+/// manually up to [`MAX_REDIRECTS`]. `web_search` and `web_fetch` share this
+/// implementation, so both carry the same policy. Returns the final
+/// response and the URL it came from.
+pub async fn get(
+    start: &Url,
+    allow_local: bool,
+    timeout: Duration,
+    user_agent: Option<&str>,
+) -> Result<(reqwest::Response, Url), String> {
+    let mut url = start.clone();
+    let mut hops = 0;
+    loop {
+        let addrs = validate(&url, allow_local).await?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| format!("Refusing to fetch '{url}': the URL has no host"))?
+            .to_owned();
+        let mut builder = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .timeout(timeout);
+        if let Some(agent) = user_agent {
+            builder = builder.user_agent(agent);
+        }
+        builder = pin(builder, &host, &addrs);
+        let client = builder
+            .build()
+            .map_err(|err| format!("Fail to build the HTTP client: {err}"))?;
+        let response = client
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(|err| format!("Fetch of '{url}' failed: {err}"))?;
+        if let Some(location) = redirect_target(&response) {
+            hops += 1;
+            if hops > MAX_REDIRECTS {
+                return Err(format!(
+                    "'{start}' redirected more than {MAX_REDIRECTS} times, giving up"
+                ));
+            }
+            url = url.join(&location).map_err(|err| {
+                format!("Invalid redirect Location '{location}' on '{url}': {err}")
+            })?;
+            continue;
+        }
+        return Ok((response, url));
+    }
+}
+
+/// Pin the client's connections for `host` to the validated addresses. An
+/// IP-literal host needs no pin; no addresses means a proxy intercepts the
+/// URL and the client routes it there.
+pub fn pin(
+    builder: reqwest::ClientBuilder,
+    host: &str,
+    addrs: &[SocketAddr],
+) -> reqwest::ClientBuilder {
+    if addrs.is_empty() || host.parse::<IpAddr>().is_ok() {
+        return builder;
+    }
+    builder.resolve_to_addrs(host, addrs)
+}
+
+/// The `Location` of a redirection response, when it carries one.
+pub fn redirect_target(response: &reqwest::Response) -> Option<String> {
+    if !response.status().is_redirection() {
+        return None;
+    }
+    response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
 }
 
 /// True when the environment routes `url` through a proxy: the `HTTP_PROXY`,

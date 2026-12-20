@@ -183,6 +183,24 @@ async fn recency_filter_passes_through_as_time_range() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn redirects_are_followed_and_every_hop_is_guarded() -> anyhow::Result<()> {
+    // The finding's bypass shape: the search endpoint redirects. The shared
+    // guarded GET follows redirects manually and re-validates every hop, so a
+    // redirect cannot skip the guard the way automatic following allowed.
+    let body = json!({ "results": [result("Moved", "https://example.com/1", "snippet")] });
+    let (url, _requests) = fake_web_server(vec![
+        WebResponse::redirect("/search-moved"),
+        WebResponse::text("application/json", &body.to_string()),
+    ])
+    .await?;
+    let output = search(&config(&url), json!({ "query": "q" }))
+        .await
+        .expect("search");
+    assert!(output.text.contains("Moved"), "{}", output.text);
+    Ok(())
+}
+
+#[tokio::test]
 async fn invalid_recency_filter_is_refused() -> anyhow::Result<()> {
     let err = search(
         &config("http://127.0.0.1:1"),

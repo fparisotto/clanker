@@ -1,5 +1,6 @@
 //! The SearXNG search client of `web_search`: a `GET {base}/search` call
-//! with `format=json`.
+//! with `format=json`. The request goes through the shared guarded GET
+//! (`ssrf::get`), so search and fetch carry the same redirect policy.
 //!
 //! Domain filters apply twice: `site:`/`-site:` operators folded into the
 //! query, and a post-filter on the result URLs. Results arrive server-ranked;
@@ -11,7 +12,6 @@ use crate::ssrf;
 use crate::tools::{WebConfig, clip_chars};
 
 use reqwest::Url;
-use reqwest::redirect::Policy;
 use serde_json::Value;
 /// The most results one search returns.
 pub const MAX_NUM_RESULTS: u64 = 20;
@@ -50,8 +50,6 @@ pub async fn search(
     recency: Option<&str>,
     domains: &[String],
 ) -> Result<SearchOutput, String> {
-    ssrf::validate(base, config.allow_local_fetch).await?;
-
     let mut query = query.to_owned();
     for domain in domains {
         match domain.strip_prefix('-') {
@@ -74,16 +72,7 @@ pub async fn search(
         }
     }
 
-    let client = reqwest::Client::builder()
-        .redirect(Policy::limited(3))
-        .timeout(SEARCH_TIMEOUT)
-        .build()
-        .map_err(|err| format!("Fail to build the HTTP client: {err}"))?;
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|err| format!("SearXNG search failed: {err}"))?;
+    let (response, _url) = ssrf::get(&url, config.allow_local_fetch, SEARCH_TIMEOUT, None).await?;
     let status = response.status();
     if !status.is_success() {
         return Err(format!("SearXNG search failed: HTTP {status}"));
