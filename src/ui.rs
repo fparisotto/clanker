@@ -377,15 +377,13 @@ impl Ui {
         self.paint(RED, &format!("✗ {err:#}"))
     }
 
-    /// The approval question of one command. The bash tool is the only tool with
-    /// a question. A multi-line command shows its first line, clipped the way the
-    /// tool lines clip: the full arguments stay in the transcript line above it.
-    /// `reason` is set when the session fetched web content: the question
-    /// carries the provenance, and the choices drop the session-wide allow and
-    /// offer the untaint instead.
+    /// The approval question of one command: the full command, every line and
+    /// character unclipped — the approval decides on all of it. `reason` is
+    /// set when the session fetched web content: the question carries the
+    /// provenance, and the choices drop the session-wide allow and offer the
+    /// untaint instead.
     pub fn approval_request(&self, command: &str, reason: Option<&str>) -> String {
-        let title = clip(command.lines().next().unwrap_or_default(), MAX_TITLE_CHARS);
-        let mut question = self.paint(YELLOW, &format!("◆ {TOOL_BASH} · {title}"));
+        let mut question = self.paint(YELLOW, &format!("◆ {TOOL_BASH} · {command}"));
         if let Some(reason) = reason {
             question.push_str(&format!("\n{}", self.paint(YELLOW, &format!("  {reason}"))));
         }

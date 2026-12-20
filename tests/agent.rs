@@ -1765,6 +1765,50 @@ async fn test_execute_unattended_ask_gate_fails_the_turn() -> anyhow::Result<()>
 }
 
 #[tokio::test]
+async fn test_execute_codemode_preview_shows_full_commands() -> anyhow::Result<()> {
+    // A multi-line command in a script: the preview shows it in full, the way
+    // the approval question does — no line hidden behind the first.
+    let tempdir = tempfile::tempdir()?;
+    // A Python line continuation keeps the script valid, and the scanned
+    // command spans two lines.
+    let script = "await bash(\"echo one\\\n    echo two\")";
+    let args = json!({"code": script}).to_string();
+    let first = sse(&[tool_call("call_cm", "codemode", &args), tool_calls_done()]);
+    let second = sse(&[delta(json!({"content": "done"}), None), stop()]);
+    let (url, server) = fake_server(vec![first, second]).await?;
+
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
+    let (tx, mut rx) = mpsc::channel(100);
+    execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+        &WebConfig::default(),
+    )
+    .await?;
+
+    let mut preview = None;
+    while let Ok(output) = rx.try_recv() {
+        if let Output::MessageToken(token) = output
+            && token.contains("Script wants to run")
+        {
+            preview = Some(token);
+        }
+    }
+    let preview = preview.expect("the preview message");
+    assert!(preview.contains("1. echo one"), "the first line: {preview}");
+    assert!(
+        preview.contains("echo two"),
+        "the second line must not be hidden behind the first: {preview}"
+    );
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_build_system_prompt_ask_mode_carries_the_approval_note() -> anyhow::Result<()> {
     let ask = build_system_prompt(
         Path::new("/repo"),

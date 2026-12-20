@@ -257,12 +257,14 @@ fn test_approval_lines() {
         ui.approval_request("cargo test --all", None),
         "◆ bash · cargo test --all"
     );
-    // A multi-line command is shown by its first line, the same rule as the tool
-    // call line.
+    // The question shows the full command: every line and every character,
+    // unclipped, because the approval decides on all of it.
     assert_eq!(
         ui.approval_request("for i in 1 2\ndo echo $i\ndone", None),
-        "◆ bash · for i in 1 2"
+        "◆ bash · for i in 1 2\ndo echo $i\ndone"
     );
+    let long = "cargo test --all".repeat(10);
+    assert_eq!(ui.approval_request(&long, None), format!("◆ bash · {long}"));
     assert_eq!(
         ui.approval_choices(false),
         "  allow once [a] · block [b] · allow all this session [s]"

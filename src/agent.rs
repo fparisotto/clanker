@@ -998,14 +998,17 @@ pub async fn execute(
                 let code = args.get("code").and_then(Value::as_str).unwrap_or_default();
                 let commands = codemode::preview_bash_commands(code);
                 if !commands.is_empty() {
+                    // Every command, in full: a preview that hid the rest of a
+                    // multi-line command would ask for an uninformed answer.
                     let listed = commands
                         .iter()
-                        .map(|command| command.lines().next().unwrap_or_default())
+                        .enumerate()
+                        .map(|(index, command)| format!("{}. {}", index + 1, command))
                         .collect::<Vec<_>>()
-                        .join(", ");
+                        .join("\n");
                     event_sender
                         .send(Output::MessageToken(format!(
-                            "Script wants to run: {listed}\n"
+                            "Script wants to run:\n{listed}\n"
                         )))
                         .await?;
                 }
