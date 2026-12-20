@@ -387,6 +387,36 @@ async fn test_stdio_pagination() -> anyhow::Result<()> {
     Ok(())
 }
 
+const FIXTURE_MALFORMED: &str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"fixture","version":"1"}}}\n' "$id" ;;
+    *'"method":"tools/list"'*)
+      printf 'not-json\n' ;;
+  esac
+done
+"#;
+
+#[tokio::test]
+async fn test_stdio_malformed_output_is_a_diagnostic() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = write_mcp(
+        &dir,
+        json!({"mcpServers": {"demo": {"command": "sh", "args": ["-c", FIXTURE_MALFORMED]}}}),
+    );
+    let registry = mcp::connect(Some(&path)).await?;
+    assert_eq!(registry.server_count(), 0);
+    assert_eq!(registry.diagnostics().len(), 1);
+    assert!(
+        registry.diagnostics()[0].contains("Failed to parse the server's stdout"),
+        "{:?}",
+        registry.diagnostics()
+    );
+    Ok(())
+}
+
 /// A failing fixture: it writes to stderr at start and answers `tools/call`
 /// with a JSON-RPC error. The failure report names the stderr tail.
 const FIXTURE_FAILING: &str = r#"
