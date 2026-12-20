@@ -366,10 +366,12 @@ async fn chat(
             }
             Some(Slash::Untaint) => {
                 let message = {
-                    let state = state.lock().await;
-                    let taint = state.taint();
-                    let was_tainted = taint.tainted();
-                    taint.clear();
+                    let mut state = state.lock().await;
+                    let was_tainted = state.taint().tainted();
+                    state.taint().clear();
+                    // The clear happens between turns, with no message to carry
+                    // the taint entry: write it here.
+                    state.sync_taint();
                     if was_tainted {
                         "web taint cleared; bash approvals follow the session mode again".to_owned()
                     } else {

@@ -247,6 +247,11 @@ pub struct AgentState {
     skills: SkillRegistry,
     taint: Taint,
 
+    /// The taint value the session log last wrote: `sync_taint` writes only
+    /// when the flag moved past it. In-memory bookkeeping, not session data.
+    #[serde(skip)]
+    taint_written: bool,
+
     /// The session root, `None` under `--no-session`: the slash commands that
     /// open or list files need it.
     session_root: Option<PathBuf>,
@@ -371,6 +376,7 @@ impl AgentState {
             file_ops: FileOps::default(),
             skills,
             taint: Taint::default(),
+            taint_written: false,
             session_root: None,
             log: None,
             mcp,
@@ -444,8 +450,9 @@ impl AgentState {
         Ok(Arc::new(Mutex::new(state)))
     }
 
-    /// Take an opened session: its log becomes the write target, and a restored
-    /// history replaces the messages after the system prompt. `last_usage` is
+    /// Take an opened session: its log becomes the write target, a restored
+    /// history replaces the messages after the system prompt, and the taint
+    /// flag comes back with the history it belongs to. `last_usage` is
     /// dropped: the restored history has a different length, and a stale cursor
     /// would make `context_tokens` read the wrong suffix.
     pub fn open(&mut self, opened: session::Opened) {
@@ -454,12 +461,22 @@ impl AgentState {
         self.last_usage = None;
         let Some(restored) = restored else {
             self.history.truncate(1);
+            self.taint_written = false;
             return;
         };
         self.history.truncate(1);
         self.history.extend(restored.messages);
         self.summary = restored.summary;
         self.file_ops = restored.file_ops;
+        // The taint flag is session data: a restored session that fetched web
+        // content stays tainted until the user clears it; a file without a
+        // taint entry reads untainted.
+        self.taint_written = restored.tainted;
+        if restored.tainted {
+            self.taint.set();
+        } else {
+            self.taint.clear();
+        }
     }
 
     /// Start a fresh session in place: the process configuration stays, the
@@ -633,14 +650,30 @@ impl AgentState {
         }
     }
 
-    /// Append one message to the chat history and to the session log. Every
-    /// message that reaches the model goes through here, so no caller can
-    /// forget to persist.
+    /// Append one message to the chat history and to the session log, and
+    /// write the taint flag when it moved. Every message that reaches the model
+    /// goes through here, so no caller can forget to persist.
     pub fn push_message(&mut self, message: ChatMessage) {
         if let Some(log) = self.log.as_mut() {
             log.append_message(&message);
         }
+        self.sync_taint();
         self.history.push(message);
+    }
+
+    /// Write the taint flag to the session log when it changed since the last
+    /// write: the flag is session data, and a restored session must not lose
+    /// it. The flag moves without a message too — `/untaint` clears it between
+    /// turns — so callers that change it outside `push_message` sync here.
+    pub fn sync_taint(&mut self) {
+        let tainted = self.taint.tainted();
+        if tainted == self.taint_written {
+            return;
+        }
+        self.taint_written = tainted;
+        if let Some(log) = self.log.as_mut() {
+            log.append_taint(tainted);
+        }
     }
 
     /// Answer every tool call of the history that has no tool message, with
@@ -671,6 +704,7 @@ impl AgentState {
             }
             self.history.push(message);
         }
+        self.sync_taint();
         missing.len()
     }
 

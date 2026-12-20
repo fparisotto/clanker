@@ -93,6 +93,14 @@ enum Entry {
         timestamp: DateTime<Utc>,
         name: String,
     },
+
+    /// The session's web-taint state. The last one wins; a file without one is
+    /// untainted, which is also the reading of a file written before entries
+    /// like this existed.
+    Taint {
+        timestamp: DateTime<Utc>,
+        tainted: bool,
+    },
 }
 
 /// A session read back from a file: the history to restore and the compaction
@@ -122,6 +130,10 @@ pub struct RestoredSession {
     /// The files touched before the last compaction, so the next summary keeps
     /// listing them.
     pub file_ops: FileOps,
+
+    /// The web-taint state: the last `taint` entry, `false` when the file holds
+    /// none.
+    pub tainted: bool,
 }
 
 /// One session of a directory, for the `/sessions` listing.
@@ -237,6 +249,15 @@ impl SessionLog {
             summary: summary.to_owned(),
             file_ops: file_ops.clone(),
             message: message.clone(),
+        });
+    }
+
+    /// Append the session's web-taint state: the flag a restored session gets
+    /// back, so a resumed session does not lose the provenance question.
+    pub fn append_taint(&mut self, tainted: bool) {
+        self.write(&Entry::Taint {
+            timestamp: Utc::now(),
+            tainted,
         });
     }
 
@@ -488,6 +509,7 @@ pub fn load(path: &Path) -> anyhow::Result<RestoredSession> {
         messages: Vec::new(),
         summary: None,
         file_ops: FileOps::default(),
+        tainted: false,
     };
     for line in lines {
         // A torn last line degrades to "lost", not "unusable".
@@ -508,6 +530,7 @@ pub fn load(path: &Path) -> anyhow::Result<RestoredSession> {
                 restored.file_ops = file_ops;
             }
             Entry::Name { name, .. } => restored.name = Some(name),
+            Entry::Taint { tainted, .. } => restored.tainted = tainted,
             Entry::Session { .. } => {}
         }
     }
@@ -627,7 +650,7 @@ fn read_info(path: &Path) -> anyhow::Result<SessionInfo> {
                 }
             }
             Entry::Name { name: value, .. } => name = Some(value),
-            Entry::Summary { .. } | Entry::Session { .. } => {}
+            Entry::Summary { .. } | Entry::Taint { .. } | Entry::Session { .. } => {}
         }
     }
     Ok(SessionInfo {

@@ -15,8 +15,8 @@ use clanker::llamacpp_client::{
 use clanker::mcp::McpRegistry;
 use clanker::session::{self, Request, SessionLog};
 use clanker::skills::SkillRegistry;
-use clanker::tools::{ApprovalMode, SchemaMode, ToolPolicy};
-use common::{summary_body, usage};
+use clanker::tools::{ApprovalMode, Decision, SchemaMode, Taint, ToolPolicy};
+use common::{gate_answering_yolo, summary_body, usage};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -841,4 +841,92 @@ fn append_to(path: &Path, cwd: &Path) -> SessionLog {
     session::Opened::resumed(path, cwd)
         .expect("the file is a session")
         .log
+}
+
+// ---------------------------------------------------------------------------
+// Web-taint persistence: the flag is session data, so a restored or copied
+// session keeps the provenance question until the user clears it.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_a_taint_entry_round_trips() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut state = state_in(root.path())?;
+    state.taint().set();
+    state.push_message(ChatMessage::user_message("hi"));
+    let path = files(root.path())?.remove(0);
+    assert!(
+        types(&path)?.iter().any(|entry| entry == "taint"),
+        "the taint change is written"
+    );
+    let restored = session::load(&path)?;
+    assert!(restored.tainted, "the taint entry restores as tainted");
+    Ok(())
+}
+
+#[test]
+fn test_an_untainted_session_restores_untainted() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut state = state_in(root.path())?;
+    state.push_message(ChatMessage::user_message("hi"));
+    let path = files(root.path())?.remove(0);
+    let restored = session::load(&path)?;
+    assert!(
+        !restored.tainted,
+        "a file without a taint entry restores untainted"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_the_last_taint_entry_wins() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut state = state_in(root.path())?;
+    state.taint().set();
+    state.push_message(ChatMessage::user_message("web happened"));
+    state.taint().clear();
+    state.push_message(ChatMessage::user_message("and was cleared"));
+    let path = files(root.path())?.remove(0);
+    let restored = session::load(&path)?;
+    assert!(!restored.tainted, "the last taint entry wins");
+    Ok(())
+}
+
+#[test]
+fn test_a_copy_keeps_the_taint() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut state = state_in(root.path())?;
+    state.taint().set();
+    state.push_message(ChatMessage::user_message("hi"));
+    let dir = tempfile::tempdir()?;
+    let copy = state.log().expect("the log").copy_to(dir.path())?;
+    let path = listed(dir.path())?.remove(0);
+    let restored = session::load(&path)?;
+    assert!(restored.tainted, "the copy restores tainted");
+    drop(copy);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_a_restored_session_regains_its_taint() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut state = state_in(root.path())?;
+    state.taint().set();
+    state.push_message(ChatMessage::user_message("hi"));
+    let path = files(root.path())?.remove(0);
+
+    let mut resumed = state_in(root.path())?;
+    resumed.open(session::Opened::resumed(&path, root.path())?);
+    assert!(
+        resumed.taint().tainted(),
+        "a restored session that fetched web content stays tainted"
+    );
+
+    // Under --yolo the restored taint still asks: an empty answer queue turns
+    // the question into a Block, and an untainted yolo session never asks.
+    let (gate, _handle) = gate_answering_yolo(vec![]);
+    assert_eq!(gate.check("ls", resumed.taint()).await, Decision::Block);
+    let (gate, _handle) = gate_answering_yolo(vec![]);
+    assert_eq!(gate.check("ls", &Taint::default()).await, Decision::Allow);
+    Ok(())
 }
