@@ -515,6 +515,29 @@ fn test_a_torn_last_line_is_skipped() -> anyhow::Result<()> {
         format!("{}{{\"type\":\"mess", std::fs::read_to_string(&path)?),
     )?;
     assert_eq!(session::load(&path)?.messages.len(), 1);
+    assert_eq!(
+        session::load(&path)?.messages.len(),
+        1,
+        "repair must not turn the skipped tail into a later corruption"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_a_complete_malformed_last_line_is_an_error() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut state = state_in(dir.path())?;
+    state.push_message(ChatMessage::user_message("one"));
+    let path = files(dir.path())?[0].clone();
+    std::fs::write(
+        &path,
+        format!("{}{{not json}}\n", std::fs::read_to_string(&path)?),
+    )?;
+    let err = match session::load(&path) {
+        Ok(_) => panic!("a malformed newline-terminated final line is refused"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("line 3"), "{err}");
     Ok(())
 }
 
@@ -643,18 +666,17 @@ fn test_a_file_that_is_not_a_session_is_an_error() -> anyhow::Result<()> {
 fn test_the_directory_is_keyed_by_the_working_directory() {
     assert_eq!(
         session::encode_cwd(Path::new("/home/dev/app")),
-        "--home-dev-app--"
+        "--%2Fhome%2Fdev%2Fapp--"
     );
     assert_eq!(
         session::dir(Path::new("/root"), Path::new("/home/dev/app")),
-        Path::new("/root/--home-dev-app--")
+        Path::new("/root/--%2Fhome%2Fdev%2Fapp--")
     );
 }
 
-/// `/repo/app` and `/repo-app` used to encode to the same name, so their
-/// sessions shared one directory. The escape of `-` and `%` makes the
-/// encoding injective, and it runs over the path bytes, so invalid UTF-8
-/// keeps its identity where the display text would go lossy.
+/// Raw path bytes are percent-encoded, so separators, literal escape
+/// characters, and invalid UTF-8 cannot make distinct working directories
+/// share a session directory.
 #[test]
 fn test_distinct_working_directories_never_share_a_directory() {
     use std::ffi::OsStr;
@@ -664,9 +686,17 @@ fn test_distinct_working_directories_never_share_a_directory() {
         session::encode_cwd(Path::new("/repo/app")),
         session::encode_cwd(Path::new("/repo-app"))
     );
+    assert_ne!(
+        session::encode_cwd(Path::new("/repo/app")),
+        session::encode_cwd(Path::new("/repo\\app"))
+    );
+    assert_ne!(
+        session::encode_cwd(Path::new("/repo/app")),
+        session::encode_cwd(Path::new("/repo:app"))
+    );
     assert_eq!(
         session::encode_cwd(Path::new("/repo-app")),
-        "--repo%2Dapp--"
+        "--%2Frepo%2Dapp--"
     );
 
     // A literal `%2D` must not read as the escape of `-`.
@@ -798,18 +828,25 @@ async fn test_new_leaves_the_old_file_untouched() -> anyhow::Result<()> {
     let state = booted(dir.path()).await?;
     {
         let mut guard = state.lock().await;
+        guard.taint().set();
         guard.push_message(ChatMessage::user_message("one"));
     }
     let log = state.lock().await.session_dir()?;
     let first = listed(&log)?[0].clone();
     let before = std::fs::read_to_string(&first)?;
     state.lock().await.reset()?;
+    assert!(!state.lock().await.taint().tainted());
     assert_eq!(std::fs::read_to_string(&first)?, before);
     state
         .lock()
         .await
         .push_message(ChatMessage::user_message("two"));
     assert_eq!(listed(&log)?.len(), 2);
+    let newest = listed(&log)?
+        .last()
+        .expect("the fresh session file")
+        .clone();
+    assert!(!session::load(&newest)?.tainted);
     Ok(())
 }
 
@@ -953,9 +990,10 @@ fn test_a_taint_entry_round_trips() -> anyhow::Result<()> {
     state.taint().set();
     state.push_message(ChatMessage::user_message("hi"));
     let path = files(root.path())?.remove(0);
-    assert!(
-        types(&path)?.iter().any(|entry| entry == "taint"),
-        "the taint change is written"
+    assert_eq!(
+        types(&path)?,
+        ["session", "taint", "message"],
+        "taint must be persisted before the web-bearing message"
     );
     let restored = session::load(&path)?;
     assert!(restored.tainted, "the taint entry restores as tainted");

@@ -439,24 +439,27 @@ pub fn dir(root: &Path, cwd: &Path) -> PathBuf {
     root.join(encode_cwd(cwd))
 }
 
-/// The directory name of `cwd`: the leading `/` stripped, the separator
-/// characters `/`, `\` and `:` replaced by `-`, and the two characters that
-/// would then read as an escape — `%` and `-` — percent-escaped, wrapped in
-/// `--`, so `/home/dev/app` becomes `--home-dev-app--` and `/home/dev-app`
-/// becomes `--home-dev%2Dapp--`. The mapping runs over the path bytes, not
-/// the lossy display text, and it is injective: distinct working directories
-/// never share a session directory.
+/// The directory name of `cwd`: an injective percent-encoding of its raw path
+/// bytes, wrapped in `--`. ASCII letters, digits, `.`, and `_` stay readable;
+/// every other byte, including `/`, `\`, `:`, `%`, `-`, and non-UTF-8 bytes,
+/// becomes `%XX`. The leading `/` is encoded too, so absolute and relative
+/// paths cannot collide.
 pub fn encode_cwd(cwd: &Path) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
     let bytes = cwd.as_os_str().as_bytes();
-    let bytes = bytes.strip_prefix(b"/").unwrap_or(bytes);
-    let mut name = String::with_capacity(bytes.len() + 4);
+    let mut name = String::with_capacity(bytes.len() * 3 + 4);
     name.push_str("--");
     for &byte in bytes {
         match byte {
-            b'/' | b'\\' | b':' => name.push('-'),
-            b'%' => name.push_str("%25"),
-            b'-' => name.push_str("%2D"),
-            byte => name.push(byte as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' => {
+                name.push(byte as char);
+            }
+            _ => {
+                name.push('%');
+                name.push(HEX[(byte >> 4) as usize] as char);
+                name.push(HEX[(byte & 0x0f) as usize] as char);
+            }
         }
     }
     name.push_str("--");
@@ -482,17 +485,20 @@ pub fn open(request: &Request, root: &Path, cwd: &Path) -> anyhow::Result<Option
 
 /// Read a session file back.
 ///
-/// Only a torn final line is skipped: a process killed mid-write leaves it
-/// incomplete, and the rest of the session is still good. A malformed earlier
-/// line is corruption: the load fails naming the path and line, because
-/// skipping a message or a summary silently would restore a history that
-/// never was. The first line must be a `session` header with a version this
-/// reader knows, or the file is not a session and the error names the path.
+/// Only an unterminated final line is treated as a torn write: a process
+/// killed mid-write leaves it incomplete, and the rest of the session is still
+/// good. Repair removes that invalid tail so a later load does not see it as
+/// corruption. A malformed newline-terminated final line, or a malformed
+/// earlier line, is corruption: the load fails naming the path and line,
+/// because skipping a message or a summary silently would restore a history
+/// that never was. The first line must be a `session` header with a version
+/// this reader knows, or the file is not a session and the error names the path.
 /// Each `summary` clears the accumulated messages and starts fresh from its
 /// own, so the returned history is the last summary plus its tail.
 pub fn load(path: &Path) -> anyhow::Result<RestoredSession> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("Fail to read the session file {}", path.display()))?;
+    let missing_final_newline = !text.ends_with('\n');
     repair_trailing_newline(path, &text)?;
     let not_a_session = || {
         anyhow::anyhow!(
@@ -533,8 +539,8 @@ pub fn load(path: &Path) -> anyhow::Result<RestoredSession> {
     while let Some((index, line)) = lines.next() {
         let entry = match serde_json::from_str::<Entry>(line) {
             Ok(entry) => entry,
-            Err(_) if lines.peek().is_none() => {
-                // A torn last line degrades to "lost", not "unusable".
+            Err(_) if lines.peek().is_none() && missing_final_newline => {
+                // An unterminated last line is the torn-write case.
                 eprintln!(
                     "torn line {} of session file {}: skipped",
                     index + 2,
@@ -671,7 +677,7 @@ fn read_info(path: &Path) -> anyhow::Result<SessionInfo> {
             Ok(entry) => entry,
             // The listing is a browse: a torn final line loses that entry, and
             // a corrupted file leaves the listing through `list`.
-            Err(_) if lines.peek().is_none() => continue,
+            Err(_) if lines.peek().is_none() && !text.ends_with('\n') => continue,
             Err(err) => {
                 anyhow::bail!(
                     "The session file {} is corrupted at line {}: {err}",
@@ -707,15 +713,27 @@ fn read_info(path: &Path) -> anyhow::Result<SessionInfo> {
     })
 }
 
-/// A file whose last line has no newline would take the next append onto that
-/// line. One `write` repairs it.
+/// Repair an unterminated final entry before a later append. A valid entry
+/// gets its missing newline; an invalid entry is a torn write, so remove that
+/// tail instead of turning it into a malformed newline-terminated line on the
+/// next load.
 fn repair_trailing_newline(path: &Path, text: &str) -> anyhow::Result<()> {
     if text.is_empty() || text.ends_with('\n') {
         return Ok(());
     }
-    OpenOptions::new()
-        .append(true)
-        .open(path)
-        .and_then(|mut file| file.write_all(b"\n"))
-        .with_context(|| format!("Fail to repair the session file {}", path.display()))
+    let line_start = text.rfind('\n').map_or(0, |index| index + 1);
+    let final_line = &text[line_start..];
+    if serde_json::from_str::<Entry>(final_line).is_ok() {
+        OpenOptions::new()
+            .append(true)
+            .open(path)
+            .and_then(|mut file| file.write_all(b"\n"))
+            .with_context(|| format!("Fail to repair the session file {}", path.display()))
+    } else {
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_len(line_start as u64))
+            .with_context(|| format!("Fail to repair the session file {}", path.display()))
+    }
 }

@@ -461,6 +461,7 @@ impl AgentState {
         self.last_usage = None;
         let Some(restored) = restored else {
             self.history.truncate(1);
+            self.taint.clear();
             self.taint_written = false;
             return;
         };
@@ -617,6 +618,7 @@ impl AgentState {
         // Compaction does not go through `push_message`, so the summary entry is
         // written here: without it a restore could not rebuild the compacted
         // view, and the next compaction would summarize the summary itself.
+        self.sync_taint();
         if let Some(log) = self.log.as_mut() {
             log.append_summary(plan.tokens_before, &summary.text, &self.file_ops, &message);
         }
@@ -651,29 +653,36 @@ impl AgentState {
     }
 
     /// Append one message to the chat history and to the session log, and
-    /// write the taint flag when it moved. Every message that reaches the model
-    /// goes through here, so no caller can forget to persist.
+    /// write the taint flag when it moved. Taint is synced first, so a crash
+    /// cannot persist a web-bearing message without its provenance flag. Every
+    /// message that reaches the model goes through here, so no caller can
+    /// forget to persist.
     pub fn push_message(&mut self, message: ChatMessage) {
+        self.sync_taint();
         if let Some(log) = self.log.as_mut() {
             log.append_message(&message);
         }
-        self.sync_taint();
         self.history.push(message);
     }
 
     /// Write the taint flag to the session log when it changed since the last
-    /// write: the flag is session data, and a restored session must not lose
-    /// it. The flag moves without a message too — `/untaint` clears it between
-    /// turns — so callers that change it outside `push_message` sync here.
+    /// successful write: the flag is session data, and a restored session must
+    /// not lose it. The flag moves without a message too — `/untaint` clears it
+    /// between turns — so callers that change it outside `push_message` sync
+    /// here. A failed log suppresses later entries rather than risking an
+    /// unpersisted web-bearing message.
     pub fn sync_taint(&mut self) {
         let tainted = self.taint.tainted();
         if tainted == self.taint_written {
             return;
         }
-        self.taint_written = tainted;
         if let Some(log) = self.log.as_mut() {
             log.append_taint(tainted);
+            if log.failed() {
+                return;
+            }
         }
+        self.taint_written = tainted;
     }
 
     /// Answer every tool call of the history that has no tool message, with
@@ -697,6 +706,7 @@ impl AgentState {
             .filter(|id| !answered.contains(*id))
             .map(str::to_owned)
             .collect();
+        self.sync_taint();
         for id in &missing {
             let message = ChatMessage::tool_answer(id, text);
             if let Some(log) = self.log.as_mut() {
@@ -704,7 +714,6 @@ impl AgentState {
             }
             self.history.push(message);
         }
-        self.sync_taint();
         missing.len()
     }
 
