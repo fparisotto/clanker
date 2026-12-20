@@ -548,24 +548,51 @@ fn blocked_and_allowed_addresses() {
         IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
         IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), // the cloud metadata endpoint
         IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
+        IpAddr::V4(Ipv4Addr::new(0, 1, 2, 3)), // this-network beyond the unspecified address
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)), // shared space (CGNAT), the finding's gap
+        IpAddr::V4(Ipv4Addr::new(100, 127, 255, 255)), // the top of 100.64.0.0/10
+        IpAddr::V4(Ipv4Addr::new(192, 0, 0, 1)), // IETF protocol assignments
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), // documentation (TEST-NET-1)
+        IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)), // benchmarking
+        IpAddr::V4(Ipv4Addr::new(198, 19, 255, 255)), // the top of 198.18.0.0/15
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), // documentation (TEST-NET-2)
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), // documentation (TEST-NET-3)
         IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(240, 0, 0, 1)), // reserved, Class E
         IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)),
         IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
         IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1)),
         IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
         // IPv4-mapped IPv6 must not diverge from its IPv4 form.
         IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, 0x0001)),
+        IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x6440, 0x0001)),
     ];
     for addr in blocked {
         assert!(ssrf::is_blocked(addr), "{addr} must be blocked");
     }
     let allowed = [
         IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+        IpAddr::V4(Ipv4Addr::new(100, 63, 255, 255)), // just below 100.64.0.0/10
+        IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1)),    // just above 100.64.0.0/10
+        IpAddr::V4(Ipv4Addr::new(172, 15, 255, 255)), // just below 172.16.0.0/12
+        IpAddr::V4(Ipv4Addr::new(172, 32, 0, 1)),     // just above 172.16.0.0/12
+        IpAddr::V4(Ipv4Addr::new(198, 17, 255, 255)), // just below 198.18.0.0/15
+        IpAddr::V4(Ipv4Addr::new(223, 255, 255, 255)), // just below multicast
         IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1)),
     ];
     for addr in allowed {
         assert!(!ssrf::is_blocked(addr), "{addr} must be allowed");
     }
+}
+
+#[tokio::test]
+async fn the_guard_refuses_the_shared_range() {
+    // The finding's URL: `http://100.64.0.1/` passed the old guard, because
+    // std's `is_private` does not cover 100.64.0.0/10 on every release.
+    // An IP-literal host resolves without DNS, so the refusal needs no net.
+    let cgnat = Url::parse("http://100.64.0.1/x").expect("url");
+    let err = ssrf::validate(&cgnat, false).await.expect_err("refused");
+    assert!(err.contains("blocked address range"), "{err}");
 }
 
 #[tokio::test]

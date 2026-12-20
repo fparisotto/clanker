@@ -7,8 +7,10 @@
 //!
 //! 1. Scheme allowlist: http and https.
 //! 2. Every resolved address is checked against the blocked ranges:
-//!    loopback, private, link-local (where 169.254.169.254 lives), unique
-//!    local, unspecified, multicast and broadcast.
+//!    loopback, private, shared (100.64/10), link-local (where
+//!    169.254.169.254 lives), unique local, unspecified, multicast,
+//!    broadcast and the other special-use ranges (documentation,
+//!    benchmarking, reserved).
 //! 3. DNS pinning: the caller connects to the exact validated addresses
 //!    (`ClientBuilder::resolve_to_addrs`), so a second resolution of the name
 //!    cannot answer private (DNS rebinding / TOCTOU).
@@ -90,7 +92,8 @@ pub async fn resolve(host: &str, port: u16, allow_local: bool) -> Result<Vec<Soc
             if is_blocked(addr.ip()) {
                 return Err(format!(
                     "Refusing to fetch '{host}': it resolves to {}, which is in a blocked \
-                     address range (loopback, private, link-local or unique-local). {LOCAL_HINT}",
+                     address range (loopback, private, shared, link-local or unique-local). \
+                     {LOCAL_HINT}",
                     addr.ip()
                 ));
             }
@@ -132,14 +135,28 @@ pub fn intercepts(matcher: &Matcher, url: &Url) -> bool {
 }
 
 fn blocked_v4(v4: Ipv4Addr) -> bool {
-    // std's `is_private` covers 10/8, 172.16/12, 192.168/16, 169.254/16 and
-    // 100.64/10; the rest is explicit.
-    v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        || v4.is_unspecified()
-        || v4.is_multicast()
-        || v4.is_broadcast()
+    // Explicit ranges instead of std's `is_private`: the special-purpose
+    // judgment it encodes is not stable across std releases — 100.64/10 was
+    // once reported as private — and the guard must not depend on it.
+    in_v4_prefix(&v4, 0x0000_0000, 0xff00_0000) // 0.0.0.0/8, this network
+        || in_v4_prefix(&v4, 0x0a00_0000, 0xff00_0000) // 10.0.0.0/8, private
+        || in_v4_prefix(&v4, 0x6440_0000, 0xffc0_0000) // 100.64.0.0/10, shared (CGNAT)
+        || in_v4_prefix(&v4, 0x7f00_0000, 0xff00_0000) // 127.0.0.0/8, loopback
+        || in_v4_prefix(&v4, 0xa9fe_0000, 0xffff_0000) // 169.254.0.0/16, link-local
+        || in_v4_prefix(&v4, 0xac10_0000, 0xfff0_0000) // 172.16.0.0/12, private
+        || in_v4_prefix(&v4, 0xc000_0000, 0xffffff00) // 192.0.0.0/24, IETF protocol assignments
+        || in_v4_prefix(&v4, 0xc000_0200, 0xffffff00) // 192.0.2.0/24, documentation (TEST-NET-1)
+        || in_v4_prefix(&v4, 0xc0a8_0000, 0xffff_0000) // 192.168.0.0/16, private
+        || in_v4_prefix(&v4, 0xc612_0000, 0xfffe_0000) // 198.18.0.0/15, benchmarking
+        || in_v4_prefix(&v4, 0xc633_6400, 0xffffff00) // 198.51.100.0/24, documentation (TEST-NET-2)
+        || in_v4_prefix(&v4, 0xcb00_7100, 0xffffff00) // 203.0.113.0/24, documentation (TEST-NET-3)
+        || in_v4_prefix(&v4, 0xe000_0000, 0xf000_0000) // 224.0.0.0/4, multicast
+        || in_v4_prefix(&v4, 0xf000_0000, 0xf000_0000) // 240.0.0.0/4, reserved (incl. broadcast)
+}
+
+/// True when the leading bits of `v4` match `prefix` under `mask`.
+fn in_v4_prefix(v4: &Ipv4Addr, prefix: u32, mask: u32) -> bool {
+    u32::from(*v4) & mask == prefix
 }
 
 /// True when the leading bits of `v6` match `prefix` under `mask`.
