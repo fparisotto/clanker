@@ -498,6 +498,17 @@ async fn static_bash_commands_are_previewed() {
 }
 
 #[tokio::test]
+async fn the_preview_consumes_escaped_characters() {
+    // An escaped quote must not close the string, and a backslash before a
+    // multibyte character must not slice the character in half: the preview
+    // runs before dispatch, so a panic there would fail the agent task.
+    let commands = clanker::codemode::preview_bash_commands(
+        "a = await bash(\"echo \\\"hi\\\"\")\nb = await bash(\"\\é\")\n",
+    );
+    assert_eq!(commands, ["echo \\\"hi\\\"", "\\é"]);
+}
+
+#[tokio::test]
 async fn codemode_cannot_nest_itself() {
     let root = tempfile::tempdir().unwrap();
     let result = codemode(

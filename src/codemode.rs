@@ -242,21 +242,26 @@ pub fn preview_bash_commands(script: &str) -> Vec<String> {
             continue;
         }
         let mut body = String::new();
-        let mut iter = rest.char_indices();
+        let mut iter = rest.char_indices().peekable();
         iter.next();
         let mut closed = false;
-        for (index, c) in iter.by_ref() {
+        while let Some((_, c)) = iter.next() {
             match c {
                 '\\' => {
-                    body.push_str(&rest[index..index + 2.min(rest.len() - index)]);
+                    // The escape consumes the next character: without it an
+                    // escaped quote would close the string, and slicing bytes
+                    // past the backslash could cut a multibyte character.
+                    body.push('\\');
+                    match iter.next() {
+                        Some((_, escaped)) => body.push(escaped),
+                        None => break,
+                    }
                 }
                 c if c == quote => {
                     closed = true;
                     break;
                 }
-                _ => {
-                    body.push(c);
-                }
+                _ => body.push(c),
             }
         }
         if closed {
