@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use chrono::Local;
-use clanker::agent::{self, AgentState, Interrupt, Slash, parse_slash_command};
+use clanker::agent::{self, AgentState, Slash, parse_slash_command};
 use clanker::cli::{CliOptions, SessionOptions};
 use clanker::codemode::CodemodeStore;
 use clanker::config::{Configuration, Overrides, compaction_settings, load};
@@ -20,15 +20,11 @@ use clanker::editor::LineEditor;
 use clanker::llamacpp_client::{ChatMessage, LlamaCppClient, Model, pick_model};
 use clanker::session::{self, Request};
 use clanker::skills::{SkillScope, expand_skill_command};
-use clanker::tools::{
-    ApprovalGate, ApprovalMode, INTERRUPTED, NO_BASH, ToolPolicy, WebConfig, bash_program,
-};
-use clanker::ui::{self, Terminal, Ui, clip, render, replay};
+use clanker::tools::{ApprovalMode, NO_BASH, ToolPolicy, WebConfig, bash_program};
+use clanker::turn::{Turn, run_turn};
+use clanker::ui::{self, Terminal, Ui, clip, replay};
 use clap::{Parser, Subcommand};
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Mutex;
-use tokio::sync::mpsc;
-use tracing::debug;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -80,17 +76,6 @@ struct Session {
     web: WebConfig,
     state: Arc<Mutex<AgentState>>,
     ui: Ui,
-}
-
-/// The session settings every turn of one process runs under: the approval
-/// mode, the session-wide allow flag, the codemode store, the web config and
-/// whether a terminal is attached to answer questions.
-struct Turn<'a> {
-    approval: ApprovalMode,
-    session: &'a Arc<AtomicBool>,
-    store: &'a CodemodeStore,
-    web: &'a WebConfig,
-    interactive: bool,
 }
 
 #[tokio::main]
@@ -300,7 +285,9 @@ async fn chat(
                     .lock()
                     .await
                     .push_message(ChatMessage::user_message(expanded));
-                if let Err(err) = run_turn(&client, &state, ui, &turn, &mut term).await {
+                if let Err(err) =
+                    run_turn(&client, &state, ui, &turn, &mut term, &mut io::stdout()).await
+                {
                     eprintln!("{}", ui.error(&err));
                 }
                 println!();
@@ -389,7 +376,7 @@ async fn chat(
             .await
             .push_message(ChatMessage::user_message(input));
 
-        if let Err(err) = run_turn(&client, &state, ui, &turn, &mut term).await {
+        if let Err(err) = run_turn(&client, &state, ui, &turn, &mut term, &mut io::stdout()).await {
             eprintln!("{}", ui.error(&err));
         }
         println!();
@@ -621,7 +608,7 @@ async fn prompt(
         web: &web,
         interactive: false,
     };
-    run_turn(&client, &state, ui, &turn, &mut term).await
+    run_turn(&client, &state, ui, &turn, &mut term, &mut io::stdout()).await
 }
 
 async fn boot_session(
@@ -820,73 +807,5 @@ async fn expand_prompt_text(state: &Mutex<AgentState>, text: String, ui: &Ui) ->
             eprintln!("{}", ui.notice(&unknown_skill_notice(state, &name).await));
             text
         }
-    }
-}
-
-async fn run_turn(
-    client: &LlamaCppClient,
-    state: &Arc<Mutex<AgentState>>,
-    ui: Ui,
-    turn: &Turn<'_>,
-    term: &mut Terminal,
-) -> anyhow::Result<()> {
-    let (tx, rx) = mpsc::channel(100);
-    // The gate of a turn with a terminal always carries the event channel: a
-    // tainted session asks even under yolo, and the question needs somewhere
-    // to go. The gate without one is the no-terminal path: yolo runs
-    // everything without asking, taint included; ask blocks, and the agent
-    // loop fails the turn on the block.
-    let gate = match (turn.interactive, turn.approval) {
-        (true, ApprovalMode::Yolo) => ApprovalGate::yolo_asking(tx.clone(), turn.session.clone()),
-        (true, ApprovalMode::Ask) => ApprovalGate::ask(tx.clone(), turn.session.clone()),
-        (false, ApprovalMode::Yolo) => ApprovalGate::yolo(),
-        (false, ApprovalMode::Ask) => ApprovalGate::ask_no_terminal(),
-    };
-    let interrupt = Interrupt::new();
-    let watcher = tokio::spawn(watch_ctrl_c(interrupt.clone()));
-    let response = tokio::spawn({
-        let client = client.clone();
-        let state = state.clone();
-        let store = turn.store.clone();
-        let web = turn.web.clone();
-        async move { agent::execute(state, &client, tx, gate, &store, &web).await }
-    });
-    let mut stdout = io::stdout();
-    let turn = render(rx, ui, term, interrupt.clone(), &mut stdout).await;
-    watcher.abort();
-    let turn = turn?;
-    if turn.is_interrupted() {
-        // Dropping the future closes the response stream and kills the running
-        // command's process group.
-        response.abort();
-        let filled = state.lock().await.fill_unanswered_tool_calls(INTERRUPTED);
-        debug!("turn interrupted by Ctrl-C, {filled} tool calls answered as interrupted");
-        return Ok(());
-    }
-    match response.await {
-        Ok(result) => result.context("Fail to execute agent call")?,
-        Err(err) => anyhow::bail!("Join error: {err:?}"),
-    }
-    if ui.show_summary()
-        && let Some(call) = turn.last()
-    {
-        let ledger = state.lock().await.tokens();
-        println!("{}", ui.token_report(&ledger, Some(call)));
-    }
-    Ok(())
-}
-
-/// Hear Ctrl-C for the duration of one turn; when the watcher is dropped,
-/// Ctrl-C returns to killing the process. Ctrl-C reaches the whole foreground
-/// process group, so a running command dies with the turn.
-async fn watch_ctrl_c(interrupt: Interrupt) {
-    match signal(SignalKind::interrupt()) {
-        Ok(mut ctrl_c) => loop {
-            if ctrl_c.recv().await.is_none() {
-                return;
-            }
-            interrupt.trigger();
-        },
-        Err(err) => debug!("Ctrl-C cannot be watched, a turn cannot be stopped: {err}"),
     }
 }
