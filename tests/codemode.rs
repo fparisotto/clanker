@@ -532,6 +532,29 @@ async fn unknown_module_import_raises_inside_the_sandbox() {
 }
 
 #[tokio::test]
+async fn a_failing_scripts_console_output_is_capped() {
+    // The success path spills oversized output; the failure path used to
+    // embed all of it into the error, putting an unbounded result into the
+    // chat history.
+    let root = tempfile::tempdir().unwrap();
+    let err = codemode(
+        ToolPolicy::Full,
+        root.path(),
+        "print('x' * 100_000)\nraise ValueError('boom')",
+        &store(),
+    )
+    .await
+    .expect_err("the script fails");
+    assert!(err.contains("Script failed"), "len {}", err.len());
+    assert!(
+        err.contains("characters total"),
+        "the console output carries the spill marker, len {}",
+        err.len()
+    );
+    assert!(err.len() < 100_000, "the error stays bounded");
+}
+
+#[tokio::test]
 async fn filesystem_access_inside_the_sandbox_is_refused() {
     let root = tempfile::tempdir().unwrap();
     let result = codemode(

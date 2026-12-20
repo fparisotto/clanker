@@ -1056,9 +1056,12 @@ fn shape_failure(err: MontyException, state: &RunState) -> String {
     let mut message = format!("Script failed\n{err}");
     let printed = state.printed();
     if !printed.is_empty() {
+        // The console output goes through the same cap as the success path:
+        // a script that prints more than the cap and then fails must not put
+        // the whole output into chat history.
         message.push_str(&format!(
             "\n<console_output>\n{}\n</console_output>",
-            printed.trim_end_matches('\n')
+            spill_if_large(printed.trim_end_matches('\n').to_owned())
         ));
     }
     if state.calls.is_empty() {
