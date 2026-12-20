@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::agent::escape_xml;
 use crate::llamacpp_client::{
     ChatMessage, ChatRequest, ChatRole, LlamaCppClient, RequestOptions, Usage,
 };
@@ -331,14 +332,17 @@ fn summary_prompt(
     previous_summary: Option<&str>,
     focus: Option<&str>,
 ) -> String {
+    // The conversation and the previous summary are data, and either can
+    // carry a closing tag: escaped so neither closes the wrapper.
     let mut prompt = format!(
         "<conversation>\n{}\n</conversation>\n\n",
-        serialize_for_summary(messages)
+        escape_xml(&serialize_for_summary(messages))
     );
     match previous_summary {
         Some(previous) => {
             prompt.push_str(&format!(
-                "<previous-summary>\n{previous}\n</previous-summary>\n\n"
+                "<previous-summary>\n{}\n</previous-summary>\n\n",
+                escape_xml(previous)
             ));
             prompt.push_str(UPDATE_SUMMARIZATION_PROMPT);
         }

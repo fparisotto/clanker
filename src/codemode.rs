@@ -8,6 +8,7 @@
 //! its questions and the script previews its static commands); `codemode`
 //! itself is bound but refused.
 
+use crate::agent::escape_xml;
 use crate::llamacpp_client::ChatCompletionTool;
 use crate::mcp::McpRegistry;
 use crate::tools::SchemaMode;
@@ -1025,7 +1026,8 @@ fn edit_file_args(mut args: Value) -> Result<Value, String> {
     Ok(args)
 }
 
-/// The model-facing result of a completed script.
+/// The model-facing result of a completed script. The console output can
+/// carry external tool data, so it is escaped like other untrusted text.
 fn shape_success(value: &MontyObject, state: &RunState, elapsed: Duration) -> String {
     let reference = value.as_ref();
     let mut output = match reference.as_str() {
@@ -1040,7 +1042,7 @@ fn shape_success(value: &MontyObject, state: &RunState, elapsed: Duration) -> St
         }
         output.push_str(&format!(
             "<console_output>\n{}\n</console_output>",
-            printed.trim_end_matches('\n')
+            escape_xml(printed.trim_end_matches('\n'))
         ));
     }
     let output = spill_if_large(output);
@@ -1056,12 +1058,13 @@ fn shape_failure(err: MontyException, state: &RunState) -> String {
     let mut message = format!("Script failed\n{err}");
     let printed = state.printed();
     if !printed.is_empty() {
-        // The console output goes through the same cap as the success path:
-        // a script that prints more than the cap and then fails must not put
-        // the whole output into chat history.
+        // The console output is escaped like other untrusted text, and goes
+        // through the same cap as the success path: a script that prints more
+        // than the cap and then fails must not put the whole output into chat
+        // history.
         message.push_str(&format!(
             "\n<console_output>\n{}\n</console_output>",
-            spill_if_large(printed.trim_end_matches('\n').to_owned())
+            spill_if_large(escape_xml(printed.trim_end_matches('\n')))
         ));
     }
     if state.calls.is_empty() {

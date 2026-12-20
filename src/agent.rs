@@ -805,10 +805,12 @@ pub async fn build_system_prompt(
         );
         for f in context_files {
             let content = tokio::fs::read_to_string(f).await?;
+            // The content is repository data and the path may carry quotes or
+            // tags: escaped so neither closes the wrapper.
             instructions.push_str(&format!(
                 "<project_instructions path=\"{}\">\n{}\n</project_instructions>\n",
-                f.display(),
-                content.trim_end_matches('\n')
+                escape_attr(&f.display().to_string()),
+                escape_xml(content.trim_end_matches('\n'))
             ));
         }
         instructions.push_str("\n</project_context>");
