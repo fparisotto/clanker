@@ -473,8 +473,9 @@ fn test_parse_sse_line_keeps_only_chunks_and_reports_the_rest() {
     assert!(parse_sse_line(":keep-alive").is_none());
     assert!(parse_sse_line("event: ping").is_none());
     assert!(parse_sse_line("data: [DONE]").is_none());
-    assert!(parse_sse_line("data:").is_none());
+    assert!(parse_sse_line("data:").unwrap().is_err());
     assert!(parse_sse_line("data: {not json}").unwrap().is_err());
+    assert!(parse_sse_line("data: {}").unwrap().is_err());
     assert!(
         parse_sse_line("data: {\"choices\": \"broken\"}")
             .unwrap()
@@ -513,6 +514,35 @@ async fn test_a_stream_without_a_terminal_chunk_is_an_error() -> anyhow::Result<
     .expect_err("truncated stream");
     let msg = format!("{err:#}");
     assert!(msg.contains("terminal chunk"), "{msg}");
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_a_stream_rejects_content_after_a_terminal_chunk() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let body = sse(&[
+        delta(json!({"content": "done"}), Some("stop")),
+        delta(json!({"content": "late"}), None),
+    ]);
+    let (url, server) = fake_server(vec![body]).await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
+    let (tx, _rx) = mpsc::channel(100);
+    let err = execute(
+        state,
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+        &WebConfig::default(),
+    )
+    .await
+    .expect_err("content after the terminal chunk");
+    assert!(
+        format!("{err:#}").contains("after a terminal chunk"),
+        "{err:#}"
+    );
     server.await??;
     Ok(())
 }

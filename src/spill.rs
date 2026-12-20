@@ -62,6 +62,7 @@ pub async fn write_async(prefix: &str, extension: &str, content: &[u8]) -> io::R
             Err(err) => return Err(err),
         };
         file.write_all(content).await?;
+        file.shutdown().await?;
         return Ok(path);
     }
     Err(io::Error::new(

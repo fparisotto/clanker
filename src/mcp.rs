@@ -654,9 +654,10 @@ impl StdioClient {
     }
 
     /// One request/response exchange under the inner lock: write one line,
-    /// read lines until the reply whose `id` matches, skipping notifications,
-    /// non-JSON lines and stale replies. A server request is answered with
-    /// error `-32601` so it cannot block the loop.
+    /// read lines until the reply whose `id` matches, skipping notifications
+    /// and stale replies. Malformed output fails the server rather than being
+    /// mistaken for a reply. A server request is answered with error `-32601`
+    /// so it cannot block the loop.
     async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
         let result = async {
             let mut inner = self.inner.lock().await;
@@ -672,18 +673,19 @@ impl StdioClient {
                 .map_err(|err| format!("Failed to serialize the {method} request: {err}"))?;
             write_line(&mut inner.stdin, &line).await?;
             loop {
-                let mut line = String::new();
-                let read = inner
-                    .stdout
-                    .read_line(&mut line)
-                    .await
-                    .map_err(|err| format!("Failed to read the server's stdout: {err}"))?;
-                if read == 0 {
-                    return Err("the server closed its stdout".to_owned());
-                }
-                let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
+                let line = read_stdio_line(&mut inner.stdout)
+                    .await?
+                    .ok_or_else(|| "the server closed its stdout".to_owned())?;
+                let line = std::str::from_utf8(&line)
+                    .map_err(|err| format!("The server's stdout is not UTF-8: {err}"))?;
+                if line.trim().is_empty() {
                     continue;
-                };
+                }
+                let value = serde_json::from_str::<Value>(line.trim())
+                    .map_err(|err| format!("Failed to parse the server's stdout: {err}"))?;
+                if !value.is_object() {
+                    return Err("the server's stdout is not a JSON-RPC object".to_owned());
+                }
                 if value.get("method").is_some() && value.get("id").is_some() {
                     let reply = json!({
                         "jsonrpc": JSONRPC,
@@ -943,9 +945,10 @@ impl HttpClient {
                 .unwrap_or_default()
                 .to_owned();
             let reply = if content_type.starts_with("application/json") {
-                response
-                    .json::<Value>()
-                    .await
+                let url = Url::parse(&self.url)
+                    .map_err(|err| format!("Invalid MCP server URL '{}': {err}", self.url))?;
+                let body = crate::ssrf::read_capped(response, SSE_MAX_FRAME_BYTES, &url).await?;
+                serde_json::from_slice::<Value>(&body)
                     .map_err(|err| format!("Failed to parse the JSON reply: {err}"))?
             } else if content_type.starts_with("text/event-stream") {
                 // Reading to EOF would hang against a server that keeps the
@@ -1385,46 +1388,58 @@ fn cap_result_text(text: String) -> String {
     if text.len() <= MCP_MAX_RESULT_BYTES {
         return text;
     }
-    let half = MCP_MAX_RESULT_BYTES / 2;
-    let end = (0..=half)
-        .rev()
-        .find(|index| text.is_char_boundary(*index))
-        .unwrap_or(0);
-    let start = (text.len() - half..text.len())
-        .find(|index| text.is_char_boundary(*index))
-        .unwrap_or(text.len());
-    let head = &text[..end];
-    let tail = &text[start..];
-    let omitted = text.len().saturating_sub(MCP_MAX_RESULT_BYTES);
-    match crate::spill::write("mcp", "txt", text.as_bytes()) {
+    let total_bytes = text.len();
+    let total_chars = text.chars().count();
+    let suffix = match crate::spill::write("mcp", "txt", text.as_bytes()) {
         Ok(path) => format!(
-            "{head}\n[... {omitted} bytes omitted ...]\n{tail}\n[result truncated at \
-             {MCP_MAX_RESULT_BYTES} bytes, {} bytes total, full result at {}]",
-            text.len(),
+            "\n[result truncated at {MCP_MAX_RESULT_BYTES} bytes, {total_bytes} bytes total, \
+             full result at {}]",
             path.display()
         ),
         Err(err) => format!(
-            "{head}\n[... {omitted} bytes omitted ...]\n{tail}\n[result truncated at \
-             {MCP_MAX_RESULT_BYTES} bytes, {} bytes total; the full result could not be \
-             written: {err}]",
-            text.len()
+            "\n[result truncated at {MCP_MAX_RESULT_BYTES} bytes, {total_bytes} bytes total; \
+             the full result could not be written: {err}]"
         ),
+    };
+    let mut each = (MCP_MAX_RESULT_BYTES / 2).min(total_chars / 2);
+    loop {
+        let head: String = text.chars().take(each).collect();
+        let tail: String = text.chars().skip(total_chars - each).collect();
+        let omitted = total_bytes.saturating_sub(head.len() + tail.len());
+        let candidate = format!("{head}\n[... {omitted} bytes omitted ...]\n{tail}{suffix}");
+        if candidate.len() <= MCP_MAX_RESULT_BYTES {
+            return candidate;
+        }
+        if each == 0 {
+            return fit_result(candidate);
+        }
+        let overflow = candidate.len() - MCP_MAX_RESULT_BYTES;
+        each = each.saturating_sub(overflow / 2 + 1);
     }
+}
+
+fn fit_result(mut text: String) -> String {
+    if text.len() > MCP_MAX_RESULT_BYTES {
+        let mut end = MCP_MAX_RESULT_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
 }
 
 fn cap_section(section: &str) -> String {
     if section.len() <= PROMPT_SECTION_MAX {
         return section.to_owned();
     }
-    let end = (0..=PROMPT_SECTION_MAX)
+    let marker = "\n[... section truncated ...]";
+    let budget = PROMPT_SECTION_MAX.saturating_sub(marker.len());
+    let end = (0..=budget)
         .rev()
         .find(|index| section.is_char_boundary(*index))
         .unwrap_or(0);
-    let omitted = section.len() - end;
-    format!(
-        "{}\n[... {omitted} characters omitted ...]",
-        &section[..end]
-    )
+    format!("{}{marker}", &section[..end])
 }
 
 fn tool_allowed(policy: ToolPolicy, transport: Transport, tool: &Tool) -> bool {
@@ -1449,6 +1464,37 @@ fn policy_refusal(policy: ToolPolicy, server: &str, tool: &Tool) -> String {
             tool.exposed
         ),
         ToolPolicy::Full => format!("Tool '{}' is not permitted in this session.", tool.exposed),
+    }
+}
+
+async fn read_stdio_line(stdout: &mut BufReader<ChildStdout>) -> Result<Option<Vec<u8>>, String> {
+    let mut line = Vec::new();
+    loop {
+        let available = stdout
+            .fill_buf()
+            .await
+            .map_err(|err| format!("Failed to read the server's stdout: {err}"))?;
+        if available.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            return Err("the server closed stdout in the middle of a line".to_owned());
+        }
+        if let Some(index) = available.iter().position(|&byte| byte == b'\n') {
+            let take = index + 1;
+            if line.len().saturating_add(take) > SSE_MAX_FRAME_BYTES {
+                return Err(frame_cap_error());
+            }
+            line.extend_from_slice(&available[..take]);
+            stdout.consume(take);
+            return Ok(Some(line));
+        }
+        if line.len().saturating_add(available.len()) > SSE_MAX_FRAME_BYTES {
+            return Err(frame_cap_error());
+        }
+        let take = available.len();
+        line.extend_from_slice(available);
+        stdout.consume(take);
     }
 }
 
@@ -1508,37 +1554,22 @@ async fn read_sse_reply(response: reqwest::Response, id: u32) -> Result<Value, S
         if buffer.len() > SSE_MAX_FRAME_BYTES {
             return Err(frame_cap_error());
         }
-        while let Some(index) = buffer.iter().position(|&byte| byte == b'\n') {
-            let line = buffer.drain(..=index).collect::<Vec<u8>>();
-            let line = String::from_utf8_lossy(&line)
-                .trim_end_matches('\r')
-                .to_owned();
-            if line.is_empty() {
-                // The blank line ends the event: dispatch what accumulated.
-                if let Some(value) = dispatch_event(&data, id)? {
-                    return Ok(value);
-                }
-                data.clear();
-                continue;
+        while let Some(line) = next_sse_line(&mut buffer, false) {
+            if let Some(value) = handle_sse_line(&line, &mut data, id)? {
+                return Ok(value);
             }
-            let Some(payload) = line.strip_prefix("data:") else {
-                continue;
-            };
-            data.extend_from_slice(payload.trim().as_bytes());
-            data.push(b'\n');
-            if data.len() > SSE_MAX_FRAME_BYTES {
-                return Err(frame_cap_error());
-            }
+        }
+    }
+    while let Some(line) = next_sse_line(&mut buffer, true) {
+        if let Some(value) = handle_sse_line(&line, &mut data, id)? {
+            return Ok(value);
         }
     }
     // A final line without its newline still belongs to the last event.
     if !buffer.is_empty() {
-        let line = String::from_utf8_lossy(&buffer)
-            .trim_end_matches('\r')
-            .to_owned();
-        if let Some(payload) = line.strip_prefix("data:") {
-            data.extend_from_slice(payload.trim().as_bytes());
-            data.push(b'\n');
+        let line = std::mem::take(&mut buffer);
+        if let Some(value) = handle_sse_line(&line, &mut data, id)? {
+            return Ok(value);
         }
     }
     match dispatch_event(&data, id)? {
@@ -1547,21 +1578,61 @@ async fn read_sse_reply(response: reqwest::Response, id: u32) -> Result<Value, S
     }
 }
 
+fn next_sse_line(buffer: &mut Vec<u8>, at_eof: bool) -> Option<Vec<u8>> {
+    let index = buffer
+        .iter()
+        .position(|&byte| matches!(byte, b'\r' | b'\n'))?;
+    // A trailing CR may be the first half of CRLF in the next network chunk.
+    if buffer[index] == b'\r' && index + 1 == buffer.len() && !at_eof {
+        return None;
+    }
+    let line = buffer.drain(..index).collect::<Vec<u8>>();
+    let terminator = buffer.remove(0);
+    if terminator == b'\r' && buffer.first() == Some(&b'\n') {
+        buffer.remove(0);
+    }
+    Some(line)
+}
+
+fn handle_sse_line(line: &[u8], data: &mut Vec<u8>, id: u32) -> Result<Option<Value>, String> {
+    let line = std::str::from_utf8(line)
+        .map_err(|err| format!("The server sent a non-UTF-8 SSE line: {err}"))?;
+    if line.is_empty() {
+        if let Some(value) = dispatch_event(data, id)? {
+            return Ok(Some(value));
+        }
+        data.clear();
+        return Ok(None);
+    }
+    let Some(payload) = line.strip_prefix("data:") else {
+        return Ok(None);
+    };
+    let payload = payload.strip_prefix(' ').unwrap_or(payload);
+    data.extend_from_slice(payload.as_bytes());
+    data.push(b'\n');
+    if data.len() > SSE_MAX_FRAME_BYTES {
+        return Err(frame_cap_error());
+    }
+    Ok(None)
+}
+
 /// One event's accumulated data: the JSON frame whose `id` matches, or
 /// `None` to keep scanning.
 fn dispatch_event(data: &[u8], id: u32) -> Result<Option<Value>, String> {
     if data.is_empty() {
         return Ok(None);
     }
-    let frame = String::from_utf8_lossy(data);
-    let Ok(value) = serde_json::from_str::<Value>(frame.trim()) else {
-        return Err(
-            "the server sent a non-JSON event frame: it may speak the deprecated \
-             HTTP+SSE transport, which clanker does not support; use a \
-             streamable-HTTP endpoint"
-                .to_owned(),
-        );
-    };
+    let frame = std::str::from_utf8(data)
+        .map_err(|err| format!("The server sent a non-UTF-8 event frame: {err}"))?;
+    let value = serde_json::from_str::<Value>(frame.trim()).map_err(|_| {
+        "the server sent a non-JSON event frame: it may speak the deprecated \
+         HTTP+SSE transport, which clanker does not support; use a \
+         streamable-HTTP endpoint"
+            .to_owned()
+    })?;
+    if !value.is_object() {
+        return Err("the server sent an event frame that is not a JSON object".to_owned());
+    }
     if value.get("id").and_then(Value::as_u64) == Some(u64::from(id)) {
         return Ok(Some(value));
     }

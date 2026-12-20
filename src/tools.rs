@@ -91,6 +91,10 @@ pub const BASH_DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 const READ_FILE_MAX_BYTES: usize = 50 * 1024;
 const READ_FILE_MAX_LINE_BYTES: usize = 4096;
+const LINE_CUT_MARK: &str = " [line cut]";
+const READ_FILE_CONTINUATION_MARK: &str =
+    "\n[... read output truncated; use offset to continue ...]\n";
+const READ_FILE_HEADER_RESERVE: usize = 256;
 const READ_FILE_COUNT_MAX_BYTES: usize = 4 * 1024 * 1024;
 const GREP_MAX_MATCHES: usize = 200;
 const GREP_MAX_LINE_CHARS: usize = 500;
@@ -100,7 +104,10 @@ const WEB_FETCH_MAX_BYTES: usize = 50 * 1024;
 
 /// The most characters one `web_search` result's text carries: the client
 /// caps every field, and this bounds their sum.
-const MAX_SEARCH_TEXT_CHARS: usize = 32 * 1024;
+const MAX_SEARCH_TEXT_BYTES: usize = 32 * 1024;
+const MAX_WEB_ATTR_CHARS: usize = 2048;
+const WEB_FETCH_TITLE_MAX_CHARS: usize = 1024;
+const WEB_FETCH_URL_MAX_CHARS: usize = 4096;
 
 /// The error of a `bash` call on a host with no bash program.
 pub const NO_BASH: &str =
@@ -1425,8 +1432,8 @@ struct GrepMatch {
     cut: bool,
 }
 
-/// Keep the tail of command output: the last `max_lines` lines, capped at
-/// `max_bytes`.
+/// Keep the tail of command output: the last `max_lines` lines, with the
+/// rendered result (including its marker) capped at `max_bytes` bytes.
 #[doc(hidden)]
 pub fn keep_tail(text: &str, max_lines: usize, max_bytes: usize) -> String {
     let total_lines = text.lines().count();
@@ -1439,24 +1446,92 @@ pub fn keep_tail(text: &str, max_lines: usize, max_bytes: usize) -> String {
         bytes += line.len() + 1;
         kept.push(line);
     }
-    if kept.len() == total_lines {
-        return text.to_owned();
-    }
-    if let (true, Some(last)) = (kept.is_empty(), text.lines().last()) {
+    let complete = kept.len() == total_lines;
+    let rendered = if complete {
+        text.to_owned()
+    } else if let (true, Some(last)) = (kept.is_empty(), text.lines().last()) {
         let start = (last.len().saturating_sub(max_bytes)..last.len())
             .find(|&i| last.is_char_boundary(i))
             .unwrap_or(last.len());
-        return format!(
+        format!(
             "[Output truncated: showing the end of the last line, {total_lines} lines in total]\n{}",
             &last[start..]
-        );
+        )
+    } else {
+        kept.reverse();
+        format!(
+            "[Output truncated: showing the last {} of {total_lines} lines]\n{}",
+            kept.len(),
+            kept.join("\n")
+        )
+    };
+    if complete {
+        bound_encoded(rendered, max_bytes)
+    } else {
+        bound_tail(rendered, max_bytes)
     }
-    kept.reverse();
-    format!(
-        "[Output truncated: showing the last {} of {total_lines} lines]\n{}",
-        kept.len(),
-        kept.join("\n")
-    )
+}
+
+const OUTPUT_TRUNCATION_MARKER: &str = "[Output truncated]\n";
+
+fn bound_encoded(text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    if max_bytes <= OUTPUT_TRUNCATION_MARKER.len() {
+        return OUTPUT_TRUNCATION_MARKER[..max_bytes].to_owned();
+    }
+    let mut start = text
+        .len()
+        .saturating_sub(max_bytes - OUTPUT_TRUNCATION_MARKER.len());
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("{OUTPUT_TRUNCATION_MARKER}{}", &text[start..])
+}
+
+fn bound_tail(rendered: String, max_bytes: usize) -> String {
+    if rendered.len() <= max_bytes {
+        return rendered;
+    }
+    let Some((marker, content)) = rendered.split_once('\n') else {
+        return bound_encoded(rendered, max_bytes);
+    };
+    let marker = format!("{marker}\n");
+    if marker.len() >= max_bytes {
+        return bound_encoded(rendered, max_bytes);
+    }
+    let mut start = content.len().saturating_sub(max_bytes - marker.len());
+    while start < content.len() && !content.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("{marker}{}", &content[start..])
+}
+
+fn previous_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn fit_framed_text(prefix: &str, body: &str, trailer: &str, max_bytes: usize) -> String {
+    let full = format!("{prefix}{body}");
+    if full.len() <= max_bytes {
+        return full;
+    }
+    let budget = max_bytes.saturating_sub(prefix.len() + trailer.len());
+    let end = (0..=budget)
+        .rev()
+        .find(|index| body.is_char_boundary(*index))
+        .unwrap_or(0);
+    let fitted = format!("{prefix}{}{trailer}", &body[..end]);
+    if fitted.len() <= max_bytes {
+        fitted
+    } else {
+        bound_encoded(full, max_bytes)
+    }
 }
 
 /// A rolling tail of a stream: the last `max_lines` lines and the last
@@ -1548,13 +1623,16 @@ impl Tail {
         }
     }
 
-    /// The capped text, with the markers [`keep_tail`] prints.
+    /// The capped text, with the markers [`keep_tail`] prints. The final
+    /// encoded byte count includes the marker, so lossy UTF-8 cannot expand it
+    /// past `max_bytes`.
     #[doc(hidden)]
     pub fn render(&self) -> String {
         if self.total_lines == 0 {
             return String::new();
         }
-        if self.kept.len() as u64 == self.total_lines {
+        let complete = self.kept.len() as u64 == self.total_lines;
+        let rendered = if complete {
             let text = self
                 .kept
                 .iter()
@@ -1562,34 +1640,40 @@ impl Tail {
                 .collect::<Vec<_>>()
                 .join("\n");
             if self.trailing {
-                return format!("{text}\n");
+                format!("{text}\n")
+            } else {
+                text
             }
-            return text;
-        }
-        if self.kept.is_empty() {
+        } else if self.kept.is_empty() {
             // The last line alone does not fit: its tail, like keep_tail.
             let start = self
                 .dropped
                 .iter()
                 .position(|&byte| byte & 0xC0 != 0x80)
                 .unwrap_or(self.dropped.len());
-            return format!(
+            format!(
                 "[Output truncated: showing the end of the last line, {} lines in total]\n{}",
                 self.total_lines,
                 String::from_utf8_lossy(&self.dropped[start..])
-            );
+            )
+        } else {
+            let lines: Vec<_> = self
+                .kept
+                .iter()
+                .map(|line| String::from_utf8_lossy(line))
+                .collect();
+            format!(
+                "[Output truncated: showing the last {} of {} lines]\n{}",
+                lines.len(),
+                self.total_lines,
+                lines.join("\n")
+            )
+        };
+        if complete {
+            bound_encoded(rendered, self.max_bytes)
+        } else {
+            bound_tail(rendered, self.max_bytes)
         }
-        let lines: Vec<_> = self
-            .kept
-            .iter()
-            .map(|line| String::from_utf8_lossy(line))
-            .collect();
-        format!(
-            "[Output truncated: showing the last {} of {} lines]\n{}",
-            lines.len(),
-            self.total_lines,
-            lines.join("\n")
-        )
     }
 
     fn extend_cur(&mut self, bytes: &[u8]) {
@@ -1694,12 +1778,12 @@ fn read_file_tool(mode: SchemaMode) -> FunctionTool {
         name: TOOL_READ_FILE.to_owned(),
         description: format!(
             "Read the contents of a text file. Returns a header line, then numbered lines in the format \
-            `N | text`. The line numbers are not part of the file content. Output is truncated to \
-            {READ_FILE_MAX_BYTES} bytes. Use offset/limit for large files. When you need the full file, continue \
-            with offset until complete. A line longer than {READ_FILE_MAX_LINE_BYTES} bytes is cut at a \
-            character boundary and marked `[line cut]`. The header total is a lower bound, such as \
-            `of 5000+`, when the file is too large to count. A NUL byte in the first 8 KiB is refused as a \
-            binary file, bytes that are not UTF-8 are shown as U+FFFD.{}
+            `N | text`. The line numbers are not part of the file content. The final result text is capped at \
+            {READ_FILE_MAX_BYTES} bytes, including the header and continuation marker. Use offset/limit for large \
+            files. When you need the full file, continue with offset until complete. A line's content and its \
+            `[line cut]` marker are capped at {READ_FILE_MAX_LINE_BYTES} bytes at a character boundary. The header \
+            total is a lower bound, such as `of 5000+`, when the file is too large to count. A NUL byte in the first \
+            8 KiB is refused as a binary file, bytes that are not UTF-8 are shown as U+FFFD.{}
             ",
             output_shape_line(TOOL_READ_FILE)
         ),
@@ -1754,8 +1838,8 @@ fn grep_tool(mode: SchemaMode) -> FunctionTool {
         name: TOOL_GREP.to_owned(),
         description: format!(
             "Search for a pattern (regex) in a glob (to filter target files) at a given root dir, execute deep \
-            search by default. Returns at most {GREP_MAX_MATCHES} matching lines. A matched line longer than \
-            {GREP_MAX_LINE_CHARS} characters is cut.{}",
+            search by default. Returns at most {GREP_MAX_MATCHES} matching lines. Matched text and its cut marker \
+            are capped at {GREP_MAX_LINE_CHARS} characters; there is no separate total-output byte cap.{}",
             output_shape_line(TOOL_GREP)
         ),
         parameters: Some(tool_schema::<GrepArgs>(mode)),
@@ -1767,7 +1851,7 @@ fn bash_tool(mode: SchemaMode) -> FunctionTool {
     FunctionTool {
         name: TOOL_BASH.to_owned(),
         description: format!(
-            "Execute a command in the current working directory with `bash -c`. Returns the exit status, stdout and stderr. Each of stdout and stderr is truncated to its last {BASH_MAX_OUTPUT_LINES} lines or {} KiB, whichever is smaller. The command is killed after {BASH_DEFAULT_TIMEOUT_SECS} seconds unless 'timeout' sets another limit.{}",
+            "Execute a command in the current working directory with `bash -c`. Returns the exit status, stdout and stderr. Each stream section, including its label and truncation marker, is capped at {} KiB and keeps the last {BASH_MAX_OUTPUT_LINES} lines, whichever is smaller. The fixed status header is additional. The command is killed after {BASH_DEFAULT_TIMEOUT_SECS} seconds unless 'timeout' sets another limit.{}",
             BASH_MAX_OUTPUT_BYTES / 1024,
             output_shape_line(TOOL_BASH)
         ),
@@ -2358,16 +2442,24 @@ async fn bash_output(args: &BashArgs) -> Result<ToolOutput, String> {
             Ok(status)
         };
         let stdout = async move {
-            drain_tail(stdout, BASH_MAX_OUTPUT_LINES, BASH_MAX_OUTPUT_BYTES)
-                .await
-                .map(|tail| tail.render())
-                .map_err(|err| format!("Failed to read the command's stdout: {err}"))
+            drain_tail(
+                stdout,
+                BASH_MAX_OUTPUT_LINES,
+                BASH_MAX_OUTPUT_BYTES - "STDOUT:\n\n\n".len(),
+            )
+            .await
+            .map(|tail| tail.render())
+            .map_err(|err| format!("Failed to read the command's stdout: {err}"))
         };
         let stderr = async move {
-            drain_tail(stderr, BASH_MAX_OUTPUT_LINES, BASH_MAX_OUTPUT_BYTES)
-                .await
-                .map(|tail| tail.render())
-                .map_err(|err| format!("Failed to read the command's stderr: {err}"))
+            drain_tail(
+                stderr,
+                BASH_MAX_OUTPUT_LINES,
+                BASH_MAX_OUTPUT_BYTES - "STDERR:\n".len(),
+            )
+            .await
+            .map(|tail| tail.render())
+            .map_err(|err| format!("Failed to read the command's stderr: {err}"))
         };
         tokio::try_join!(wait, stdout, stderr)
     })
@@ -2550,25 +2642,35 @@ async fn read_file_output(args: &ReadFileArgs) -> Result<ToolOutput, String> {
             continue;
         }
         let text = String::from_utf8_lossy(&buf);
+        // Lossy decoding can expand invalid bytes; count that as a cut too.
+        let cut = cut || text.len() > READ_FILE_MAX_LINE_BYTES;
+        let line_cap = if cut {
+            READ_FILE_MAX_LINE_BYTES.saturating_sub(LINE_CUT_MARK.len())
+        } else {
+            READ_FILE_MAX_LINE_BYTES
+        };
         // Take the cut at a character boundary, so the character that crosses the
         // cap is dropped, not shown as U+FFFD.
-        let end = if cut {
-            (0..=READ_FILE_MAX_LINE_BYTES)
-                .rev()
-                .find(|index| text.is_char_boundary(*index))
-                .unwrap_or(0)
-        } else {
-            text.len()
-        };
-        window_bytes += format!("{:4} | {}\n", lines, &text[..end]).len();
+        let end = (0..=line_cap)
+            .rev()
+            .find(|index| text.is_char_boundary(*index))
+            .unwrap_or(0);
+        let mark = if cut { LINE_CUT_MARK } else { "" };
+        let rendered = format!("{:4} | {}{mark}\n", lines, &text[..end]);
+        if !collected.is_empty()
+            && window_bytes + rendered.len() > READ_FILE_MAX_BYTES - READ_FILE_HEADER_RESERVE
+        {
+            // The current line is counted but not consumed into this window;
+            // the next offset points at it.
+            break false;
+        }
+        window_bytes += rendered.len();
         collected.push(ReadLine {
             n: lines,
             text: text[..end].to_owned(),
             cut,
         });
-        if window_bytes > READ_FILE_MAX_BYTES
-            || limit.is_some_and(|limit| collected.len() as u64 >= limit)
-        {
+        if limit.is_some_and(|limit| collected.len() as u64 >= limit) {
             break false;
         }
     };
@@ -2590,6 +2692,7 @@ async fn read_file_output(args: &ReadFileArgs) -> Result<ToolOutput, String> {
 
     let shown = collected.len() as u64;
     let end_line = offset + shown - 1;
+    let at_eof = at_eof || (exact && end_line >= total);
     let header = if exact && end_line >= total {
         format!("[Showing lines {offset} - {end_line} of {total} (End of file)]")
     } else {
@@ -2602,11 +2705,16 @@ async fn read_file_output(args: &ReadFileArgs) -> Result<ToolOutput, String> {
     };
     let mut window = String::new();
     for line in &collected {
-        let mark = if line.cut { " [line cut]" } else { "" };
+        let mark = if line.cut { LINE_CUT_MARK } else { "" };
         window.push_str(&format!("{:4} | {}{mark}\n", line.n, line.text));
     }
     Ok(ToolOutput {
-        text: format!("{header}\n{window}"),
+        text: fit_framed_text(
+            &format!("{header}\n"),
+            &window,
+            READ_FILE_CONTINUATION_MARK,
+            READ_FILE_MAX_BYTES,
+        ),
         data: Some(json!({
             "path": args.path,
             "offset": offset,
@@ -2761,7 +2869,16 @@ fn grep_blocking(root: &str, glob: &str, regex: &str) -> Result<ToolOutput, Stri
                 UTF8(|lnum, line| {
                     let line = line.trim_end();
                     let (text, cut) = match line.char_indices().nth(GREP_MAX_LINE_CHARS) {
-                        Some((cut, _)) => (line[..cut].to_owned(), true),
+                        Some(_) => {
+                            let content_chars =
+                                GREP_MAX_LINE_CHARS.saturating_sub(LINE_CUT_MARK.len());
+                            let end = line
+                                .char_indices()
+                                .nth(content_chars)
+                                .map(|(index, _)| index)
+                                .unwrap_or(line.len());
+                            (line[..end].to_owned(), true)
+                        }
                         None => (line.to_owned(), false),
                     };
                     matches.push(GrepMatch {
@@ -2789,7 +2906,7 @@ fn grep_blocking(root: &str, glob: &str, regex: &str) -> Result<ToolOutput, Stri
             }
             output.push_str(&format!("{}\n", m.path));
         }
-        let mark = if m.cut { " [line cut]" } else { "" };
+        let mark = if m.cut { LINE_CUT_MARK } else { "" };
         output.push_str(&format!("{}:{}{mark}\n", m.line, m.text));
     }
     if !matches.is_empty() {
@@ -2903,18 +3020,34 @@ async fn edit_file_output(root_dir: &Path, args: &EditFileArgs) -> Result<ToolOu
 /// Wrap the model-facing text of a web tool result: the content inside an
 /// XML-escaped block that names its source, then the footer that states the
 /// rule once. The codemode `data` value stays clean: only `text` is wrapped.
-fn wrap_untrusted(source: &str, attrs: &str, body: &str) -> String {
-    format!(
-        "<untrusted_content source=\"{source}\" {attrs}>\n{}\n</untrusted_content>\n{UNTRUSTED_FOOTER}",
-        escape_xml(body)
-    )
-}
+fn wrap_untrusted_capped(
+    source: &str,
+    attrs: &str,
+    body: &str,
+    trailer: &str,
+    max_bytes: usize,
+) -> (String, usize, bool) {
+    let prefix = format!("<untrusted_content source=\"{source}\" {attrs}>\n");
+    let suffix = format!("{trailer}\n</untrusted_content>\n{UNTRUSTED_FOOTER}");
+    let full = format!("{prefix}{}{suffix}", escape_xml(body));
+    if full.len() <= max_bytes {
+        return (full, body.len(), false);
+    }
 
-/// Where an oversized fetch content went: the spill file, or the error that
-/// stopped it from being written.
-enum Spill {
-    Written { path: String, total: usize },
-    Failed(String),
+    let mut end = body.len();
+    while end > 0 {
+        let candidate = format!("{prefix}{}{suffix}", escape_xml(&body[..end]));
+        if candidate.len() <= max_bytes {
+            return (candidate, end, true);
+        }
+        let overflow = candidate.len() - max_bytes;
+        end = previous_char_boundary(body, end.saturating_sub(overflow / 6 + 1));
+    }
+    (
+        bound_encoded(format!("{prefix}{suffix}"), max_bytes),
+        0,
+        true,
+    )
 }
 
 /// The structured result of `web_search`: the ranked results, plus the
@@ -2967,20 +3100,29 @@ async fn web_search_output(
             ));
         }
     }
-    let text = if text.chars().count() > MAX_SEARCH_TEXT_CHARS {
-        format!(
-            "{}\n[... search output truncated at {MAX_SEARCH_TEXT_CHARS} characters ...]",
-            clip_chars(&text, MAX_SEARCH_TEXT_CHARS)
+    let query = clip_chars(&args.query, MAX_WEB_ATTR_CHARS);
+    let attrs = format!("query=\"{}\"", escape_attr(query));
+    let (wrapped, _, truncated) = wrap_untrusted_capped(
+        TOOL_WEB_SEARCH,
+        &attrs,
+        text.trim_end(),
+        "",
+        MAX_SEARCH_TEXT_BYTES,
+    );
+    let text = if truncated {
+        wrap_untrusted_capped(
+            TOOL_WEB_SEARCH,
+            &attrs,
+            text.trim_end(),
+            &format!("\n[... search output truncated at {MAX_SEARCH_TEXT_BYTES} bytes ...]"),
+            MAX_SEARCH_TEXT_BYTES,
         )
+        .0
     } else {
-        text
+        wrapped
     };
     Ok(ToolOutput {
-        text: wrap_untrusted(
-            TOOL_WEB_SEARCH,
-            &format!("query=\"{}\"", escape_attr(&args.query)),
-            text.trim_end(),
-        ),
+        text,
         data: Some(json!({
             "results": output.results.iter().map(|result| json!({
                 "title": result.title,
@@ -2991,35 +3133,10 @@ async fn web_search_output(
     })
 }
 
-/// Cut the model-facing content at `WEB_FETCH_MAX_BYTES`, at a character
-/// boundary; the full text spills to a temp file the result names, the way
-/// codemode output spills.
-async fn cap_fetch_content(content: &str) -> (String, Option<Spill>) {
-    if content.len() <= WEB_FETCH_MAX_BYTES {
-        return (content.to_owned(), None);
-    }
-    let end = (0..=WEB_FETCH_MAX_BYTES)
-        .rev()
-        .find(|&index| content.is_char_boundary(index))
-        .unwrap_or(0);
-    match crate::spill::write_async("web-fetch", "md", content.as_bytes()).await {
-        Ok(path) => (
-            content[..end].to_owned(),
-            Some(Spill::Written {
-                path: path.display().to_string(),
-                total: content.len(),
-            }),
-        ),
-        Err(err) => (
-            content[..end].to_owned(),
-            Some(Spill::Failed(err.to_string())),
-        ),
-    }
-}
-
 /// The structured result of `web_fetch`: the page as markdown, cut with a
-/// spill path when it is oversized. Failures (guard refusals, unsupported
-/// content types, network errors) are `Err` strings the model reads.
+/// spill path when the final wrapped result is oversized. Failures (guard
+/// refusals, unsupported content types, network errors) are `Err` strings the
+/// model reads.
 async fn web_fetch_output(
     web: &WebConfig,
     taint: &Taint,
@@ -3030,47 +3147,79 @@ async fn web_fetch_output(
     taint.set();
 
     let total_bytes = result.content.len();
-    let (content, spill) = cap_fetch_content(&result.content).await;
-    let mut text = wrap_untrusted(
+    let title = clip_chars(&result.title, WEB_FETCH_TITLE_MAX_CHARS).to_owned();
+    let result_url = clip_chars(&result.url, WEB_FETCH_URL_MAX_CHARS).to_owned();
+    let attrs = format!("url=\"{}\"", escape_attr(&result_url));
+    let mut title_body = String::new();
+    if !title.is_empty() {
+        title_body.push_str(&format!("# {title}\n\n"));
+    }
+    let mut body = title_body.clone();
+    body.push_str(&result.content);
+    let thin_trailer = if total_bytes < web_fetch::MIN_USEFUL_CONTENT {
+        format!("\n[Thin content: the page produced {total_bytes} bytes of markdown.]")
+    } else {
+        String::new()
+    };
+    let (wrapped, _, truncated) = wrap_untrusted_capped(
         TOOL_WEB_FETCH,
-        &format!("url=\"{}\"", escape_attr(&result.url)),
-        {
-            let mut body = String::new();
-            if !result.title.is_empty() {
-                body.push_str(&format!("# {}\n\n", result.title));
-            }
-            body.push_str(&content);
-            body
-        }
-        .trim_end(),
+        &attrs,
+        body.trim_end(),
+        &thin_trailer,
+        WEB_FETCH_MAX_BYTES,
     );
+    if !truncated {
+        return Ok(ToolOutput {
+            text: wrapped,
+            data: Some(json!({
+                "url": result_url,
+                "title": title,
+                "content": result.content,
+                "error": Value::Null,
+            })),
+        });
+    }
+
+    let spill = crate::spill::write_async("web-fetch", "md", result.content.as_bytes()).await;
+    let (trailer, spill_path) = match spill {
+        Ok(path) => {
+            let path = path.display().to_string();
+            (
+                format!(
+                    "\n[Content truncated at {WEB_FETCH_MAX_BYTES} bytes; the full content \
+                     ({total_bytes} bytes) is at {path}. Read the rest with read_file offset/limit.]"
+                ),
+                Some(path),
+            )
+        }
+        Err(err) => (
+            format!(
+                "\n[Content truncated at {WEB_FETCH_MAX_BYTES} bytes ({total_bytes} total); \
+                 the full content could not be written: {err}]"
+            ),
+            None,
+        ),
+    };
+    let (text, body_end, _) = wrap_untrusted_capped(
+        TOOL_WEB_FETCH,
+        &attrs,
+        body.trim_end(),
+        &trailer,
+        WEB_FETCH_MAX_BYTES,
+    );
+    let content_end = body_end
+        .saturating_sub(title_body.len())
+        .min(result.content.len());
+    let content = result.content[..content_end].to_owned();
     let mut data = json!({
-        "url": result.url,
-        "title": result.title,
+        "url": result_url,
+        "title": title,
         "content": content,
         "error": Value::Null,
     });
-    match spill {
-        Some(Spill::Written { path, total }) => {
-            text.push_str(&format!(
-                "\n\n[Content truncated at {WEB_FETCH_MAX_BYTES} bytes; the full content \
-                 ({total} bytes) is at {path}. Read the rest with read_file offset/limit.]"
-            ));
-            data["total_bytes"] = json!(total);
-            data["path"] = json!(path);
-        }
-        Some(Spill::Failed(err)) => {
-            text.push_str(&format!(
-                "\n\n[Content truncated at {WEB_FETCH_MAX_BYTES} bytes ({total_bytes} total); \
-                 the full content could not be written: {err}]"
-            ));
-        }
-        None if total_bytes < web_fetch::MIN_USEFUL_CONTENT => {
-            text.push_str(&format!(
-                "\n\n[Thin content: the page produced {total_bytes} characters of markdown.]"
-            ));
-        }
-        None => {}
+    if let Some(path) = spill_path {
+        data["total_bytes"] = json!(total_bytes);
+        data["path"] = json!(path);
     }
     Ok(ToolOutput {
         text,

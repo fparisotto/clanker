@@ -552,7 +552,7 @@ async fn a_failing_scripts_console_output_is_capped() {
         "the console output carries the spill marker, len {}",
         err.len()
     );
-    assert!(err.len() < 100_000, "the error stays bounded");
+    assert!(err.len() <= 40 * 1024, "the final error stays bounded");
 }
 
 #[tokio::test]
@@ -675,7 +675,7 @@ async fn output_overflow_spills_to_a_temp_file() {
     // The inline text stays at the output cap, not the full 2 MB: the tool
     // result enters the chat history, so an oversized one overflows the next
     // request. 40 KiB chars plus the head/tail markers and wrapper.
-    assert!(result.len() < 100 * 1024, "{}", result.len());
+    assert!(result.len() <= 40 * 1024, "{}", result.len());
     let marker = result
         .find("full output at ")
         .expect("the result names the spill path");
@@ -691,6 +691,21 @@ async fn output_overflow_spills_to_a_temp_file() {
     assert!(spilled.len() >= 2_000_000, "{}", spilled.len());
     assert!(spilled.contains("<console_output>"), "{spilled:?}");
     std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn final_output_cap_counts_multibyte_bytes_and_framing() {
+    let root = tempfile::tempdir().unwrap();
+    let result = codemode(
+        ToolPolicy::Full,
+        root.path(),
+        "print('é' * 100_000)",
+        &store(),
+    )
+    .await
+    .expect("script must complete");
+    assert!(result.len() <= 40 * 1024, "{}", result.len());
+    assert!(result.contains("full output at "), "{result}");
 }
 
 #[tokio::test]

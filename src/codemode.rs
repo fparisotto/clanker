@@ -65,7 +65,7 @@ const MAX_SUSPENSIONS: usize = 200;
 
 /// The inline output cap. Small on purpose: the inline text enters the chat
 /// history, so a cap near the context window would overflow the next request.
-const MAX_OUTPUT_CHARS: usize = 40 * 1024;
+const MAX_OUTPUT_BYTES: usize = 40 * 1024;
 
 const CODEMODE_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -1055,11 +1055,10 @@ fn shape_success(value: &MontyObject, state: &RunState, elapsed: Duration) -> St
             escape_xml(printed.trim_end_matches('\n'))
         ));
     }
-    let output = spill_if_large(output);
-    format!(
+    spill_if_large(format!(
         "Script completed\nWall time {:.1} seconds\nOutput:\n{output}",
         elapsed.as_secs_f64()
-    )
+    ))
 }
 
 /// The model-facing result of a failed script: traceback, partial output, and
@@ -1068,13 +1067,11 @@ fn shape_failure(err: MontyException, state: &RunState) -> String {
     let mut message = format!("Script failed\n{err}");
     let printed = state.printed();
     if !printed.is_empty() {
-        // The console output is escaped like other untrusted text, and goes
-        // through the same cap as the success path: a script that prints more
-        // than the cap and then fails must not put the whole output into chat
-        // history.
+        // The complete failure message is capped after the traceback, console
+        // output, and call summary have been assembled.
         message.push_str(&format!(
             "\n<console_output>\n{}\n</console_output>",
-            spill_if_large(escape_xml(printed.trim_end_matches('\n')))
+            escape_xml(printed.trim_end_matches('\n'))
         ));
     }
     if state.calls.is_empty() {
@@ -1088,28 +1085,50 @@ fn shape_failure(err: MontyException, state: &RunState) -> String {
             message.push_str(&format!(" (+{more} more)"));
         }
     }
-    message
+    spill_if_large(message)
 }
 
-/// Keep head and tail of oversized output; the full text goes to a temp file.
+/// Keep head and tail of oversized output; the full final message goes to a
+/// temp file. The cap is on encoded bytes after all framing and markers.
 fn spill_if_large(output: String) -> String {
-    let total = output.chars().count();
-    if total <= MAX_OUTPUT_CHARS {
+    if output.len() <= MAX_OUTPUT_BYTES {
         return output;
     }
-    let half = MAX_OUTPUT_CHARS / 2;
-    let head: String = output.chars().take(half).collect();
-    let tail: String = output.chars().skip(total - half).collect();
-    match crate::spill::write("codemode", "txt", output.as_bytes()) {
+    let total_chars = output.chars().count();
+    let suffix = match crate::spill::write("codemode", "txt", output.as_bytes()) {
         Ok(path) => format!(
-            "{head}\n[... {} characters omitted ...]\n{tail}\n[output truncated, \
-             {total} characters total, full output at {}]",
-            total - MAX_OUTPUT_CHARS,
+            "\n[output truncated, {total_chars} characters total, full output at {}]",
             path.display()
         ),
         Err(err) => format!(
-            "{head}\n[... output omitted ...]\n{tail}\n[output truncated, {total} characters \
-             total; the full output could not be written: {err}]"
+            "\n[output truncated, {total_chars} characters total; the full output could not be \
+             written: {err}]"
         ),
+    };
+    let mut each = (MAX_OUTPUT_BYTES / 2).min(total_chars / 2);
+    loop {
+        let head: String = output.chars().take(each).collect();
+        let tail: String = output.chars().skip(total_chars - each).collect();
+        let omitted = total_chars - each * 2;
+        let candidate = format!("{head}\n[... {omitted} characters omitted ...]\n{tail}{suffix}");
+        if candidate.len() <= MAX_OUTPUT_BYTES {
+            return candidate;
+        }
+        if each == 0 {
+            return fit_final(candidate);
+        }
+        let overflow = candidate.len() - MAX_OUTPUT_BYTES;
+        each = each.saturating_sub(overflow / 2 + 1);
     }
+}
+
+fn fit_final(mut text: String) -> String {
+    if text.len() > MAX_OUTPUT_BYTES {
+        let mut end = MAX_OUTPUT_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
 }

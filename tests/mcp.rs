@@ -738,6 +738,7 @@ async fn test_oversized_result_spills() -> anyhow::Result<()> {
         .await
         .expect("the call succeeds");
     assert!(out.text.starts_with("HEAD"), "{}", &out.text[..16]);
+    assert!(out.text.len() <= 20 * 1024, "{}", out.text.len());
     assert!(out.text.contains("bytes omitted"), "{}", out.text);
     assert!(out.text.trim_end().ends_with("]"), "{}", out.text);
     let after = out
@@ -977,6 +978,78 @@ async fn test_http_sse_reply_survives_a_split_multibyte_character() -> anyhow::R
     let diagnostics = registry.diagnostics();
     assert_eq!(diagnostics.len(), 1);
     assert!(diagnostics[0].contains("échec"), "{diagnostics:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_http_sse_rejects_invalid_utf8() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let invalid = b"data: {\"id\": 2, \"error\": {\"message\": \"\xff\"}}\n\n".to_vec();
+    let (url, handle) = fake_web_server(vec![
+        common::WebResponse::text("application/json", &init_body()),
+        notify_response(),
+        common::WebResponse::new("text/event-stream", invalid),
+    ])
+    .await?;
+    let path = http_mcp(&dir, &url, json!({}));
+    let registry = mcp::connect(Some(&path)).await?;
+    handle.await??;
+    assert_eq!(registry.server_count(), 0);
+    assert!(
+        registry
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.contains("UTF-8")),
+        "{:?}",
+        registry.diagnostics()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_http_sse_accepts_cr_only_event_framing() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let sse = format!("data: {}\r\r", list_body());
+    let (url, handle) = fake_web_server(vec![
+        common::WebResponse::text("application/json", &init_body()),
+        notify_response(),
+        common::WebResponse::new("text/event-stream", sse),
+    ])
+    .await?;
+    let path = http_mcp(&dir, &url, json!({}));
+    let registry = mcp::connect(Some(&path)).await?;
+    handle.await??;
+    assert_eq!(registry.tool_count(), 1);
+    assert!(
+        registry.diagnostics().is_empty(),
+        "{:?}",
+        registry.diagnostics()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_http_json_reply_over_the_cap_is_refused() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let oversized = common::WebResponse::new("application/json", vec![b' '; 4 * 1024 * 1024 + 16]);
+    let (url, handle) = fake_web_server(vec![
+        common::WebResponse::text("application/json", &init_body()),
+        notify_response(),
+        oversized,
+    ])
+    .await?;
+    let path = http_mcp(&dir, &url, json!({}));
+    let registry = mcp::connect(Some(&path)).await?;
+    handle.await??;
+    assert_eq!(registry.server_count(), 0);
+    assert!(
+        registry
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.contains("byte body cap")),
+        "{:?}",
+        registry.diagnostics()
+    );
     Ok(())
 }
 

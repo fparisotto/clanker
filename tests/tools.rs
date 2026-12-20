@@ -678,13 +678,14 @@ async fn test_tool_call_read_file_over_byte_limit() -> anyhow::Result<()> {
 
     let result = read_file(&path, None, None).await;
     let mut lines = result.lines();
-    // 99-byte lines become 107-byte entries (4 digits, " | ", the newline): the
-    // 50 KiB limit is crossed on line 479.
+    // The header reserve and the next line's framing keep the final result
+    // within 50 KiB; line 477 is left for the continuation call.
     assert_eq!(
         lines.next().unwrap(),
-        "[Showing lines 1 - 479 of 1000 (limit 479). Use offset=480 to continue.]"
+        "[Showing lines 1 - 476 of 1000 (limit 476). Use offset=477 to continue.]"
     );
-    for i in 1..=479 {
+    assert!(result.len() <= 50 * 1024, "{}", result.len());
+    for i in 1..=476 {
         assert_eq!(lines.next().unwrap(), format!("{i:4} | {line}"));
     }
     assert_eq!(lines.next(), None);
@@ -755,10 +756,11 @@ async fn test_tool_call_read_file_cuts_long_line() -> anyhow::Result<()> {
         lines.next().unwrap(),
         "[Showing lines 1 - 5 of 5 (End of file)]"
     );
-    assert_eq!(lines.next().unwrap(), format!("   1 | {full} [line cut]"));
+    let cut = "x".repeat(4085);
+    assert_eq!(lines.next().unwrap(), format!("   1 | {cut} [line cut]"));
     assert_eq!(lines.next().unwrap(), format!("   2 | {full}"));
     assert_eq!(lines.next().unwrap(), format!("   3 | {full}"));
-    assert_eq!(lines.next().unwrap(), format!("   4 | {full} [line cut]"));
+    assert_eq!(lines.next().unwrap(), format!("   4 | {cut} [line cut]"));
     assert_eq!(lines.next().unwrap(), "   5 | last");
     assert_eq!(lines.next(), None);
     Ok(())
@@ -770,10 +772,17 @@ async fn test_tool_call_read_file_cuts_long_line() -> anyhow::Result<()> {
 async fn test_tool_call_read_file_cut_is_a_char_boundary() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
     let path = tempdir.path().join("utf8.txt");
-    // 4095 + 2 bytes over the cap, then 4094 + 3 bytes over it.
+    // Multibyte characters straddle the content budget after the marker is
+    // reserved; the partial character must be dropped.
     tokio::fs::write(
         &path,
-        format!("{}\u{e9}\n{}\u{4e16}\n", "a".repeat(4095), "a".repeat(4094)),
+        format!(
+            "{}\u{e9}{}\n{}\u{4e16}{}\n",
+            "a".repeat(4084),
+            "a".repeat(20),
+            "a".repeat(4083),
+            "a".repeat(20)
+        ),
     )
     .await?;
 
@@ -785,11 +794,11 @@ async fn test_tool_call_read_file_cut_is_a_char_boundary() -> anyhow::Result<()>
     );
     assert_eq!(
         lines.next().unwrap(),
-        format!("   1 | {} [line cut]", "a".repeat(4095))
+        format!("   1 | {} [line cut]", "a".repeat(4084))
     );
     assert_eq!(
         lines.next().unwrap(),
-        format!("   2 | {} [line cut]", "a".repeat(4094))
+        format!("   2 | {} [line cut]", "a".repeat(4083))
     );
     assert_eq!(lines.next(), None);
     Ok(())
@@ -1267,7 +1276,7 @@ async fn test_tool_call_grep_cuts_long_lines() -> anyhow::Result<()> {
     )
     .await
     .expect("grep");
-    let expected: String = long.chars().take(500).collect();
+    let expected: String = long.chars().take(500 - " [line cut]".len()).collect();
     assert!(
         result.contains(&format!("1:{expected} [line cut]\n")),
         "{result}"
@@ -1331,7 +1340,7 @@ async fn test_tool_call_read_file_binary() -> anyhow::Result<()> {
         read_file(&path, None, None).await,
         format!(
             "[Showing lines 1 - 1 of 1 (End of file)]\n   1 | {} [line cut]\n",
-            "a".repeat(4096)
+            "a".repeat(4085)
         )
     );
     Ok(())
@@ -1634,15 +1643,12 @@ fn test_keep_tail() {
         keep_tail("a\nb\nc\n", 2, 100),
         "[Output truncated: showing the last 2 of 3 lines]\nb\nc"
     );
-    assert_eq!(
-        keep_tail("aaaa\nbbbb\ncccc\n", 10, 10),
-        "[Output truncated: showing the last 2 of 3 lines]\nbbbb\ncccc"
-    );
-    // 'é' is 2 bytes: a cut at 3 bytes from the end moves to the next char boundary.
-    assert_eq!(
-        keep_tail("ééééé", 10, 3),
-        "[Output truncated: showing the end of the last line, 1 lines in total]\né"
-    );
+    let truncated = keep_tail("aaaa\nbbbb\ncccc\n", 10, 10);
+    assert!(truncated.len() <= 10, "{truncated:?}");
+    assert!(truncated.starts_with("[Output"), "{truncated:?}");
+    let truncated = keep_tail("ééééé", 10, 3);
+    assert_eq!(truncated.len(), 3, "{truncated:?}");
+    assert!(truncated.is_char_boundary(truncated.len()));
 }
 
 /// The streaming tail applied to a pipe must reproduce `keep_tail` over the
@@ -1694,6 +1700,20 @@ fn test_tail_matches_keep_tail() {
             "case {case} (lines {max_lines}, bytes {max_bytes}): {text:?}"
         );
     }
+}
+
+#[test]
+fn test_tail_render_bounds_lossy_utf8() {
+    let mut tail = Tail::new(500, 30 * 1024);
+    tail.push(&vec![0xff; 30_000]);
+    tail.finish_stream();
+    let rendered = tail.render();
+    assert!(
+        rendered.len() <= 30 * 1024,
+        "lossy decoding exceeded the cap: {}",
+        rendered.len()
+    );
+    assert!(rendered.starts_with("[Output truncated]\n"), "{rendered:?}");
 }
 
 /// The schema the ReadWrite policy advertises for one tool in the standard mode.

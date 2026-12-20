@@ -271,24 +271,40 @@ fn test_parse_sse_line_chunk_without_optional_fields() {
 
 #[test]
 fn test_parse_sse_line_no_chunk() {
-    for line in ["", ": keep-alive", "data: [DONE]", "data: not json"] {
+    for line in ["", ": keep-alive", "data: [DONE]"] {
         assert!(parse_sse_line(line).is_none(), "{line}");
     }
 }
 
-/// A chunk that is valid JSON but does not fit `ChatResponse` is skipped, not
-/// an error: one malformed chunk from the server must not end a turn that is
-/// otherwise fine.
+/// Empty and malformed chunks are errors, not keep-alives: skipping one can
+/// turn a damaged stream into a partial successful response.
 #[test]
-fn test_parse_sse_line_skips_a_chunk_that_does_not_deserialize() {
-    // `choices` is an array; a string here fails deserialization while the line
-    // itself parses.
-    let line = r#"data: {"choices": "not an array"}"#;
-    assert!(parse_sse_line(line).is_none(), "{line}");
+fn test_parse_sse_line_rejects_empty_and_malformed_chunks() {
+    for line in [
+        "data:",
+        "data: not json",
+        r#"data: {"choices": "not an array"}"#,
+        r#"data: {}"#,
+        r#"data: {"choices": []}"#,
+        r#"data: {"choices": [], "usage": null}"#,
+        r#"data: {"choices": [{"index": 0, "finish_reason": null, "delta": {}}]}"#,
+    ] {
+        assert!(parse_sse_line(line).expect("error").is_err(), "{line}");
+    }
 
-    // The stream keeps going: the next well-formed chunk still parses.
+    // A well-formed chunk still parses as a control.
     let good = r#"data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}"#;
     assert!(parse_sse_line(good).expect("chunk").is_ok());
+}
+
+#[test]
+fn test_parse_sse_line_rejects_unknown_finish_reasons() {
+    for reason in ["", "bogus"] {
+        let line = format!(
+            r#"data: {{"choices":[{{"index":0,"finish_reason":"{reason}","delta":{{}}}}]}}"#
+        );
+        assert!(parse_sse_line(&line).expect("error").is_err(), "{line}");
+    }
 }
 
 #[test]

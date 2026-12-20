@@ -658,25 +658,26 @@ pub fn pick_model(models: &ModelsResponse, target: Option<&str>) -> anyhow::Resu
 }
 
 /// Parse one line of an SSE stream. `Some(Ok)` for a chunk, `Some(Err)` for
-/// an in-band `error` payload, a malformed payload, or a chunk that does not
-/// parse; `None` for the exact done marker, empty payloads, and lines that
-/// carry no `data:`/`error:` payload (comments and other keep-alives). A
-/// dropped chunk would make a truncated stream look complete, so anything
-/// else is an error, not a skip.
+/// an in-band `error` payload, an empty or malformed payload, or a chunk that
+/// does not have a recognized response shape; `None` for the exact done marker
+/// and lines that carry no `data:`/`error:` payload (comments and other
+/// keep-alives). A dropped chunk would make a truncated stream look complete,
+/// so anything else is an error, not a skip.
 pub fn parse_sse_line(line: &str) -> Option<anyhow::Result<ChatResponse>> {
     let payload = line
         .strip_prefix("data:")
         .or_else(|| line.strip_prefix("error:"))?
         .trim();
-    if payload == "[DONE]" || payload.is_empty() {
+    if payload == "[DONE]" {
         return None;
+    }
+    if payload.is_empty() {
+        return Some(Err(anyhow!("Stream line has an empty payload")));
     }
     let value: Value = match serde_json::from_str(payload) {
         Ok(value) => value,
         Err(err) => {
-            return Some(Err(anyhow!(
-                "Stream line is not JSON, line: {payload}, error: {err}"
-            )));
+            return Some(Err(anyhow!("Stream line is not JSON: {err}")));
         }
     };
     if let Some(error) = value.get("error") {
@@ -684,13 +685,67 @@ pub fn parse_sse_line(line: &str) -> Option<anyhow::Result<ChatResponse>> {
             .get("message")
             .and_then(Value::as_str)
             .map_or_else(|| error.to_string(), str::to_owned);
+        let message: String = message.chars().take(1024).collect();
         return Some(Err(anyhow!("Server error: {message}")));
+    }
+    if !chunk_shape_is_valid(&value) {
+        return Some(Err(anyhow!(
+            "Stream chunk has no recognized choices or usage payload"
+        )));
+    }
+    if let Some(reason) = value
+        .get("choices")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|choice| choice.get("finish_reason"))
+        .filter_map(Value::as_str)
+        .find(|reason| !matches!(*reason, "stop" | "length" | "tool_calls"))
+    {
+        let reason: String = reason.chars().take(64).collect();
+        return Some(Err(anyhow!(
+            "Stream chunk has an unrecognized finish reason '{reason}'"
+        )));
     }
     match serde_json::from_value(value) {
         Ok(response) => Some(Ok(response)),
-        Err(err) => Some(Err(anyhow!(
-            "Stream chunk does not parse, line: {payload}, error: {err}"
-        ))),
+        Err(err) => Some(Err(anyhow!("Stream chunk does not parse: {err}"))),
+    }
+}
+
+fn chunk_shape_is_valid(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    let has_usage = object.get("usage").is_some_and(|usage| usage.is_object());
+    match object.get("choices") {
+        None => has_usage,
+        Some(choices) => {
+            let Some(choices) = choices.as_array() else {
+                return false;
+            };
+            if choices.is_empty() {
+                return has_usage;
+            }
+            choices.iter().all(|choice| {
+                let Some(choice) = choice.as_object() else {
+                    return false;
+                };
+                let has_delta = choice
+                    .get("delta")
+                    .is_some_and(|delta| delta.as_object().is_some_and(|delta| !delta.is_empty()));
+                let has_message = choice.get("message").is_some_and(|message| {
+                    message
+                        .as_object()
+                        .is_some_and(|message| !message.is_empty())
+                });
+                let has_finish = choice
+                    .get("finish_reason")
+                    .and_then(Value::as_str)
+                    .is_some();
+                has_delta || has_message || has_finish
+            })
+        }
     }
 }
 

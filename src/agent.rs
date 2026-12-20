@@ -1176,6 +1176,7 @@ async fn inner_execute(
     let mut accumulated_message = String::new();
     let mut accumulated_reasoning = String::new();
     let mut finish_reason = None;
+    let mut terminal_seen = false;
     let mut usage = None;
     let mut timings = None;
 
@@ -1183,8 +1184,28 @@ async fn inner_execute(
         match chunk_result {
             Ok(response) => {
                 for choice in &response.choices {
-                    if choice.finish_reason.is_some() {
-                        finish_reason.clone_from(&choice.finish_reason);
+                    if terminal_seen
+                        && choice.delta.as_ref().is_some_and(|delta| {
+                            delta.content.is_some()
+                                || delta.reasoning_content.is_some()
+                                || !delta.tool_calls.is_empty()
+                        })
+                    {
+                        anyhow::bail!("The response stream carried content after a terminal chunk");
+                    }
+                    if let Some(reason) = &choice.finish_reason {
+                        if !matches!(reason.as_str(), "stop" | "length" | "tool_calls") {
+                            anyhow::bail!(
+                                "The response stream carried an unrecognized finish reason '{reason}'"
+                            );
+                        }
+                        if terminal_seen && finish_reason.as_deref() != Some(reason.as_str()) {
+                            anyhow::bail!(
+                                "The response stream carried conflicting terminal chunks"
+                            );
+                        }
+                        finish_reason = Some(reason.clone());
+                        terminal_seen = true;
                     }
                     let Some(delta) = &choice.delta else {
                         continue;
@@ -1235,7 +1256,7 @@ async fn inner_execute(
     // A stream that ends without a terminal chunk is truncated: accepting it
     // would return a partial response, or a call assembled from partial
     // fragments, as a success.
-    if finish_reason.is_none() {
+    if !terminal_seen {
         anyhow::bail!("The response stream ended without a terminal chunk");
     }
 
