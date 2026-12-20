@@ -156,6 +156,53 @@ pub struct CliOptions {
     )]
     pub allow_local_fetch: Option<bool>,
 
+    /// Do not write the session to disk: the conversation lives in this process
+    /// only.
+    #[arg(
+        long,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true,
+        env = "CLANKER_NO_SESSION"
+    )]
+    pub no_session: Option<bool>,
+
+    /// Root of the session files, overriding
+    /// $XDG_DATA_HOME/clanker/sessions.
+    #[arg(long, value_name = "PATH", env = "CLANKER_SESSION_DIR")]
+    pub session_dir: Option<PathBuf>,
+
     #[command(flatten)]
     pub request: RequestOptions,
+}
+
+// No doc comment here, for the reason above: clap applies a flattened `Args`
+// struct's doc comment as the parent command's about.
+//
+// These three name one session for one run, so they are CLI-only and not part of
+// `Overrides`: a config file that said `continue = true` would reopen a session
+// the user never asked for.
+//
+// `--continue` is spelled `cont` because `continue` is a Rust keyword.
+#[derive(Debug, clap::Args, Clone)]
+pub struct SessionOptions {
+    /// Open the newest session of the current directory instead of starting a
+    /// new one.
+    #[arg(
+        long = "continue",
+        short = 'c',
+        action = clap::ArgAction::SetTrue,
+        conflicts_with = "session"
+    )]
+    pub cont: bool,
+
+    /// Open the session whose id this names. A prefix is accepted when exactly
+    /// one session matches.
+    #[arg(long, value_name = "ID")]
+    pub session: Option<String>,
+
+    /// Name of a new session.
+    #[arg(long, short = 'n', value_name = "NAME", conflicts_with_all = ["cont", "session"])]
+    pub name: Option<String>,
 }

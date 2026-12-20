@@ -5,7 +5,7 @@
 //! README.md for the full documentation.
 
 use std::io::{self, IsTerminal};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -13,16 +13,17 @@ use std::time::Duration;
 use anyhow::Context;
 use chrono::Local;
 use clanker::agent::{self, AgentState, Interrupt, Slash, parse_slash_command};
-use clanker::cli::CliOptions;
+use clanker::cli::{CliOptions, SessionOptions};
 use clanker::codemode::CodemodeStore;
 use clanker::config::{Configuration, Overrides, compaction_settings, load};
 use clanker::editor::LineEditor;
 use clanker::llamacpp_client::{ChatMessage, LlamaCppClient, Model, pick_model};
+use clanker::session::{self, Request};
 use clanker::skills::{SkillScope, expand_skill_command};
 use clanker::tools::{
     ApprovalGate, ApprovalMode, INTERRUPTED, NO_BASH, ToolPolicy, WebConfig, bash_program,
 };
-use clanker::ui::{self, Terminal, Ui, render};
+use clanker::ui::{self, Terminal, Ui, clip, render, replay};
 use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Mutex;
@@ -32,6 +33,13 @@ use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+
+/// The widest session id the listing prints, in characters.
+const ID_WIDTH: usize = 36;
+
+/// How much of a session's first user message the `/sessions` label shows.
+const LABEL_CHARS: usize = 48;
+
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct Args {
@@ -42,6 +50,9 @@ struct Args {
 
     #[command(flatten)]
     options: CliOptions,
+
+    #[command(flatten)]
+    session: SessionOptions,
 
     #[command(subcommand)]
     command: Commands,
@@ -107,10 +118,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Models => models(client).await?,
         Commands::Props => props(client).await?,
         Commands::Prompt { text } => {
-            // One turn, and the renderer is the only reader of the terminal while
-            // the turn runs: a session with no terminal cannot answer an approval
-            // question. A read-only session offers no bash command, so it has
-            // nothing to answer. Say it before the provider is contacted.
+            reject_session_flags(&args.session)?;
             if !configuration.yolo
                 && configuration.profile != ToolPolicy::ReadOnly
                 && !io::stdin().is_terminal()
@@ -125,11 +133,62 @@ async fn main() -> anyhow::Result<()> {
             prompt(client, configuration, model, text).await?
         }
         Commands::Chat => {
+            let request = open_request(&configuration, &args.session)?;
             let model = load_model(&client, configuration.model.clone()).await?;
-            chat(client, configuration, model).await?
+            chat(client, configuration, request, model).await?
         }
     }
     Ok(())
+}
+
+/// The session flag `session` sets, for the errors that refuse one.
+fn session_flag(session: &SessionOptions) -> Option<&'static str> {
+    if session.cont {
+        Some("--continue")
+    } else if session.session.is_some() {
+        Some("--session")
+    } else if session.name.is_some() {
+        Some("--name")
+    } else {
+        None
+    }
+}
+
+/// `prompt` runs one turn and exits, so a flag that selects a session to run in
+/// is refused rather than silently dropped.
+fn reject_session_flags(session: &SessionOptions) -> anyhow::Result<()> {
+    match session_flag(session) {
+        Some(flag) => anyhow::bail!(
+            "{flag} selects a session to run in, and 'prompt' runs one turn and exits. Run \
+             'clanker chat' instead."
+        ),
+        None => Ok(()),
+    }
+}
+
+/// The session a `chat` run opens. `--no-session` writes no file, so a flag that
+/// names one cannot also hold; picking one silently would hide the other.
+fn open_request(
+    configuration: &Configuration,
+    session: &SessionOptions,
+) -> anyhow::Result<Request> {
+    if configuration.no_session {
+        return match session_flag(session) {
+            Some(flag) => anyhow::bail!(
+                "{flag} names a session file and --no-session writes none. Pass one, not both."
+            ),
+            None => Ok(Request::Off),
+        };
+    }
+    Ok(if session.cont {
+        Request::Continue
+    } else if let Some(id) = &session.session {
+        Request::Resume(id.clone())
+    } else {
+        Request::New {
+            name: session.name.clone(),
+        }
+    })
 }
 
 async fn load_model(client: &LlamaCppClient, model: Option<String>) -> anyhow::Result<Model> {
@@ -152,6 +211,7 @@ async fn props(client: LlamaCppClient) -> anyhow::Result<()> {
 async fn chat(
     client: LlamaCppClient,
     configuration: Configuration,
+    request: Request,
     model: Model,
 ) -> anyhow::Result<()> {
     let stdin = std::io::stdin();
@@ -163,9 +223,12 @@ async fn chat(
         web,
         state,
         ui,
-    } = boot_session(&client, &configuration, model).await?;
+    } = boot_session(&client, &configuration, &request, model).await?;
 
     let mut term = Terminal::new();
+    if !matches!(request, Request::Off) {
+        replay_state(&state, ui, &mut term, &request).await?;
+    }
     let mut editor = LineEditor::new();
     let marker = ui.input_marker();
     let session = Arc::new(AtomicBool::new(false));
@@ -247,6 +310,60 @@ async fn chat(
                 println!("{}", skills_listing(&state, &ui).await);
                 continue;
             }
+            Some(Slash::Continue) => {
+                if let Err(err) = reopen(&state, ui, &mut term, None).await {
+                    eprintln!("{}", ui.error(&err));
+                }
+                continue;
+            }
+            Some(Slash::Resume(id)) => {
+                if let Err(err) = reopen(&state, ui, &mut term, Some(&id)).await {
+                    eprintln!("{}", ui.error(&err));
+                }
+                continue;
+            }
+            Some(Slash::New) => {
+                result(&ui, fresh(&state).await);
+                continue;
+            }
+            Some(Slash::Name(text)) => {
+                let message = {
+                    let mut state = state.lock().await;
+                    name_message(&mut state, text.as_deref())
+                };
+                println!("{}", ui.notice(&message));
+                continue;
+            }
+            Some(Slash::Session) => {
+                let message = {
+                    let state = state.lock().await;
+                    session_message(&state)
+                };
+                println!("{}", ui.notice(&message));
+                continue;
+            }
+            Some(Slash::Sessions) => {
+                let listing = {
+                    let state = state.lock().await;
+                    sessions_message(&state)
+                };
+                result(&ui, listing);
+                continue;
+            }
+            Some(Slash::Copy) => {
+                let message = {
+                    let state = state.lock().await;
+                    state.copy().map(|log| {
+                        format!(
+                            "copied to session {} · open it with: clanker --session {} chat",
+                            short(&log.id()),
+                            short(&log.id())
+                        )
+                    })
+                };
+                result(&ui, message);
+                continue;
+            }
             Some(Slash::Untaint) => {
                 let message = {
                     let state = state.lock().await;
@@ -297,6 +414,184 @@ async fn dump_state(state: &Mutex<AgentState>, store: &CodemodeStore) -> anyhow:
     Ok(path)
 }
 
+fn result(ui: &Ui, outcome: anyhow::Result<String>) {
+    match outcome {
+        Ok(message) => println!("{}", ui.notice(&message)),
+        Err(err) => eprintln!("{}", ui.error(&err)),
+    }
+}
+
+/// `/continue` and `/resume <id>`: open the session in place and print it like
+/// a boot resume. The error names the path and the reason, because falling
+/// through to an older session would leave the user working on a history they
+/// did not choose.
+async fn reopen(
+    state: &Arc<Mutex<AgentState>>,
+    ui: Ui,
+    term: &mut Terminal,
+    id: Option<&str>,
+) -> anyhow::Result<()> {
+    let request = {
+        let mut state = state.lock().await;
+        let request = match id {
+            Some(id) => Request::Resume(id.to_owned()),
+            None => Request::Continue,
+        };
+        let root = state
+            .session_root()
+            .context("This session runs with --no-session, so it has no session directory")?
+            .to_path_buf();
+        let opened = session::open(&request, &root, state.root_dir())?
+            .context("This session runs with --no-session, so it has no session directory")?;
+        state.open(opened);
+        request
+    };
+    if state.lock().await.history().count() <= 1 {
+        println!("{}", ui.notice("no earlier session to restore"));
+        return Ok(());
+    }
+    replay_state(state, ui, term, &request).await
+}
+
+/// Print a restored session: the history through the live renderer, then the
+/// session line last, so it names the session the transcript came from. A
+/// fresh session, or `--continue` on an empty directory, prints the line
+/// alone: `--continue` says so, because a silent new session reads like a
+/// resumed one.
+async fn replay_state(
+    state: &Arc<Mutex<AgentState>>,
+    ui: Ui,
+    term: &mut Terminal,
+    request: &Request,
+) -> anyhow::Result<()> {
+    let messages = state
+        .lock()
+        .await
+        .history()
+        .skip(1)
+        .cloned()
+        .collect::<Vec<_>>();
+    if !messages.is_empty() {
+        replay(&messages, ui, term, &mut io::stdout()).await?;
+    }
+    let note = {
+        let state = state.lock().await;
+        let log = state
+            .log()
+            .context("A session that writes always has a log")?;
+        if !messages.is_empty() || !matches!(request, Request::Continue) {
+            format!(
+                "session {} · {} · {} messages · {}",
+                short(&log.id()),
+                log.name().unwrap_or("unnamed"),
+                messages.len(),
+                log.path().display()
+            )
+        } else {
+            format!(
+                "no earlier session in this directory · starting session {}",
+                short(&log.id())
+            )
+        }
+    };
+    println!("{}", ui.notice(&note));
+    Ok(())
+}
+
+/// `/new`: a fresh session in place, the old file untouched.
+async fn fresh(state: &Mutex<AgentState>) -> anyhow::Result<String> {
+    let mut state = state.lock().await;
+    state.reset()?;
+    let log = state
+        .log()
+        .context("a session that was just reset always has a log")?;
+    Ok(format!(
+        "new session {} · {} · the old file is untouched",
+        short(&log.id()),
+        log.path().display()
+    ))
+}
+
+/// `/name <text>` names the session, `/name` on its own prints the current one.
+fn name_message(state: &mut AgentState, text: Option<&str>) -> String {
+    let Some(log) = state.log_mut() else {
+        return "this session runs with --no-session, so it has no name".to_owned();
+    };
+    match text {
+        Some(text) => {
+            log.set_name(text);
+            match log.name() {
+                Some(name) => format!("session {} named '{name}'", short(&log.id())),
+                None => "Usage: /name <name>".to_owned(),
+            }
+        }
+        None => match log.name() {
+            Some(name) => format!("session {} is named '{name}'", short(&log.id())),
+            None => "this session has no name; use /name <name>".to_owned(),
+        },
+    }
+}
+
+/// `/session`: name, id, file path and message count. No tokens or cost: the
+/// ledger is not persisted, so a restored session's numbers start here.
+fn session_message(state: &AgentState) -> String {
+    let Some(log) = state.log() else {
+        return "this session runs with --no-session and has no file".to_owned();
+    };
+    format!(
+        "session {} · {} · {} messages · {}",
+        short(&log.id()),
+        log.name().unwrap_or("unnamed"),
+        state.history().count().saturating_sub(1),
+        log.path().display()
+    )
+}
+
+/// `/sessions`: this directory's sessions, newest first, the current one marked.
+/// Reading a whole file per entry is what makes the preview and the message
+/// count possible, and at the volume of a personal session directory it is
+/// fine.
+fn sessions_message(state: &AgentState) -> anyhow::Result<String> {
+    let dir = state.session_dir()?;
+    let current = state.log().map(|log| log.id());
+    let sessions = session::list(&dir)?;
+    if sessions.is_empty() {
+        return Ok("no sessions in this directory".to_owned());
+    }
+    let width = sessions
+        .iter()
+        .map(|info| info.id.to_string().len())
+        .max()
+        .unwrap_or(ID_WIDTH);
+    let lines = sessions.iter().map(|info| {
+        let label = info
+            .name
+            .as_deref()
+            .or(info.preview.as_deref())
+            .unwrap_or("(empty)");
+        format!(
+            "{} {:width$} {}{} · {} messages",
+            info.created.format("%Y-%m-%d %H:%M"),
+            info.id,
+            clip(label, LABEL_CHARS),
+            if current == Some(info.id) {
+                " · current"
+            } else {
+                ""
+            },
+            info.messages,
+            width = width
+        )
+    });
+    Ok(lines.collect::<Vec<_>>().join("\n"))
+}
+
+/// The first eight characters of an id: long enough to be unambiguous among a
+/// directory's sessions, short enough for a line.
+fn short(id: &uuid::Uuid) -> String {
+    id.to_string().chars().take(8).collect()
+}
+
 async fn prompt(
     client: LlamaCppClient,
     configuration: Configuration,
@@ -308,7 +603,7 @@ async fn prompt(
         web,
         state,
         ui,
-    } = boot_session(&client, &configuration, model).await?;
+    } = boot_session(&client, &configuration, &Request::Off, model).await?;
     let text = expand_prompt_text(&state, text, &ui).await;
     state
         .lock()
@@ -330,15 +625,30 @@ async fn prompt(
 async fn boot_session(
     client: &LlamaCppClient,
     configuration: &Configuration,
+    request: &Request,
     model: Model,
 ) -> anyhow::Result<Session> {
     let approval = ApprovalMode::from_yolo(configuration.yolo);
     let web = WebConfig::from_configuration(configuration)?;
+    // A run with no session needs no directory, so a machine with no home still
+    // runs under `--no-session`.
+    let opened = match request {
+        Request::Off => None,
+        _ => {
+            let root = session::root(configuration.session_dir.as_deref()).context(
+                "No session directory: set $XDG_DATA_HOME or $HOME, or pass --session-dir or \
+                 --no-session",
+            )?;
+            let cwd = tokio::fs::canonicalize(Path::new(".")).await?;
+            session::open(request, &root, &cwd)?
+        }
+    };
     let state = AgentState::boot(
         model,
         configuration,
         compaction_settings(client, configuration).await?,
         approval,
+        opened,
     )
     .await?;
     let ui = Ui::new(

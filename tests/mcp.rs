@@ -1038,6 +1038,7 @@ async fn test_boot_connects_and_dispatches() -> anyhow::Result<()> {
         &config,
         CompactionSettings::for_context_window(65_536),
         ApprovalMode::Yolo,
+        None,
     )
     .await?;
     let registry = state.lock().await.mcp();
@@ -1086,6 +1087,7 @@ async fn test_boot_failed_server_warns_without_tools() -> anyhow::Result<()> {
         &config,
         CompactionSettings::for_context_window(65_536),
         ApprovalMode::Yolo,
+        None,
     )
     .await?;
     let registry = state.lock().await.mcp();

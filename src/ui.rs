@@ -3,6 +3,7 @@
 //! is not a terminal or `NO_COLOR` is set. A turn ends when the event channel
 //! closes, or when the user presses Ctrl-C.
 
+use std::collections::HashMap;
 use std::io::{self, IsTerminal, Write};
 use std::time::{Duration, Instant};
 
@@ -10,12 +11,13 @@ use crate::agent::{
     CompactionReport, Interrupt, LastCall, Output, TokenLedger, TokenReason, TokenRow,
 };
 use crate::editor::{Event, LineEditor};
+use crate::llamacpp_client::{ChatMessage, ChatRole};
 use crate::tools::{ApprovalMode, Decision, TOOL_BASH, ToolPolicy, clip_chars};
 
 use serde_json::Value;
 use termimad::MadSkin;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
-use tokio::sync::mpsc::Receiver;
+use tokio::sync::mpsc::{self, Receiver};
 use tokio::sync::oneshot;
 use tracing::debug;
 
@@ -30,6 +32,13 @@ const YELLOW: &str = "33";
 const CYAN: &str = "36";
 const BOLD_MAGENTA: &str = "1;35";
 const MAX_TITLE_CHARS: usize = 100;
+
+/// How many of the restored messages a replay prints, counted from the end:
+/// enough to see where a resumed session left off.
+pub const TRANSCRIPT_MESSAGES: usize = 20;
+
+/// One replayed user line clips its content to this many characters.
+pub const TRANSCRIPT_CHARS: usize = 80;
 
 /// Minimum interval between two repaints of a streaming message: tokens
 /// arrive far faster than a human reads, and every repaint re-renders the
@@ -1024,6 +1033,84 @@ pub async fn render<W: Write>(
     Ok(TurnEnd::Finished { last })
 }
 
+/// Print a restored history through the same renderer a live turn uses: model
+/// messages and tool traffic go through [`render`] as the events the turn
+/// produced, and user messages are dim one-line notices, because the live UI
+/// echoes them through the editor, not the renderer. Only the last
+/// [`TRANSCRIPT_MESSAGES`]: a replay of a long session scrolls away.
+pub async fn replay<W: Write>(
+    messages: &[ChatMessage],
+    ui: Ui,
+    term: &mut Terminal,
+    out: &mut W,
+) -> anyhow::Result<()> {
+    let start = messages.len().saturating_sub(TRANSCRIPT_MESSAGES);
+    if start > 0 {
+        writeln!(
+            out,
+            "{}",
+            ui.notice(&format!("… {start} earlier messages not shown"))
+        )?;
+    }
+    // A tool result carries no tool name in the stored message, only the id of
+    // the call it answers, so the replay pairs them as it walks.
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut events: Vec<Output> = Vec::new();
+    for message in &messages[start..] {
+        match message.role {
+            ChatRole::User => {
+                replay_events(&mut events, ui, term, out).await?;
+                let first = clip(
+                    message.content.lines().next().unwrap_or_default(),
+                    TRANSCRIPT_CHARS,
+                );
+                writeln!(out, "{}", ui.notice(&format!("user · {first}")))?;
+            }
+            ChatRole::Assistant => {
+                if let Some(reasoning) = &message.reasoning_content {
+                    events.push(Output::ReasoningToken(reasoning.clone()));
+                }
+                if !message.content.is_empty() {
+                    events.push(Output::MessageToken(message.content.clone()));
+                }
+                if let Some(calls) = &message.tool_calls {
+                    for call in calls {
+                        let name = call.function.name.clone().unwrap_or_default();
+                        if let Some(id) = &call.id {
+                            names.insert(id.clone(), name.clone());
+                        }
+                        events.push(Output::ToolCall {
+                            name: name.clone(),
+                            args: call
+                                .function
+                                .arguments
+                                .clone()
+                                .unwrap_or_else(|| "{}".to_owned()),
+                        });
+                    }
+                }
+            }
+            // The stored message carries no success flag, so a replayed result
+            // prints as the live renderer prints a success.
+            ChatRole::Tool => {
+                let name = message
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|id| names.get(id))
+                    .cloned()
+                    .unwrap_or_default();
+                events.push(Output::ToolResult {
+                    name,
+                    success: true,
+                    output: message.content.clone(),
+                });
+            }
+            ChatRole::System | ChatRole::Developer => {}
+        }
+    }
+    replay_events(&mut events, ui, term, out).await
+}
+
 fn tool_title(args: &str) -> String {
     let args: Value = serde_json::from_str(args).unwrap_or(Value::Null);
     let title = ["path", "command", "regex"]
@@ -1040,6 +1127,28 @@ fn paint(ansi: bool, style: &str, text: &str) -> String {
     } else {
         text.to_owned()
     }
+}
+
+/// Render one accumulated segment of a replay: the events go through the
+/// channel [`render`] reads, and the channel closes with the segment.
+async fn replay_events<W: Write>(
+    events: &mut Vec<Output>,
+    ui: Ui,
+    term: &mut Terminal,
+    out: &mut W,
+) -> anyhow::Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let (tx, rx) = mpsc::channel(events.len());
+    for event in std::mem::take(events) {
+        // The receiver stays alive until the channel closes, and the capacity
+        // is the event count, so the send cannot fail.
+        tx.send(event).await.ok();
+    }
+    drop(tx);
+    render(rx, ui, term, Interrupt::new(), out).await?;
+    Ok(())
 }
 
 /// The characters `s` adds to the screen: CSI escape sequences consume no

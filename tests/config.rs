@@ -144,6 +144,17 @@ fn test_load_resolves_skill_paths() {
     assert_eq!(skills[2], PathBuf::from("/abs"));
 }
 
+#[test]
+fn test_load_resolves_session_dir_against_the_config_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "session_dir = \"sessions\"").expect("write");
+    let overrides = config::load(Some(&path)).expect("load");
+    // A relative `session_dir` in the file names the file's own directory,
+    // not the process working directory.
+    assert_eq!(overrides.session_dir, Some(dir.path().join("sessions")));
+}
+
 /// Sets `CLANKER_MCP_CONFIG` for the duration of a test and restores the
 /// previous value. Edition 2024 makes env mutation unsafe; the variable is
 /// test-private.

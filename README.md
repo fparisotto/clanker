@@ -54,6 +54,11 @@ clanker [OPTIONS] <COMMAND>
 | `--crawl4ai-url` | env `CRAWL4AI_BASE_URL` | Base URL of a Crawl4AI instance the `web_fetch` quality gate falls back to. |
 | `--crawl4ai-token` | env `CRAWL4AI_API_TOKEN` | Bearer token of the Crawl4AI instance, when it wants one. |
 | `--allow-local-fetch` | env `CLANKER_ALLOW_LOCAL_FETCH`, off | Let the web tools fetch local and private addresses, for a self-hosted SearXNG or Crawl4AI on localhost. |
+| `-c`, `--continue` | off | Open the newest session of the current directory instead of starting a new one. |
+| `--session <id>` | none | Open the session whose id this names. A prefix is accepted when exactly one session matches. |
+| `-n`, `--name <name>` | none | Name of a new session. |
+| `--no-session` | env `CLANKER_NO_SESSION`, off | Do not write the session to disk: the conversation lives in this process only. |
+| `--session-dir <path>` | env `CLANKER_SESSION_DIR`, else `$XDG_DATA_HOME/clanker/sessions` | Root of the session files. |
 | `--temperature` `--top-p` `--top-k` `--min-p` `--seed` `--max-tokens` | server default | Sampling, sent only when set. |
 | `--reasoning-effort` | server default | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
 
@@ -82,16 +87,47 @@ stay relative to the working directory, and an explicit `--skills` replaces
 the file's list. `mcp = "path"` names the MCP server config, resolving like
 the skill paths; the default `mcp.json` beside the config file loads when it
 exists, a missing default is silent and a missing explicit path warns.
+`session_dir = "path"` resolves like the skill paths too, so a relative
+session directory stays put when clanker runs from another directory.
 `api_key` may live in the file; it is stored in plain text,
 so `chmod 600` it, or prefer `CLANKER_PROVIDER_API_KEY`.
 
 ### Chat commands
 
 - `/compact [focus]` — compact the history now; `focus` steers the summary.
+- `/continue` — open the newest session of this directory, replacing the history.
+- `/copy` — write the history to a new session file under a new id, and print the command that opens it.
 - `/dump` — write the session state to `clanker-state-<timestamp>.json`.
+- `/name [text]` — name the session, or print the current name.
+- `/new` — start a fresh session; the old file is left as it is.
+- `/resume <id>` — open the session whose id this names, by prefix.
+- `/session` — print the current session's name, id, message count and file path.
+- `/sessions` — list this directory's sessions, newest first.
 - `/skill:name [args]` — inject the named skill's instructions into the message, with `args` appended.
 - `/skills` — list the loaded skills, their scope and location, and the scan warnings.
 - `/untaint` — clear the web-taint flag; bash approvals follow the session mode again.
+
+### Sessions
+
+A session is one append-only JSONL file, `<uuid>.jsonl`, in
+`$XDG_DATA_HOME/clanker/sessions/--<working directory>--/`. The working
+directory keeps its sessions apart, so two projects never see each other's
+files. The first line is a header with the format version, the id, the creation
+time and the working directory; every later line is a message, a compaction, or
+a name.
+
+The file is written as the conversation happens, and a session that sends no
+message writes no file. `--continue` opens the newest file of the directory, or
+starts a new one when it holds none. Restore rebuilds the conversation from the
+messages after the last compaction and rebuilds the system prompt from the
+current directory: a stored prompt would carry a stale `AGENTS.md`, a stale tool
+list and a stale skill list. The file keeps the summarized prefix, because it is
+the record of what was summarized; the model context does not.
+
+A truncated last line, the mark of a process killed mid-write, is skipped and
+the rest of the session is restored. A file whose first line is not a header, or
+whose version is newer than this build, is an error naming the path: falling
+through to an older session would restore a history the user did not choose.
 
 ### Environment
 
@@ -105,6 +141,8 @@ so `chmod 600` it, or prefer `CLANKER_PROVIDER_API_KEY`.
 | `CLANKER_TOOL_STRICT` | default for `--tool-strict`. |
 | `CLANKER_YOLO` | default for `--yolo`. |
 | `CLANKER_NO_SKILLS` | default for `--no-skills`. |
+| `CLANKER_NO_SESSION` | default for `--no-session`. |
+| `CLANKER_SESSION_DIR` | default for `--session-dir`. |
 | `CLANKER_MCP_CONFIG` | default for `--mcp`. |
 | `SEARXNG_BASE_URL` | default for `--searxng-url`. |
 | `CRAWL4AI_BASE_URL` | default for `--crawl4ai-url`. |
@@ -253,6 +291,7 @@ Context size is measured from the server-reported prompt size. When it passes `c
 | `src/skills.rs` | Skill discovery, frontmatter parse, validation, registry. |
 | `src/mcp.rs` | The MCP config, the stdio and HTTP clients, the tool registry. |
 | `src/compaction.rs` | History summarization. |
+| `src/session.rs` | Session persistence: the JSONL file, the restore, the listing. |
 | `src/ui.rs` | Terminal renderer. |
 | `engines/` | Engine containers, model recipes, benchmarks. |
 

@@ -2,10 +2,12 @@ use std::collections::BTreeMap;
 
 use anyhow::anyhow;
 use clanker::agent::{CompactionReport, Interrupt, LastCall, Output, TokenLedger, TokenReason};
-use clanker::llamacpp_client::{Timings, Usage};
+use clanker::llamacpp_client::{ChatMessage, ChatRole, Timings, Usage};
 use clanker::tools::{ApprovalMode, Decision, ToolPolicy};
 use clanker::ui::render;
-use clanker::ui::{MessageView, PromptView, Terminal, Ui, clip};
+use clanker::ui::{
+    MessageView, PromptView, TRANSCRIPT_CHARS, TRANSCRIPT_MESSAGES, Terminal, Ui, clip, replay,
+};
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::io::Cursor;
@@ -857,4 +859,115 @@ fn test_message_view_repaint_moves_up_and_clears() {
     out.clear();
     view.draw(&mut out, "three\n").expect("draw after reset");
     assert_eq!(String::from_utf8(out).expect("utf8"), "three\n");
+}
+
+// ---- replay of a restored session ----
+
+/// A replay prints the model side through the live renderer: the assistant
+/// text renders as a turn renders it, tool calls and results as tool lines,
+/// and the user message as a dim notice, because the live UI echoes user
+/// input through the editor, not the renderer. A system message never
+/// prints: the prompt is rebuilt from the current directory.
+#[tokio::test]
+async fn test_replay_renders_like_a_turn() -> anyhow::Result<()> {
+    let mut system = ChatMessage::user_message("sys");
+    system.role = ChatRole::System;
+    let messages = [
+        system,
+        ChatMessage::user_message("fix it"),
+        ChatMessage::assistant_response(
+            "reading the file",
+            None,
+            [("call_1", "read_file", r#"{"path": "src/main.rs"}"#)],
+        ),
+        ChatMessage::tool_answer("call_1", "line one\nline two"),
+    ];
+    let (reader, _no_input) = tokio::io::duplex(16);
+    let mut term = Terminal::from_reader(BufReader::new(reader));
+    let mut out = Vec::new();
+    replay(&messages, plain(), &mut term, &mut out).await?;
+    let drawn = String::from_utf8(out).expect("utf8");
+    assert!(drawn.contains("user · fix it"), "{drawn:?}");
+    assert!(drawn.contains("reading the file"), "{drawn:?}");
+    assert!(drawn.contains("● read_file src/main.rs"), "{drawn:?}");
+    assert!(drawn.contains("└ ok · 2 lines"), "{drawn:?}");
+    assert!(!drawn.contains("sys"), "{drawn:?}");
+    Ok(())
+}
+
+/// The replay caps at the last [`TRANSCRIPT_MESSAGES`] and names the rest.
+#[tokio::test]
+async fn test_replay_caps_at_the_last_messages() -> anyhow::Result<()> {
+    let messages: Vec<ChatMessage> = (0..TRANSCRIPT_MESSAGES + 5)
+        .map(|i| ChatMessage::user_message(format!("m{i}")))
+        .collect();
+    let (reader, _no_input) = tokio::io::duplex(16);
+    let mut term = Terminal::from_reader(BufReader::new(reader));
+    let mut out = Vec::new();
+    replay(&messages, plain(), &mut term, &mut out).await?;
+    let drawn = String::from_utf8(out).expect("utf8");
+    assert!(
+        drawn.contains("… 5 earlier messages not shown"),
+        "{drawn:?}"
+    );
+    assert!(drawn.contains("user · m24"), "{drawn:?}");
+    assert!(!drawn.contains("user · m4"), "{drawn:?}");
+    Ok(())
+}
+
+/// The user line is one line, clipped like the listing's labels.
+#[tokio::test]
+async fn test_replay_clips_the_user_line() -> anyhow::Result<()> {
+    let long = "a".repeat(TRANSCRIPT_CHARS * 2);
+    let messages = [ChatMessage::user_message(format!("{long}\nsecond line"))];
+    let (reader, _no_input) = tokio::io::duplex(16);
+    let mut term = Terminal::from_reader(BufReader::new(reader));
+    let mut out = Vec::new();
+    replay(&messages, plain(), &mut term, &mut out).await?;
+    assert_eq!(
+        String::from_utf8(out).expect("utf8"),
+        format!("user · {}…\n", "a".repeat(TRANSCRIPT_CHARS))
+    );
+    Ok(())
+}
+
+/// Reasoning is gated on the flag in a replay, as in a live turn.
+#[tokio::test]
+async fn test_replay_gates_reasoning() -> anyhow::Result<()> {
+    let mut assistant = ChatMessage::assistant_response("the answer", None, []);
+    assistant.reasoning_content = Some("the thinking".to_owned());
+    let messages = [assistant];
+    let (reader, _no_input) = tokio::io::duplex(16);
+    let mut term = Terminal::from_reader(BufReader::new(reader));
+
+    let mut out = Vec::new();
+    replay(&messages, plain(), &mut term, &mut out).await?;
+    let drawn = String::from_utf8(out).expect("utf8");
+    assert!(drawn.contains("the answer"), "{drawn:?}");
+    assert!(!drawn.contains("the thinking"), "{drawn:?}");
+
+    let mut out = Vec::new();
+    replay(
+        &messages,
+        Ui::new(true, false, ToolPolicy::Full).with_ansi(false),
+        &mut term,
+        &mut out,
+    )
+    .await?;
+    let drawn = String::from_utf8(out).expect("utf8");
+    assert!(drawn.contains("the thinking"), "{drawn:?}");
+    assert!(drawn.contains("the answer"), "{drawn:?}");
+    Ok(())
+}
+
+/// Nothing restored prints nothing: a fresh session has no history to replay.
+#[tokio::test]
+async fn test_replay_of_nothing_prints_nothing() -> anyhow::Result<()> {
+    let messages: [ChatMessage; 0] = [];
+    let (reader, _no_input) = tokio::io::duplex(16);
+    let mut term = Terminal::from_reader(BufReader::new(reader));
+    let mut out = Vec::new();
+    replay(&messages, plain(), &mut term, &mut out).await?;
+    assert!(out.is_empty());
+    Ok(())
 }

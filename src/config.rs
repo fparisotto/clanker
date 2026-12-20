@@ -48,6 +48,8 @@ pub struct Overrides {
     pub crawl4ai_url: Option<String>,
     pub crawl4ai_token: Option<String>,
     pub allow_local_fetch: Option<bool>,
+    pub no_session: Option<bool>,
+    pub session_dir: Option<PathBuf>,
 
     #[serde(default)]
     pub request: RequestOptions,
@@ -77,6 +79,8 @@ pub struct Configuration {
     pub crawl4ai_url: Option<String>,
     pub crawl4ai_token: Option<String>,
     pub allow_local_fetch: bool,
+    pub no_session: bool,
+    pub session_dir: Option<PathBuf>,
     pub request: RequestOptions,
 }
 
@@ -104,6 +108,8 @@ impl From<&CliOptions> for Overrides {
             crawl4ai_url: cli.crawl4ai_url.clone(),
             crawl4ai_token: cli.crawl4ai_token.clone(),
             allow_local_fetch: cli.allow_local_fetch,
+            no_session: cli.no_session,
+            session_dir: cli.session_dir.clone(),
             request: cli.request.clone(),
         }
     }
@@ -134,6 +140,8 @@ impl Overrides {
             crawl4ai_url: self.crawl4ai_url.or(other.crawl4ai_url),
             crawl4ai_token: self.crawl4ai_token.or(other.crawl4ai_token),
             allow_local_fetch: self.allow_local_fetch.or(other.allow_local_fetch),
+            no_session: self.no_session.or(other.no_session),
+            session_dir: self.session_dir.or(other.session_dir),
             request: RequestOptions {
                 temperature: self.request.temperature.or(other.request.temperature),
                 top_p: self.request.top_p.or(other.request.top_p),
@@ -181,6 +189,8 @@ impl Overrides {
             crawl4ai_url: self.crawl4ai_url,
             crawl4ai_token: self.crawl4ai_token,
             allow_local_fetch: self.allow_local_fetch.unwrap_or(false),
+            no_session: self.no_session.unwrap_or(false),
+            session_dir: self.session_dir,
             request: self.request,
         })
     }
@@ -202,8 +212,9 @@ pub fn config_path(explicit: Option<&Path>) -> Option<PathBuf> {
 
 /// Load the config file. A missing file is an empty config; a file that
 /// exists but does not parse, or that names an unknown key, is a hard error
-/// naming the path. The skill paths of the file resolve inside it: `~` is the
-/// home directory, a relative path is the file's own directory.
+/// naming the path. Paths the file names (`skills`, `mcp`, `session_dir`)
+/// resolve inside it: `~` is the home directory, a relative path is the file's
+/// own directory.
 pub fn load(explicit: Option<&Path>) -> anyhow::Result<Overrides> {
     let Some(path) = config_path(explicit) else {
         return Ok(Overrides::default());
@@ -225,6 +236,9 @@ pub fn load(explicit: Option<&Path>) -> anyhow::Result<Overrides> {
     }
     if let Some(mcp) = overrides.mcp.as_mut() {
         *mcp = expand_config_path(mcp, base);
+    }
+    if let Some(dir) = overrides.session_dir.as_mut() {
+        *dir = expand_config_path(dir, base);
     }
     // The default `mcp.json` beside the config file is silent when missing;
     // only an explicit path that is missing warns, at boot.

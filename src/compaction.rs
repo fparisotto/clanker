@@ -8,7 +8,7 @@ use crate::llamacpp_client::{
 };
 use crate::tools::{TOOL_EDIT_FILE, TOOL_READ_FILE, TOOL_WRITE_FILE, clip_chars};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 const SUMMARY_TOOL_TEXT_MAX_CHARS: usize = 2000;
 
@@ -80,20 +80,16 @@ Use this EXACT format:
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CompactionSettings {
     pub auto: bool,
-
     pub context_window: usize,
-
     pub reserve_tokens: usize,
-
     pub keep_recent_tokens: usize,
 }
 
 /// Files touched by tool calls. Accumulated across compactions so the
 /// summary always lists them.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileOps {
     pub read: BTreeSet<String>,
-
     pub modified: BTreeSet<String>,
 }
 
@@ -101,7 +97,6 @@ pub struct FileOps {
 #[derive(Debug)]
 pub struct Summary {
     pub text: String,
-
     pub usage: Option<Usage>,
 }
 

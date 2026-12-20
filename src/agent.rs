@@ -18,6 +18,7 @@ use crate::llamacpp_client::{
     StreamOptions, Timings, Usage,
 };
 use crate::mcp::{self, McpRegistry};
+use crate::session::{self, SessionLog};
 use crate::skills::{Skill, SkillRegistry, load, skill_roots};
 use crate::tools::{
     ApprovalGate, ApprovalMode, Decision, SchemaMode, TOOL_CODEMODE, TOOL_WEB_SEARCH,
@@ -90,11 +91,35 @@ pub enum Slash {
     Compact(Option<String>),
     Dump,
 
-    Skill { name: String, args: Option<String> },
+    Skill {
+        name: String,
+        args: Option<String>,
+    },
 
     Skills,
 
     Untaint,
+
+    /// Open the newest session of this directory, replacing the history.
+    Continue,
+
+    /// Open the session whose id the argument names.
+    Resume(String),
+
+    /// Start a fresh session, keeping the old file as it is.
+    New,
+
+    /// Set the session name, or print the current one when text is omitted.
+    Name(Option<String>),
+
+    /// Print the current session's name, id, file and message count.
+    Session,
+
+    /// List this directory's sessions, newest first.
+    Sessions,
+
+    /// Write the history to a new session file under a new id.
+    Copy,
 }
 
 /// The Ctrl-C of one turn. A `watch`, not a `Notify`: the key press is state,
@@ -205,7 +230,7 @@ struct CompactionPlan {
 
 /// The session: model, tool policy, chat history, and the numbers that drive
 /// compaction and the token report.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct AgentState {
     model: Model,
     root_dir: PathBuf,
@@ -221,6 +246,15 @@ pub struct AgentState {
     file_ops: FileOps,
     skills: SkillRegistry,
     taint: Taint,
+
+    /// The session root, `None` under `--no-session`: the slash commands that
+    /// open or list files need it.
+    session_root: Option<PathBuf>,
+
+    /// The append-only log, `None` under `--no-session`. Holds a file handle, so
+    /// it is neither `Serialize` for `/dump` nor `Clone`.
+    #[serde(skip)]
+    log: Option<SessionLog>,
 
     // Not session data a dumped session can restore: the registry holds child
     // handles, and the clients carry the expanded env and headers.
@@ -337,6 +371,8 @@ impl AgentState {
             file_ops: FileOps::default(),
             skills,
             taint: Taint::default(),
+            session_root: None,
+            log: None,
             mcp,
         }
     }
@@ -344,12 +380,15 @@ impl AgentState {
     /// Build the session for a binary start: derive the tool policy and schema
     /// mode from the configuration, read the working directory and `AGENTS.md`
     /// of the current directory, scan the skill roots, fill the system prompt,
-    /// and wrap the state for the agent tasks.
+    /// and fill the history from `session` when it restores one. `last_usage`
+    /// stays `None`: the restored history has a different length, and a stale
+    /// cursor would make `context_tokens` read the wrong suffix.
     pub async fn boot(
         model: Model,
         configuration: &Configuration,
         compaction: CompactionSettings,
         approval: ApprovalMode,
+        session: Option<session::Opened>,
     ) -> anyhow::Result<Arc<Mutex<Self>>> {
         let policy = configuration.profile;
         let schema_mode = if configuration.tool_strict {
@@ -380,10 +419,10 @@ impl AgentState {
             None => system_prompt,
         };
         debug!("SYSTEM_PROMPT:\n{system_prompt}");
-        Ok(Arc::new(Mutex::new(Self::new(
+        let mut state = Self::new(
             model,
             Startup {
-                root_dir,
+                root_dir: root_dir.clone(),
                 system_prompt,
             },
             policy,
@@ -392,7 +431,93 @@ impl AgentState {
             compaction,
             skills,
             mcp,
-        ))))
+        );
+        // Only a session that writes has a directory to open, list and copy in:
+        // `--no-session` must leave every session command with nothing to name,
+        // and `/continue` under it must not start writing.
+        state.session_root = session
+            .as_ref()
+            .and_then(|_| session::root(configuration.session_dir.as_deref()));
+        if let Some(opened) = session {
+            state.open(opened);
+        }
+        Ok(Arc::new(Mutex::new(state)))
+    }
+
+    /// Take an opened session: its log becomes the write target, and a restored
+    /// history replaces the messages after the system prompt. `last_usage` is
+    /// dropped: the restored history has a different length, and a stale cursor
+    /// would make `context_tokens` read the wrong suffix.
+    pub fn open(&mut self, opened: session::Opened) {
+        let session::Opened { log, restored } = opened;
+        self.log = Some(log);
+        self.last_usage = None;
+        let Some(restored) = restored else {
+            self.history.truncate(1);
+            return;
+        };
+        self.history.truncate(1);
+        self.history.extend(restored.messages);
+        self.summary = restored.summary;
+        self.file_ops = restored.file_ops;
+    }
+
+    /// Start a fresh session in place: the process configuration stays, the
+    /// session data goes. `/new` is the only caller, and `--no-session` has no
+    /// file to start over from.
+    pub fn reset(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.log.is_some(),
+            "This session runs with --no-session, so it has no session file to replace"
+        );
+        let opened = session::Opened::fresh(&self.session_dir()?, &self.root_dir, None);
+        self.open(opened);
+        self.summary = None;
+        self.file_ops = FileOps::default();
+        self.tokens = TokenLedger::default();
+        Ok(())
+    }
+
+    /// The session directory of the running session. The error names the flag
+    /// that turns it off, which is the only way out.
+    pub fn session_dir(&self) -> anyhow::Result<PathBuf> {
+        let root = self
+            .session_root
+            .as_ref()
+            .context("This session runs with --no-session, so it has no session directory")?;
+        Ok(session::dir(root, &self.root_dir))
+    }
+
+    /// The working directory the session runs in.
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    /// The session root, `None` under `--no-session`: the commands that open or
+    /// list files need it.
+    pub fn session_root(&self) -> Option<&Path> {
+        self.session_root.as_deref()
+    }
+
+    /// The append-only session log, `None` under `--no-session`.
+    pub fn log(&self) -> Option<&SessionLog> {
+        self.log.as_ref()
+    }
+
+    /// The session log, mutably: `/name` writes through it.
+    pub fn log_mut(&mut self) -> Option<&mut SessionLog> {
+        self.log.as_mut()
+    }
+
+    /// Copy the running session to a new file under a new id, and return the
+    /// copy's log. The running session keeps writing to its own file: a copy is
+    /// for another terminal, and switching to it in place would stop the
+    /// original from receiving messages.
+    pub fn copy(&self) -> anyhow::Result<SessionLog> {
+        self.log
+            .as_ref()
+            .context("This session runs with --no-session, so it has no session file to copy")?
+            .copy_to(&self.session_dir()?)
     }
 
     /// Current context size: the last server-reported prompt size plus the
@@ -467,11 +592,17 @@ impl AgentState {
         self.file_ops.extend_from(&plan.messages);
         let kept = self.history.split_off(plan.cut);
         self.history.truncate(1);
-        self.history
-            .push(summary_message(&summary.text, &self.file_ops));
+        let message = summary_message(&summary.text, &self.file_ops);
+        self.history.push(message.clone());
         self.history.extend(kept);
-        self.summary = Some(summary.text);
+        self.summary = Some(summary.text.clone());
         self.last_usage = None;
+        // Compaction does not go through `push_message`, so the summary entry is
+        // written here: without it a restore could not rebuild the compacted
+        // view, and the next compaction would summarize the summary itself.
+        if let Some(log) = self.log.as_mut() {
+            log.append_summary(plan.tokens_before, &summary.text, &self.file_ops, &message);
+        }
         if let Some(usage) = &summary.usage {
             self.record_tokens(TokenReason::Compaction, usage);
         }
@@ -502,8 +633,13 @@ impl AgentState {
         }
     }
 
-    /// Append one message to the chat history.
+    /// Append one message to the chat history and to the session log. Every
+    /// message that reaches the model goes through here, so no caller can
+    /// forget to persist.
     pub fn push_message(&mut self, message: ChatMessage) {
+        if let Some(log) = self.log.as_mut() {
+            log.append_message(&message);
+        }
         self.history.push(message);
     }
 
@@ -511,7 +647,8 @@ impl AgentState {
     /// `text`, and return how many answers were appended. A turn cut off by
     /// Ctrl-C stops between an assistant message and the answers of its tool
     /// calls; chat templates reject a tool call with no answer, so the missing
-    /// answers are written before the session goes back to the prompt.
+    /// answers are written before the session goes back to the prompt. They are
+    /// messages the model sees, so they are persisted like any other.
     pub fn fill_unanswered_tool_calls(&mut self, text: &str) -> usize {
         let answered: HashSet<&str> = self
             .history
@@ -528,7 +665,11 @@ impl AgentState {
             .map(str::to_owned)
             .collect();
         for id in &missing {
-            self.history.push(ChatMessage::tool_answer(id, text));
+            let message = ChatMessage::tool_answer(id, text);
+            if let Some(log) = self.log.as_mut() {
+                log.append_message(&message);
+            }
+            self.history.push(message);
         }
         missing.len()
     }
@@ -574,12 +715,37 @@ pub fn parse_slash_command(input: &str) -> Option<Slash> {
     if input == "/untaint" {
         return Some(Slash::Untaint);
     }
-    match input.strip_prefix("/compact") {
+    if input == "/continue" {
+        return Some(Slash::Continue);
+    }
+    if input == "/new" {
+        return Some(Slash::New);
+    }
+    if input == "/session" {
+        return Some(Slash::Session);
+    }
+    if input == "/sessions" {
+        return Some(Slash::Sessions);
+    }
+    if input == "/copy" {
+        return Some(Slash::Copy);
+    }
+    match input.strip_prefix("/resume") {
+        Some(rest) if !rest.trim().is_empty() => Some(Slash::Resume(rest.trim().to_owned())),
+        _ => None,
+    }
+    .or_else(|| match input.strip_prefix("/name") {
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => Some(
+            Slash::Name((!rest.trim().is_empty()).then(|| rest.trim().to_owned())),
+        ),
+        _ => None,
+    })
+    .or_else(|| match input.strip_prefix("/compact") {
         Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => Some(
             Slash::Compact((!rest.trim().is_empty()).then(|| rest.trim().to_owned())),
         ),
         _ => None,
-    }
+    })
     .or_else(|| parse_skill_command(input))
 }
 
