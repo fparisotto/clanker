@@ -10,7 +10,6 @@ use std::time::Duration;
 use crate::ssrf;
 use crate::tools::{WebConfig, clip_chars};
 
-use futures_util::StreamExt;
 use reqwest::Url;
 use reqwest::redirect::Policy;
 use serde_json::Value;
@@ -104,7 +103,7 @@ async fn fetch_internal(
         return Err(format!("Fetch of '{url}' failed: HTTP {status}"));
     }
     let content_type = content_type_of(&response);
-    let body = read_capped(response, limits.body_cap, &url).await?;
+    let body = ssrf::read_capped(response, limits.body_cap, &url).await?;
     let text = String::from_utf8_lossy(&body).into_owned();
     let ct = content_type.as_str();
     Ok(match ct {
@@ -150,28 +149,6 @@ fn is_text_like(content_type: &str) -> bool {
         || content_type == "application/json"
         || content_type.ends_with("+json")
         || content_type == "application/xml"
-}
-
-/// Read the body up to `cap` bytes; a larger one is an error, not a
-/// truncation: a half-read document cleans into a half-truth.
-async fn read_capped(
-    response: reqwest::Response,
-    cap: usize,
-    url: &Url,
-) -> Result<Vec<u8>, String> {
-    let mut stream = response.bytes_stream();
-    let mut body = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk
-            .map_err(|err| format!("Fetch of '{url}' failed while reading the body: {err}"))?;
-        if body.len() + chunk.len() > cap {
-            return Err(format!(
-                "Response from '{url}' exceeds the {cap} byte body cap"
-            ));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
 }
 
 /// The cleaning pipeline: Readability drops the chrome, ammonia strips what
@@ -282,7 +259,7 @@ pub async fn crawl4ai_fetch(
                 &format!("Crawl4AI request to '{url}' failed: HTTP {status}"),
             ));
         }
-        let bytes = read_capped(response, limits.body_cap, &url).await?;
+        let bytes = ssrf::read_capped(response, limits.body_cap, &url).await?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
         return parse_envelope(config, target, &text);
     }

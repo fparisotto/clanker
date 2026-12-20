@@ -5,6 +5,11 @@
 //! Domain filters apply twice: `site:`/`-site:` operators folded into the
 //! query, and a post-filter on the result URLs. Results arrive server-ranked;
 //! there is no client-side re-ranking.
+//!
+//! A broken or malicious engine cannot grow the result without bound: the
+//! body is capped while reading, and the answer count, answer length, title
+//! length, URL length, and result count are capped here, so the rendered
+//! output stays bounded.
 
 use std::time::Duration;
 
@@ -21,6 +26,23 @@ pub const DEFAULT_NUM_RESULTS: u64 = 5;
 
 /// The most characters of one snippet, like the grep tool's line cap.
 pub const MAX_SNIPPET_CHARS: usize = 500;
+
+/// The most characters of one answer: an answer is a one-liner like a
+/// snippet.
+pub const MAX_ANSWER_CHARS: usize = 500;
+
+/// The most answers one search keeps: engines send a handful.
+pub const MAX_ANSWER_COUNT: usize = 10;
+
+/// The most characters of one title.
+pub const MAX_TITLE_CHARS: usize = 300;
+
+/// The most characters of one URL: long enough for any real URL.
+pub const MAX_URL_CHARS: usize = 2048;
+
+/// The body cap of one search response: a ranked list of 20 results is a few
+/// kilobytes, so a megabyte is a broken or hostile engine.
+pub const MAX_SEARCH_BODY_BYTES: usize = 1024 * 1024;
 
 /// The wall-clock timeout of one search.
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -77,9 +99,8 @@ pub async fn search(
     if !status.is_success() {
         return Err(format!("SearXNG search failed: HTTP {status}"));
     }
-    let value: Value = response
-        .json()
-        .await
+    let body = ssrf::read_capped(response, MAX_SEARCH_BODY_BYTES, &url).await?;
+    let value: Value = serde_json::from_slice(&body)
         .map_err(|err| format!("SearXNG response is not JSON: {err}"))?;
 
     let answers = value
@@ -89,7 +110,8 @@ pub async fn search(
             answers
                 .iter()
                 .filter_map(Value::as_str)
-                .map(str::to_owned)
+                .take(MAX_ANSWER_COUNT)
+                .map(|answer| clip_chars(answer, MAX_ANSWER_CHARS).to_owned())
                 .collect()
         })
         .unwrap_or_default();
@@ -112,11 +134,13 @@ pub async fn search(
             continue;
         }
         results.push(SearchResult {
-            title: item
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
+            title: clip_chars(
+                item.get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                MAX_TITLE_CHARS,
+            )
+            .to_owned(),
             snippet: clip_chars(
                 item.get("content")
                     .and_then(Value::as_str)
@@ -124,7 +148,9 @@ pub async fn search(
                 MAX_SNIPPET_CHARS,
             )
             .to_owned(),
-            url,
+            // The domain filter ran on the full URL; what the model reads is
+            // capped.
+            url: clip_chars(&url, MAX_URL_CHARS).to_owned(),
         });
     }
     Ok(SearchOutput { answers, results })

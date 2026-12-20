@@ -163,6 +163,89 @@ async fn snippets_are_capped_at_500_chars() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn titles_urls_and_answers_are_capped() -> anyhow::Result<()> {
+    // A broken or hostile engine can send huge fields: title, URL, and
+    // answers are capped at the client, and the answer count too.
+    let long_title = "t".repeat(5000);
+    let long_url = format!("https://example.com/{}", "u".repeat(3000));
+    let answers: Vec<Value> = (0..15).map(|_| json!("a".repeat(2000))).collect();
+    let body = json!({
+        "results": [result(&long_title, &long_url, "snippet")],
+        "answers": answers,
+    });
+    let (url, _requests) = fake_web_server(vec![WebResponse::text(
+        "application/json",
+        &body.to_string(),
+    )])
+    .await?;
+    let output = search(&config(&url), json!({ "query": "q" }))
+        .await
+        .expect("search");
+    let data = output.data.expect("data");
+    let title = data["results"][0]["title"].as_str().expect("string");
+    assert_eq!(title.chars().count(), 300);
+    let url = data["results"][0]["url"].as_str().expect("string");
+    assert_eq!(url.chars().count(), 2048);
+    let answer_lines = output.text.matches("\n- ").count();
+    assert_eq!(answer_lines, 10);
+    for line in output.text.lines().filter(|line| line.starts_with("- ")) {
+        assert!(
+            line.chars().count() <= 502,
+            "{}",
+            &line[..40.min(line.len())]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_oversized_body_is_an_error() -> anyhow::Result<()> {
+    // The body is capped while reading: an oversized response is an error,
+    // not a parse of whatever arrived.
+    let body = "x".repeat(clanker::web_search::MAX_SEARCH_BODY_BYTES + 16);
+    let (url, _requests) =
+        fake_web_server(vec![WebResponse::text("application/json", &body)]).await?;
+    let err = search(&config(&url), json!({ "query": "q" }))
+        .await
+        .expect_err("oversized body");
+    assert!(
+        err.contains("byte body cap"),
+        "{}",
+        &err[..80.min(err.len())]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_rendered_output_is_capped() -> anyhow::Result<()> {
+    // Every field is capped and their sum is capped too: 20 fat results
+    // exceed the total, and the text carries the truncation marker.
+    let fat = result(
+        &"t".repeat(300),
+        &format!("https://example.com/{}", "u".repeat(2000)),
+        &"s".repeat(500),
+    );
+    let results: Vec<Value> = (0..20).map(|_| fat.clone()).collect();
+    let body = json!({ "results": results });
+    let (url, _requests) = fake_web_server(vec![WebResponse::text(
+        "application/json",
+        &body.to_string(),
+    )])
+    .await?;
+    let output = search(&config(&url), json!({ "query": "q", "num_results": 20 }))
+        .await
+        .expect("search");
+    assert!(
+        output
+            .text
+            .contains("search output truncated at 32768 characters"),
+        "len {}",
+        output.text.len()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn recency_filter_passes_through_as_time_range() -> anyhow::Result<()> {
     let body = json!({ "results": [] });
     let (url, requests) = fake_web_server(vec![WebResponse::text(

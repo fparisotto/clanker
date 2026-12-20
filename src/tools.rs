@@ -99,6 +99,10 @@ const BASH_MAX_OUTPUT_LINES: usize = 500;
 const BASH_MAX_OUTPUT_BYTES: usize = 30 * 1024;
 const WEB_FETCH_MAX_BYTES: usize = 50 * 1024;
 
+/// The most characters one `web_search` result's text carries: the client
+/// caps every field, and this bounds their sum.
+const MAX_SEARCH_TEXT_CHARS: usize = 32 * 1024;
+
 /// The error of a `bash` call on a host with no bash program.
 pub const NO_BASH: &str =
     "No bash program: install bash, or make it reachable as /bin/bash or in PATH";
@@ -2875,6 +2879,14 @@ async fn web_search_output(
             ));
         }
     }
+    let text = if text.chars().count() > MAX_SEARCH_TEXT_CHARS {
+        format!(
+            "{}\n[... search output truncated at {MAX_SEARCH_TEXT_CHARS} characters ...]",
+            clip_chars(&text, MAX_SEARCH_TEXT_CHARS)
+        )
+    } else {
+        text
+    };
     Ok(ToolOutput {
         text: wrap_untrusted(
             TOOL_WEB_SEARCH,

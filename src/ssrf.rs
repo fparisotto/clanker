@@ -38,6 +38,7 @@ use std::net::Ipv6Addr;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use http::Uri;
 use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::Url;
@@ -175,6 +176,28 @@ pub async fn get(
         }
         return Ok((response, url));
     }
+}
+
+/// Read the body up to `cap` bytes; a larger one is an error, not a
+/// truncation: a half-read document cleans into a half-truth.
+pub(crate) async fn read_capped(
+    response: reqwest::Response,
+    cap: usize,
+    url: &Url,
+) -> Result<Vec<u8>, String> {
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(|err| format!("Fetch of '{url}' failed while reading the body: {err}"))?;
+        if body.len() + chunk.len() > cap {
+            return Err(format!(
+                "Response from '{url}' exceeds the {cap} byte body cap"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// Pin the client's connections for `host` to the validated addresses. An
