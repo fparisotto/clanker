@@ -12,6 +12,7 @@ use clanker::codemode::CodemodeStore;
 use clanker::codemode::RunLimits;
 use clanker::codemode::run;
 use clanker::mcp::McpRegistry;
+use clanker::tools::APPROVAL_UNAVAILABLE;
 use clanker::tools::ApprovalGate;
 use clanker::tools::Decision;
 use clanker::tools::SchemaMode;
@@ -1065,4 +1066,33 @@ async fn store_over_the_total_cap_raises_value_error() {
     .await
     .expect("the total cap error is catchable");
     assert!(result.contains("total cap: True"), "{result}");
+}
+
+#[tokio::test]
+async fn unattended_nested_bash_is_fatal_even_when_the_script_catches_it() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let marker = root.path().join("marker");
+    let code = format!(
+        "try:\n    await bash('touch {}')\nexcept RuntimeError:\n    print('caught')",
+        marker.display()
+    );
+    let err = handle_tool_call(
+        ToolPolicy::Full,
+        SchemaMode::Standard,
+        root.path(),
+        TOOL_CODEMODE,
+        &json!({ "code": code }).to_string(),
+        &ToolContext {
+            gate: &ApprovalGate::ask_no_terminal(),
+            store: &CodemodeStore::default(),
+            web: &WebConfig::default(),
+            taint: &Taint::default(),
+            mcp: &McpRegistry::default(),
+        },
+    )
+    .await
+    .expect_err("approval unavailable must abort the script");
+    assert_eq!(err, APPROVAL_UNAVAILABLE, "{err}");
+    assert!(!tokio::fs::try_exists(&marker).await?);
+    Ok(())
 }

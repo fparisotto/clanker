@@ -11,6 +11,7 @@
 use crate::agent::escape_xml;
 use crate::llamacpp_client::ChatCompletionTool;
 use crate::mcp::McpRegistry;
+use crate::tools::APPROVAL_UNAVAILABLE;
 use crate::tools::SchemaMode;
 use crate::tools::TOOL_BASH;
 use crate::tools::TOOL_CODEMODE;
@@ -367,6 +368,9 @@ pub async fn run(
                 data: None,
             })
         }
+        Err(err) if err.message() == Some(APPROVAL_UNAVAILABLE) => {
+            Err(APPROVAL_UNAVAILABLE.to_owned())
+        }
         Err(err) => Err(shape_failure(err, &state)),
     }
 }
@@ -624,6 +628,14 @@ async fn drive_function_call(
         dispatch.ctx,
     )
     .await;
+    if result
+        .as_ref()
+        .err()
+        .is_some_and(|err| err.as_str() == APPROVAL_UNAVAILABLE)
+    {
+        let exc = MontyException::new(ExcType::RuntimeError, Some(APPROVAL_UNAVAILABLE.to_owned()));
+        return Err(abort(call.abort(exc.clone(), state.writer()), &exc));
+    }
     answer(call, state, result)
 }
 

@@ -1874,6 +1874,43 @@ async fn test_execute_unattended_ask_gate_fails_the_turn() -> anyhow::Result<()>
 }
 
 #[tokio::test]
+async fn test_execute_nested_unattended_approval_fails_the_turn() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let marker = tempdir.path().join("marker");
+    let code = format!(
+        "try:\n    await bash('touch {}')\nexcept RuntimeError:\n    print('caught')",
+        marker.display()
+    );
+    let args = json!({ "code": code }).to_string();
+    let first = sse(&[tool_call("call_cm", "codemode", &args), tool_calls_done()]);
+    let (url, server) = fake_server(vec![first]).await?;
+
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
+    let (tx, mut rx) = mpsc::channel(100);
+    let err = execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::ask_no_terminal(),
+        &CodemodeStore::default(),
+        &WebConfig::default(),
+    )
+    .await
+    .expect_err("nested approval failure must fail the turn");
+    assert_eq!(err.to_string(), APPROVAL_UNAVAILABLE);
+    assert!(!tokio::fs::try_exists(&marker).await?);
+    while let Ok(output) = rx.try_recv() {
+        assert!(
+            !matches!(output, Output::ToolResult { .. }),
+            "the failed turn must not emit a retryable tool result"
+        );
+    }
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_execute_codemode_preview_shows_full_commands() -> anyhow::Result<()> {
     // A multi-line command in a script: the preview shows it in full, the way
     // the approval question does — no line hidden behind the first.
