@@ -7,7 +7,7 @@ use clanker::mcp::McpRegistry;
 use clanker::tools::{
     APPROVAL_UNAVAILABLE, ApprovalGate, BASH_DEFAULT_TIMEOUT_SECS, BLOCKED, BashArgs, Decision,
     ReadFileArgs, SchemaMode, TOOL_BASH, TOOL_CODEMODE, TOOL_EDIT_FILE, TOOL_GREP, TOOL_LIST_DIR,
-    TOOL_READ_FILE, TOOL_WEB_FETCH, TOOL_WEB_SEARCH, TOOL_WRITE_FILE, Taint, ToolContext,
+    TOOL_READ_FILE, TOOL_WEB_FETCH, TOOL_WEB_SEARCH, TOOL_WRITE_FILE, Tail, Taint, ToolContext,
     ToolOutput, ToolPolicy, WebConfig, WriteFileArgs, as_u64_lenient, check_advertised_schema,
     expected_shape, handle_tool_call, is_executable, keep_tail, parse_args, parse_tool_args,
     resolve_bash, validate_tool_args,
@@ -934,6 +934,25 @@ async fn test_tool_call_bash_truncates_output() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn test_tool_call_bash_caps_a_single_huge_line() -> anyhow::Result<()> {
+    // One line far past the cap: the tail of the line is what remains, and
+    // the output is bounded while the command runs.
+    let args = json!({"command": "head -c 200000 /dev/zero | tr '\\0' 'x'"});
+    let output = call(ToolPolicy::Full, Path::new("/"), TOOL_BASH, args)
+        .await
+        .expect("command succeeds");
+    assert!(
+        output.contains("[Output truncated: showing the end of the last line, 1 lines in total]"),
+        "{output}"
+    );
+    assert!(
+        output.matches('x').count() < 40_000,
+        "the cap must bound the output"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_tool_call_bash_timeout_kills_command() -> anyhow::Result<()> {
     let args = json!({"command": "sleep 5", "timeout": 1});
     let start = Instant::now();
@@ -1519,6 +1538,57 @@ fn test_keep_tail() {
         keep_tail("ééééé", 10, 3),
         "[Output truncated: showing the end of the last line, 1 lines in total]\né"
     );
+}
+
+/// The streaming tail applied to a pipe must reproduce `keep_tail` over the
+/// same text: the caps apply to the stream now, and this is the contract
+/// link between the two. Random texts — oversized lines, multi-byte
+/// characters, missing final newlines — go through the tail in random
+/// chunks, the way a pipe reader meets them.
+#[test]
+fn test_tail_matches_keep_tail() {
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for case in 0..400 {
+        let max_lines = 1 + (next() % 5) as usize;
+        let max_bytes = 1 + (next() % 64) as usize;
+        let mut text = String::new();
+        let lines = next() % 12;
+        for _ in 0..lines {
+            let len = next() % 90;
+            for _ in 0..len {
+                let byte = if next() % 4 == 0 {
+                    'é'
+                } else {
+                    char::from(b'a' + (next() % 26) as u8)
+                };
+                text.push(byte);
+            }
+            text.push('\n');
+        }
+        if case % 3 != 0 && !text.is_empty() {
+            text.pop();
+        }
+        let mut tail = Tail::new(max_lines, max_bytes);
+        let mut rest = text.as_bytes();
+        while !rest.is_empty() {
+            let take = (1 + next() % 40) as usize;
+            let take = take.min(rest.len());
+            tail.push(&rest[..take]);
+            rest = &rest[take..];
+        }
+        tail.finish_stream();
+        assert_eq!(
+            tail.render(),
+            keep_tail(&text, max_lines, max_bytes),
+            "case {case} (lines {max_lines}, bytes {max_bytes}): {text:?}"
+        );
+    }
 }
 
 /// The schema the ReadWrite policy advertises for one tool in the standard mode.

@@ -2,6 +2,7 @@
 //! approval gate of the bash tool, and the dispatch that executes the calls.
 
 use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::ffi::CString;
 use std::ffi::OsString;
@@ -51,6 +52,7 @@ use serde_json::Value;
 use serde_json::json;
 use tokio::fs::File;
 use tokio::io::AsyncBufReadExt;
+use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
 use tokio::io::BufReader;
 use tokio::process::Command;
@@ -1454,6 +1456,158 @@ pub fn keep_tail(text: &str, max_lines: usize, max_bytes: usize) -> String {
     )
 }
 
+/// A rolling tail of a stream: the last `max_lines` lines and the last
+/// `max_bytes` bytes, so a chatty command cannot exhaust memory while it
+/// runs. [`Tail::render`] reproduces [`keep_tail`] over the same text — the
+/// equivalence is tested against random inputs.
+#[doc(hidden)]
+pub struct Tail {
+    kept: VecDeque<Vec<u8>>,
+    bytes: usize,
+    total_lines: u64,
+    /// The current line so far, bounded to its rolling last `max_bytes`.
+    cur: Vec<u8>,
+    /// The rolling tail of the last completed oversized line, which serves
+    /// the last-line branch of `render`.
+    dropped: Vec<u8>,
+    /// Whether the stream ended with a newline: a partial last line does not.
+    trailing: bool,
+    max_lines: usize,
+    max_bytes: usize,
+}
+
+impl Tail {
+    /// A tail capped at `max_lines` lines and `max_bytes` bytes.
+    #[doc(hidden)]
+    pub fn new(max_lines: usize, max_bytes: usize) -> Self {
+        Self {
+            kept: VecDeque::new(),
+            bytes: 0,
+            total_lines: 0,
+            cur: Vec::new(),
+            dropped: Vec::new(),
+            trailing: true,
+            max_lines,
+            max_bytes,
+        }
+    }
+
+    /// Add stream bytes: complete lines are decided now, and a partial line
+    /// is kept only as its rolling tail, so the buffer never exceeds
+    /// `max_bytes`.
+    #[doc(hidden)]
+    pub fn push(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let Some(at) = bytes.iter().position(|&byte| byte == b'\n') else {
+                self.extend_cur(bytes);
+                return;
+            };
+            let (line, rest) = bytes.split_at(at);
+            self.trailing = true;
+            self.total_lines += 1;
+            if self.cur.len() + line.len() < self.max_bytes {
+                let mut complete = std::mem::take(&mut self.cur);
+                complete.extend_from_slice(line);
+                self.push_kept(complete);
+            } else {
+                // The line is longer than the whole budget: keep_tail walks
+                // from the end and breaks here, so every earlier kept line
+                // leaves, and the line's tail is kept for the last-line case.
+                self.kept.clear();
+                self.bytes = 0;
+                self.extend_cur(line);
+                self.dropped = std::mem::take(&mut self.cur);
+            }
+            self.cur.clear();
+            bytes = &rest[1..];
+        }
+    }
+
+    /// The end of the stream: a partial line is a line without its newline.
+    #[doc(hidden)]
+    pub fn finish_stream(&mut self) {
+        if self.cur.is_empty() {
+            return;
+        }
+        self.trailing = false;
+        self.total_lines += 1;
+        // A line of exactly `max_bytes` bytes never fits (the newline would
+        // make it one over), so a full `cur` is the oversized case and its
+        // tail serves the last-line branch of `render`.
+        if self.cur.len() < self.max_bytes {
+            let line = std::mem::take(&mut self.cur);
+            self.push_kept(line);
+        } else {
+            // The last line alone does not fit: keep_tail's kept is empty.
+            self.kept.clear();
+            self.bytes = 0;
+            self.dropped = std::mem::take(&mut self.cur);
+        }
+    }
+
+    /// The capped text, with the markers [`keep_tail`] prints.
+    #[doc(hidden)]
+    pub fn render(&self) -> String {
+        if self.total_lines == 0 {
+            return String::new();
+        }
+        if self.kept.len() as u64 == self.total_lines {
+            let text = self
+                .kept
+                .iter()
+                .map(|line| String::from_utf8_lossy(line))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if self.trailing {
+                return format!("{text}\n");
+            }
+            return text;
+        }
+        if self.kept.is_empty() {
+            // The last line alone does not fit: its tail, like keep_tail.
+            let start = self
+                .dropped
+                .iter()
+                .position(|&byte| byte & 0xC0 != 0x80)
+                .unwrap_or(self.dropped.len());
+            return format!(
+                "[Output truncated: showing the end of the last line, {} lines in total]\n{}",
+                self.total_lines,
+                String::from_utf8_lossy(&self.dropped[start..])
+            );
+        }
+        let lines: Vec<_> = self
+            .kept
+            .iter()
+            .map(|line| String::from_utf8_lossy(line))
+            .collect();
+        format!(
+            "[Output truncated: showing the last {} of {} lines]\n{}",
+            lines.len(),
+            self.total_lines,
+            lines.join("\n")
+        )
+    }
+
+    fn extend_cur(&mut self, bytes: &[u8]) {
+        self.cur.extend_from_slice(bytes);
+        if self.cur.len() > self.max_bytes {
+            let drop = self.cur.len() - self.max_bytes;
+            self.cur.drain(..drop);
+        }
+    }
+
+    fn push_kept(&mut self, line: Vec<u8>) {
+        self.bytes += line.len() + 1;
+        self.kept.push_back(line);
+        while self.bytes > self.max_bytes || self.kept.len() > self.max_lines {
+            if let Some(front) = self.kept.pop_front() {
+                self.bytes -= front.len() + 1;
+            }
+        }
+    }
+}
+
 /// The program the tool runs: `/bin/bash` when it is a runnable file,
 /// otherwise the first runnable `bash` in `PATH`, which is the lookup
 /// `/usr/bin/env bash` performs. `None` when neither exists.
@@ -2071,7 +2225,7 @@ async fn bash_output(args: &BashArgs) -> Result<ToolOutput, String> {
     let Some(bash) = BASH.as_ref() else {
         return Err(NO_BASH.to_owned());
     };
-    let child = Command::new(bash)
+    let mut child = Command::new(bash)
         .arg("-c")
         .arg(command)
         .stdout(Stdio::piped())
@@ -2081,44 +2235,90 @@ async fn bash_output(args: &BashArgs) -> Result<ToolOutput, String> {
         .spawn()
         .map_err(|err| format!("Failed to spawn command, error: {err}"))?;
 
-    let duration = Duration::from_secs(limit.unwrap_or(BASH_DEFAULT_TIMEOUT_SECS));
+    // Drain both pipes while the command runs: the caps apply to the stream,
+    // so a chatty command cannot exhaust memory before they apply.
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "The command's stdout pipe is missing".to_owned())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "The command's stderr pipe is missing".to_owned())?;
+    let stdout_task = tokio::spawn(drain_tail(
+        stdout,
+        BASH_MAX_OUTPUT_LINES,
+        BASH_MAX_OUTPUT_BYTES,
+    ));
+    let stderr_task = tokio::spawn(drain_tail(
+        stderr,
+        BASH_MAX_OUTPUT_LINES,
+        BASH_MAX_OUTPUT_BYTES,
+    ));
 
-    match timeout(duration, child.wait_with_output()).await {
-        Ok(Ok(output)) => {
-            let stdout = keep_tail(
-                &String::from_utf8_lossy(&output.stdout),
-                BASH_MAX_OUTPUT_LINES,
-                BASH_MAX_OUTPUT_BYTES,
-            );
-            let stderr = keep_tail(
-                &String::from_utf8_lossy(&output.stderr),
-                BASH_MAX_OUTPUT_LINES,
-                BASH_MAX_OUTPUT_BYTES,
-            );
-            let exit_code = output.status.code().unwrap_or(-1);
-            let text = if output.status.success() {
-                format!("--- SUCCESS ---\n\nSTDOUT:\n{stdout}\n\nSTDERR:\n{stderr}")
-            } else {
-                format!(
-                    "--- FAILED (Status: {}) ---\n\nSTDOUT:\n{stdout}\n\nSTDERR:\n{stderr}",
-                    output.status
-                )
-            };
-            Ok(ToolOutput {
-                text,
-                data: Some(json!({
-                    "exit_code": exit_code,
-                    "stdout": stdout,
-                    "stderr": stderr,
-                })),
-            })
+    let duration = Duration::from_secs(limit.unwrap_or(BASH_DEFAULT_TIMEOUT_SECS));
+    let status = match timeout(duration, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(err)) => return Err(format!("Failed to wait on child: {err}")),
+        Err(_) => {
+            return Err(format!(
+                "Process took longer than {:?} and was killed.",
+                duration
+            ));
         }
-        Ok(Err(e)) => Err(format!("Failed to wait on child: {}", e)),
-        Err(_) => Err(format!(
-            "Process took longer than {:?} and was killed.",
-            duration
-        )),
+    };
+
+    let stdout = join_tail(stdout_task, "stdout").await?;
+    let stderr = join_tail(stderr_task, "stderr").await?;
+    let exit_code = status.code().unwrap_or(-1);
+    let text = if status.success() {
+        format!("--- SUCCESS ---\n\nSTDOUT:\n{stdout}\n\nSTDERR:\n{stderr}")
+    } else {
+        format!("--- FAILED (Status: {status}) ---\n\nSTDOUT:\n{stdout}\n\nSTDERR:\n{stderr}")
+    };
+    Ok(ToolOutput {
+        text,
+        data: Some(json!({
+            "exit_code": exit_code,
+            "stdout": stdout,
+            "stderr": stderr,
+        })),
+    })
+}
+
+/// The read size of one pipe drain: bounded, so the memory of a streaming
+/// command stays bounded no matter how much it writes.
+const DRAIN_BUFFER: usize = 8 * 1024;
+
+/// Read one pipe into a [`Tail`] until it closes.
+async fn drain_tail<R>(mut reader: R, max_lines: usize, max_bytes: usize) -> std::io::Result<Tail>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut tail = Tail::new(max_lines, max_bytes);
+    let mut buffer = vec![0u8; DRAIN_BUFFER];
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        tail.push(&buffer[..read]);
     }
+    tail.finish_stream();
+    Ok(tail)
+}
+
+/// Join one drain task: the pipes close when the command exits, so a task
+/// that is still running when the child is done has finished or failed.
+async fn join_tail(
+    task: tokio::task::JoinHandle<std::io::Result<Tail>>,
+    name: &str,
+) -> Result<String, String> {
+    let tail = task
+        .await
+        .map_err(|err| format!("Failed to read the command's {name}: {err}"))?
+        .map_err(|err| format!("Failed to read the command's {name}: {err}"))?;
+    Ok(tail.render())
 }
 
 /// The structured result of `write_file`: the path and the byte count the
