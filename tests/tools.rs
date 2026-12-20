@@ -5,12 +5,12 @@ use clanker::codemode::CodemodeStore;
 use clanker::llamacpp_client::{ChatCompletionTool, FunctionTool};
 use clanker::mcp::McpRegistry;
 use clanker::tools::{
-    ApprovalGate, BASH_DEFAULT_TIMEOUT_SECS, BLOCKED, BashArgs, Decision, ReadFileArgs, SchemaMode,
-    TOOL_BASH, TOOL_CODEMODE, TOOL_EDIT_FILE, TOOL_GREP, TOOL_LIST_DIR, TOOL_READ_FILE,
-    TOOL_WEB_FETCH, TOOL_WEB_SEARCH, TOOL_WRITE_FILE, Taint, ToolContext, ToolOutput, ToolPolicy,
-    WebConfig, WriteFileArgs, as_u64_lenient, check_advertised_schema, expected_shape,
-    handle_tool_call, is_executable, keep_tail, parse_args, parse_tool_args, resolve_bash,
-    validate_tool_args,
+    APPROVAL_UNAVAILABLE, ApprovalGate, BASH_DEFAULT_TIMEOUT_SECS, BLOCKED, BashArgs, Decision,
+    ReadFileArgs, SchemaMode, TOOL_BASH, TOOL_CODEMODE, TOOL_EDIT_FILE, TOOL_GREP, TOOL_LIST_DIR,
+    TOOL_READ_FILE, TOOL_WEB_FETCH, TOOL_WEB_SEARCH, TOOL_WRITE_FILE, Taint, ToolContext,
+    ToolOutput, ToolPolicy, WebConfig, WriteFileArgs, as_u64_lenient, check_advertised_schema,
+    expected_shape, handle_tool_call, is_executable, keep_tail, parse_args, parse_tool_args,
+    resolve_bash, validate_tool_args,
 };
 use common::gate_answering;
 use pretty_assertions::assert_eq;
@@ -2147,6 +2147,38 @@ async fn test_ask_gate_block_does_not_run_the_command() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn test_unattended_ask_gate_marks_the_command_unapproved() -> anyhow::Result<()> {
+    // The one-shot `prompt` turn in ask mode: the gate has no channel, so the
+    // dispatch returns the approval error the agent loop treats as a turn
+    // failure, not the retryable BLOCKED result.
+    let root = tempfile::tempdir()?;
+    let marker = root.path().join("marker");
+    let args = json!({"command": format!("touch {}", marker.display())});
+    let err = handle_tool_call(
+        ToolPolicy::Full,
+        SchemaMode::Standard,
+        root.path(),
+        TOOL_BASH,
+        &args.to_string(),
+        &ToolContext {
+            gate: &ApprovalGate::ask_no_terminal(),
+            store: &CodemodeStore::default(),
+            web: &WebConfig::default(),
+            taint: &Taint::default(),
+            mcp: &McpRegistry::default(),
+        },
+    )
+    .await
+    .expect_err("unapproved");
+    assert_eq!(err, APPROVAL_UNAVAILABLE, "{err}");
+    assert!(
+        !tokio::fs::try_exists(&marker).await?,
+        "an unapproved command never runs"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_a_rejected_bash_call_never_asks_the_user() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let (gate, asked) = gate_answering(vec![Decision::Allow]);
@@ -2347,6 +2379,21 @@ async fn the_no_terminal_gate_never_asks_even_tainted() {
     // The no-UI yolo path: no channel, nobody is asked, taint included.
     let gate = ApprovalGate::yolo();
     assert_eq!(gate.check("ls", &tainted()).await, Decision::Allow);
+}
+
+#[tokio::test]
+async fn the_no_terminal_ask_gate_blocks_every_command() {
+    // The one-shot `prompt` path in ask mode: no channel, nobody can answer,
+    // so every command — tainted or not — comes back Block, and the gate
+    // reports itself as the unattended one the agent loop treats as fatal.
+    let gate = ApprovalGate::ask_no_terminal();
+    assert!(gate.unattended_ask());
+    assert_eq!(gate.check("ls", &Taint::default()).await, Decision::Block);
+    assert_eq!(
+        gate.check("rm -rf /tmp/x", &tainted()).await,
+        Decision::Block
+    );
+    assert!(!ApprovalGate::yolo().unattended_ask());
 }
 
 #[tokio::test]

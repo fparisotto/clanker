@@ -310,6 +310,12 @@ pub const BLOCKED: &str = "Command blocked by the user. The command did not run.
 pub const INTERRUPTED: &str = "Interrupted by the user. This call did not run. \
     Do not retry it, report the interruption to the user and ask what to do.";
 
+/// The error a `bash` call returns when approval is required but nobody can
+/// answer: the one-shot `prompt` turn in ask mode. The agent loop turns it
+/// into a turn failure instead of a tool result the model could retry.
+pub const APPROVAL_UNAVAILABLE: &str = "bash approval is required, and this one-shot run has no \
+    terminal to ask in. Run 'clanker chat', pass --profile read-only, or pass --yolo.";
+
 /// The tools one profile can gate: the write trio and the web pair.
 const GATED_TOOLS: &[&str] = &[
     TOOL_WRITE_FILE,
@@ -445,13 +451,35 @@ impl ApprovalGate {
         Self::default()
     }
 
+    /// An ask-mode gate with no terminal: every command that would ask comes
+    /// back `Block`, because nobody can answer. The one-shot `prompt` turn
+    /// uses it; the agent loop turns the block into a turn failure.
+    pub fn ask_no_terminal() -> Self {
+        Self::new(None, ApprovalMode::Ask, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// True when the gate is an ask-mode gate with no channel: every command
+    /// it would ask about is blocked, and the caller must treat the block as
+    /// a turn failure rather than a tool result.
+    pub fn unattended_ask(&self) -> bool {
+        self.events.is_none() && self.mode == ApprovalMode::Ask
+    }
+
     /// Ask the user about `command` and wait for the answer. A tainted session
     /// asks regardless of the mode, a tainted `AllowSession` downgrades to
     /// `Allow`, and an `AllowUntaint` answer clears the taint flag. A request
     /// nobody answers answers `Block`.
     pub async fn check(&self, command: &str, taint: &Taint) -> Decision {
         let Some(events) = &self.events else {
-            return Decision::Allow;
+            // No channel: nobody can answer. The ask-mode gate blocks — the
+            // one-shot turn fails instead of running a command the user never
+            // approved; the yolo gate runs everything, taint included, by the
+            // user's explicit choice.
+            return if self.mode == ApprovalMode::Ask {
+                Decision::Block
+            } else {
+                Decision::Allow
+            };
         };
         let tainted = taint.tainted();
         if !tainted && (self.mode == ApprovalMode::Yolo || self.session.load(Ordering::Relaxed)) {
@@ -559,6 +587,9 @@ pub async fn handle_tool_call(
         TOOL_BASH => {
             let args: BashArgs = parse_args(name, args)?;
             if ctx.gate.check(&args.command, ctx.taint).await == Decision::Block {
+                if ctx.gate.unattended_ask() {
+                    return Err(APPROVAL_UNAVAILABLE.to_owned());
+                }
                 return Err(BLOCKED.to_owned());
             }
             bash_output(&args).await

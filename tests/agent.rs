@@ -17,7 +17,8 @@ use clanker::llamacpp_client::{
 use clanker::mcp::McpRegistry;
 use clanker::skills::{Skill, SkillRegistry, SkillScope};
 use clanker::tools::{
-    ApprovalGate, ApprovalMode, BLOCKED, Decision, INTERRUPTED, SchemaMode, ToolPolicy, WebConfig,
+    APPROVAL_UNAVAILABLE, ApprovalGate, ApprovalMode, BLOCKED, Decision, INTERRUPTED, SchemaMode,
+    ToolPolicy, WebConfig,
 };
 use common::gate_answering;
 use common::{fake_server, fake_server_with_responses, fake_status_server, summary_body, usage};
@@ -1718,6 +1719,47 @@ async fn test_execute_yolo_gate_runs_the_bash_command() -> anyhow::Result<()> {
     let (success, _) = ran.expect("tool result");
     assert!(success);
     assert!(tokio::fs::try_exists(&marker).await?, "the command ran");
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_execute_unattended_ask_gate_fails_the_turn() -> anyhow::Result<()> {
+    // The one-shot `prompt` turn in ask mode: no terminal, nobody can answer.
+    // The turn fails with the approval error — the process exits 1 — and the
+    // command never runs; the model gets no retryable tool result.
+    let tempdir = tempfile::tempdir()?;
+    let marker = tempdir.path().join("marker");
+    let args = json!({"command": format!("touch {}", marker.display())}).to_string();
+    let first = sse(&[tool_call("call_bash", "bash", &args), tool_calls_done()]);
+    let (url, server) = fake_server(vec![first]).await?;
+
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_state(tempdir.path(), ToolPolicy::Full);
+    let (tx, mut rx) = mpsc::channel(100);
+    let err = execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::ask_no_terminal(),
+        &CodemodeStore::default(),
+        &WebConfig::default(),
+    )
+    .await
+    .expect_err("the turn fails");
+    assert_eq!(err.to_string(), APPROVAL_UNAVAILABLE);
+
+    let mut results = 0;
+    while let Ok(output) = rx.try_recv() {
+        if matches!(output, Output::ToolResult { .. }) {
+            results += 1;
+        }
+    }
+    assert_eq!(results, 0, "no tool result: the turn failed instead");
+    assert!(
+        !tokio::fs::try_exists(&marker).await?,
+        "an unapproved command never runs"
+    );
     server.await??;
     Ok(())
 }

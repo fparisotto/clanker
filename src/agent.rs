@@ -21,8 +21,8 @@ use crate::mcp::{self, McpRegistry};
 use crate::session::{self, SessionLog};
 use crate::skills::{Skill, SkillRegistry, load, skill_roots};
 use crate::tools::{
-    ApprovalGate, ApprovalMode, Decision, SchemaMode, TOOL_CODEMODE, TOOL_WEB_SEARCH,
-    TOOL_WRITE_FILE, Taint, ToolContext, ToolPolicy, WebConfig, handle_tool_call,
+    APPROVAL_UNAVAILABLE, ApprovalGate, ApprovalMode, Decision, SchemaMode, TOOL_CODEMODE,
+    TOOL_WEB_SEARCH, TOOL_WRITE_FILE, Taint, ToolContext, ToolPolicy, WebConfig, handle_tool_call,
 };
 
 use anyhow::Context;
@@ -1028,6 +1028,10 @@ pub async fn execute(
             .await
             {
                 Ok(output) => (true, output.text),
+                // Approval nobody can give fails the turn: a one-shot run must
+                // not hand the model a retryable error and let it work around
+                // the missing answer.
+                Err(err) if err == APPROVAL_UNAVAILABLE => anyhow::bail!("{err}"),
                 Err(err) => (false, err),
             };
             debug!("Tool call result, name: {name}, success: {success}, output: {content}");

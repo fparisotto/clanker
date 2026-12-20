@@ -831,15 +831,14 @@ async fn run_turn(
     let (tx, rx) = mpsc::channel(100);
     // The gate of a turn with a terminal always carries the event channel: a
     // tainted session asks even under yolo, and the question needs somewhere
-    // to go. The gate without one is the no-terminal yolo path, which never
-    // asks, taint included.
-    let gate = if turn.interactive {
-        match turn.approval {
-            ApprovalMode::Yolo => ApprovalGate::yolo_asking(tx.clone(), turn.session.clone()),
-            ApprovalMode::Ask => ApprovalGate::ask(tx.clone(), turn.session.clone()),
-        }
-    } else {
-        ApprovalGate::yolo()
+    // to go. The gate without one is the no-terminal path: yolo runs
+    // everything without asking, taint included; ask blocks, and the agent
+    // loop fails the turn on the block.
+    let gate = match (turn.interactive, turn.approval) {
+        (true, ApprovalMode::Yolo) => ApprovalGate::yolo_asking(tx.clone(), turn.session.clone()),
+        (true, ApprovalMode::Ask) => ApprovalGate::ask(tx.clone(), turn.session.clone()),
+        (false, ApprovalMode::Yolo) => ApprovalGate::yolo(),
+        (false, ApprovalMode::Ask) => ApprovalGate::ask_no_terminal(),
     };
     let interrupt = Interrupt::new();
     let watcher = tokio::spawn(watch_ctrl_c(interrupt.clone()));
