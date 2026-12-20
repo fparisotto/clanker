@@ -4,6 +4,7 @@
 //! commands, the session operations the loop intercepts before the model.
 
 use std::collections::{BTreeMap, HashSet};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -34,6 +35,8 @@ use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio_stream::StreamExt;
 use tracing::debug;
+use uuid::Uuid;
+
 /// The first line of the system prompt.
 const PROMPT_INTRO: &str =
     "You are an expert coding assistant operating inside 'clanker', a coding agent harness.";
@@ -261,6 +264,9 @@ pub struct AgentState {
     /// open or list files need it.
     session_root: Option<PathBuf>,
 
+    #[serde(skip)]
+    scratch_dir: Option<PathBuf>,
+
     /// The append-only log, `None` under `--no-session`. Holds a file handle, so
     /// it is neither `Serialize` for `/dump` nor `Clone`.
     #[serde(skip)]
@@ -383,6 +389,7 @@ impl AgentState {
             taint: Taint::default(),
             taint_written: false,
             session_root: None,
+            scratch_dir: None,
             log: None,
             mcp,
         }
@@ -422,9 +429,24 @@ impl AgentState {
         );
         let skills = load(&roots).await?;
         let mcp = Arc::new(mcp::connect(configuration.mcp_path.as_deref()).await?);
-        let system_prompt =
-            build_system_prompt(&root_dir, &context_files, policy, approval, &skills.skills)
-                .await?;
+        let scratch_dir = if policy.allows(TOOL_WRITE_FILE) {
+            let (id, resumed) = match session.as_ref() {
+                Some(opened) => (opened.log.id(), opened.restored.is_some()),
+                None => (Uuid::now_v7(), false),
+            };
+            Some(prepare_scratch_dir(id, resumed)?)
+        } else {
+            None
+        };
+        let system_prompt = build_system_prompt(
+            &root_dir,
+            &context_files,
+            policy,
+            approval,
+            &skills.skills,
+            scratch_dir.as_deref(),
+        )
+        .await?;
         let system_prompt = match mcp.prompt_section(policy) {
             Some(section) => format!("{system_prompt}\n\n{section}"),
             None => system_prompt,
@@ -443,6 +465,7 @@ impl AgentState {
             skills,
             mcp,
         );
+        state.scratch_dir = scratch_dir;
         // Only a session that writes has a directory to open, list and copy in:
         // `--no-session` must leave every session command with nothing to name,
         // and `/continue` under it must not start writing.
@@ -800,13 +823,15 @@ pub fn parse_slash_command(input: &str) -> Option<Slash> {
 }
 
 /// Build the system prompt: role, tool list, guidelines, project context
-/// files, the skills block and the working directory.
+/// files, the skills block, the working directory and the optional scratch
+/// directory used in write guidance.
 pub async fn build_system_prompt(
     cwd: &Path,
     context_files: &[PathBuf],
     policy: ToolPolicy,
     approval: ApprovalMode,
     skills: &[Skill],
+    scratch_dir: Option<&Path>,
 ) -> anyhow::Result<String> {
     let mut tools = String::new();
     for tool in policy.schemas(SchemaMode::Standard).iter() {
@@ -840,6 +865,13 @@ pub async fn build_system_prompt(
     }
     if policy.allows(TOOL_WRITE_FILE) {
         guidelines.push(WRITE_GUIDELINES.to_owned());
+        let scratch = scratch_dir
+            .map(|path| format!(" or the session scratch directory '{}'", path.display()))
+            .unwrap_or_default();
+        guidelines.push(format!(
+            "`write_file` and `edit_file` paths are restricted to the project directory '{}'{scratch}.",
+            cwd.display()
+        ));
         if approval == ApprovalMode::Ask {
             guidelines.push(BASH_ASK_NOTE.to_owned());
         }
@@ -1070,9 +1102,13 @@ pub async fn execute(
         if response.tool_calls.is_empty() {
             return Ok(());
         }
-        let (taint, mcp) = {
+        let (taint, mcp, scratch_dir) = {
             let state = state.lock().await;
-            (state.taint().clone(), state.mcp())
+            (
+                state.taint().clone(),
+                state.mcp(),
+                state.scratch_dir.clone(),
+            )
         };
         let ctx = ToolContext {
             gate: &gate,
@@ -1080,6 +1116,7 @@ pub async fn execute(
             web,
             taint: &taint,
             mcp: &mcp,
+            scratch_dir: scratch_dir.as_deref(),
         };
         for (id, name, raw_args) in &response.tool_calls {
             debug!("Tool call request, name: {name}, args: {raw_args}");
@@ -1361,4 +1398,53 @@ async fn inner_execute(
         finish_reason,
         usage,
     })
+}
+
+fn prepare_scratch_dir(id: Uuid, resumed: bool) -> anyhow::Result<PathBuf> {
+    let temp_dir = std::env::temp_dir();
+    let temp_root = std::fs::canonicalize(&temp_dir)
+        .with_context(|| format!("Cannot resolve temp dir '{}'", temp_dir.display()))?;
+    let path = temp_root.join(format!("clanker-{id}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && resumed => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::bail!("Scratch directory '{}' already exists", path.display());
+        }
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("Cannot create scratch directory '{}'", path.display()));
+        }
+    }
+    validate_scratch_dir(&path)?;
+    Ok(path)
+}
+
+fn validate_scratch_dir(path: &Path) -> anyhow::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("Cannot inspect scratch directory '{}'", path.display()))?;
+    anyhow::ensure!(
+        metadata.file_type().is_dir() && !metadata.file_type().is_symlink(),
+        "Scratch directory '{}' is not a real directory",
+        path.display()
+    );
+    // Safety: `geteuid` takes no arguments and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    anyhow::ensure!(
+        metadata.uid() == uid,
+        "Scratch directory '{}' is not owned by the current user",
+        path.display()
+    );
+    let mode = metadata.permissions().mode();
+    anyhow::ensure!(
+        mode & 0o077 == 0,
+        "Scratch directory '{}' is accessible by group or other users",
+        path.display()
+    );
+    anyhow::ensure!(
+        mode & 0o700 == 0o700,
+        "Scratch directory '{}' is not owner-writable",
+        path.display()
+    );
+    Ok(())
 }

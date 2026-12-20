@@ -396,8 +396,8 @@ pub struct WebConfig {
 }
 
 /// The session plumbing every tool dispatch carries: the approval gate, the
-/// codemode store, the web config, the session's taint flag and the MCP
-/// registry.
+/// codemode store, the web config, the session's taint flag, the MCP registry
+/// and the optional scratch directory.
 #[derive(Debug)]
 pub struct ToolContext<'a> {
     pub gate: &'a ApprovalGate,
@@ -405,6 +405,9 @@ pub struct ToolContext<'a> {
     pub web: &'a WebConfig,
     pub taint: &'a Taint,
     pub mcp: &'a McpRegistry,
+    /// Additional write root for this session. `None` restricts writes to the
+    /// project directory passed to `handle_tool_call`.
+    pub scratch_dir: Option<&'a Path>,
 }
 
 impl ApprovalMode {
@@ -593,13 +596,13 @@ pub async fn handle_tool_call(
         TOOL_GREP => grep_output(&parse_args(name, args)?).await,
         TOOL_WRITE_FILE => {
             let args: WriteFileArgs = parse_args(name, args)?;
-            write_file_output(root_dir, args).await
+            write_file_output(root_dir, ctx.scratch_dir, args).await
         }
         TOOL_LIST_DIR => list_dir_output(&parse_args(name, args)?).await,
         TOOL_READ_FILE => read_file_output(&parse_args(name, args)?).await,
         TOOL_EDIT_FILE => {
             let args: EditFileArgs = parse_args(name, args)?;
-            edit_file_output(root_dir, args).await
+            edit_file_output(root_dir, ctx.scratch_dir, args).await
         }
         TOOL_CODEMODE => {
             let args: CodemodeArgs = parse_args(name, args)?;
@@ -1954,8 +1957,8 @@ fn web_fetch_tool(mode: SchemaMode) -> FunctionTool {
 // ---------------------------------------------------------------------------
 // The write boundary of `write_file` and `edit_file`
 //
-// The target is resolved as an `openat` chain from the session root: every
-// component is opened `O_NOFOLLOW`, so a symlink — dangling or not, final
+// The target is resolved as an `openat` chain from an allowed write root:
+// every component is opened `O_NOFOLLOW`, so a symlink — dangling or not, final
 // component or parent — is refused by the kernel, and `.`/`..` are resolved
 // lexically before anything is created, so a refused path leaves nothing
 // behind. The writes happen on the pinned fds, so nothing can swap the path
@@ -2035,7 +2038,7 @@ fn fstatat(dirfd: libc::c_int, name: &CStr, flags: libc::c_int) -> std::io::Resu
     Ok(stat)
 }
 
-/// One resolved write target under the session root: the pinned parent
+/// One resolved write target under an allowed write root: the pinned parent
 /// directory and the final component. The fd belongs to the value; `Drop`
 /// closes it.
 struct RootTarget {
@@ -2054,13 +2057,28 @@ impl Drop for RootTarget {
 }
 
 impl RootTarget {
-    /// Resolve `path` under `root` for reading and writing: the canonical
-    /// root fd, descended component by component with `mkdirat` for missing
-    /// parents, and the final component kept as a name.
-    fn resolve(root: &Path, path: &Path) -> Result<Self, String> {
+    /// Resolve `path` under the project or optional scratch root for reading
+    /// and writing: the selected canonical root fd, descended component by
+    /// component with `mkdirat` for missing parents, and the final component
+    /// kept as a name.
+    fn resolve(root: &Path, scratch_dir: Option<&Path>, path: &Path) -> Result<Self, String> {
         let canonical_root = std::fs::canonicalize(root)
             .map_err(|err| format!("Cannot resolve root dir '{}': {err}", root.display()))?;
-        let names = lexical_names(&canonical_root, path)?;
+        let normalized = path.is_absolute().then(|| normalize_absolute(path));
+        let scratch_needed = normalized
+            .as_ref()
+            .is_some_and(|path| !path.starts_with(&canonical_root));
+        let canonical_scratch = if scratch_needed {
+            scratch_dir.map(canonicalize_scratch_root).transpose()?
+        } else {
+            None
+        };
+        let selected = select_write_root(&canonical_root, canonical_scratch.as_deref(), path)?;
+        Self::resolve_from(&selected, path)
+    }
+
+    fn resolve_from(canonical_root: &Path, path: &Path) -> Result<Self, String> {
+        let names = lexical_names(canonical_root, path)?;
         let parents = &names[..names.len() - 1];
         let name = &names[names.len() - 1];
         let root_c = CString::new(canonical_root.as_os_str().as_bytes())
@@ -2236,6 +2254,67 @@ fn symlink_error(path: &Path, name: &CStr) -> String {
     )
 }
 
+fn canonicalize_scratch_root(root: &Path) -> Result<PathBuf, String> {
+    let metadata = std::fs::symlink_metadata(root)
+        .map_err(|err| format!("Cannot inspect scratch dir '{}': {err}", root.display()))?;
+    if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
+        return Err(format!(
+            "Scratch dir '{}' is not a real directory",
+            root.display()
+        ));
+    }
+    std::fs::canonicalize(root)
+        .map_err(|err| format!("Cannot resolve scratch dir '{}': {err}", root.display()))
+}
+
+fn select_write_root(
+    root: &Path,
+    scratch_dir: Option<&Path>,
+    path: &Path,
+) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Ok(root.to_path_buf());
+    }
+    let normalized = normalize_absolute(path);
+    if normalized.starts_with(root) {
+        return Ok(root.to_path_buf());
+    }
+    if let Some(scratch_dir) = scratch_dir
+        && normalized.starts_with(scratch_dir)
+    {
+        return Ok(scratch_dir.to_path_buf());
+    }
+    let message = match scratch_dir {
+        Some(scratch_dir) => format!(
+            "Path '{}' is not a child of root dir '{}' or scratch dir '{}', only sub paths are allowed",
+            path.display(),
+            root.display(),
+            scratch_dir.display()
+        ),
+        None => format!(
+            "Path '{}' is not a child of root dir '{}', only sub paths are allowed",
+            path.display(),
+            root.display()
+        ),
+    };
+    Err(message)
+}
+
+fn normalize_absolute(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(name) => normalized.push(name),
+            Component::Prefix(_) => {}
+        }
+    }
+    normalized
+}
+
 /// The component names of `path` under `canonical_root`, with `.` dropped
 /// and `..` resolved lexically: an absolute target must sit under the root,
 /// a relative target must not pop above it. Nothing touches the filesystem,
@@ -2250,15 +2329,7 @@ fn lexical_names(canonical_root: &Path, path: &Path) -> Result<Vec<CString>, Str
     };
     let mut stack: Vec<OsString> = Vec::new();
     if path.is_absolute() {
-        for component in path.components() {
-            match component {
-                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
-                Component::ParentDir => {
-                    stack.pop();
-                }
-                Component::Normal(name) => stack.push(name.to_owned()),
-            }
-        }
+        let normalized = normalize_absolute(path);
         let root_names: Vec<OsString> = canonical_root
             .components()
             .filter_map(|component| match component {
@@ -2266,10 +2337,17 @@ fn lexical_names(canonical_root: &Path, path: &Path) -> Result<Vec<CString>, Str
                 _ => None,
             })
             .collect();
-        if !stack.starts_with(&root_names) {
+        let names: Vec<OsString> = normalized
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => Some(name.to_owned()),
+                _ => None,
+            })
+            .collect();
+        if !names.starts_with(&root_names) {
             return Err(outside());
         }
-        stack.drain(..root_names.len());
+        stack = names[root_names.len()..].to_vec();
     } else {
         for component in path.components() {
             match component {
@@ -2509,13 +2587,18 @@ where
 
 /// The structured result of `write_file`: the path and the byte count the
 /// text reports.
-async fn write_file_output(root_dir: &Path, args: WriteFileArgs) -> Result<ToolOutput, String> {
+async fn write_file_output(
+    root_dir: &Path,
+    scratch_dir: Option<&Path>,
+    args: WriteFileArgs,
+) -> Result<ToolOutput, String> {
     let root_dir = root_dir.to_owned();
+    let scratch_dir = scratch_dir.map(Path::to_path_buf);
     let path_str = args.path;
     let content = args.content;
     tokio::task::spawn_blocking(move || {
         let path = Path::new(&path_str);
-        let target = RootTarget::resolve(&root_dir, path)?;
+        let target = RootTarget::resolve(&root_dir, scratch_dir.as_deref(), path)?;
         target.write_atomic(path, &content)?;
         Ok(ToolOutput {
             text: format!("Successfully wrote {} bytes to {path_str}", content.len()),
@@ -2948,14 +3031,23 @@ fn grep_blocking(root: &str, glob: &str, regex: &str) -> Result<ToolOutput, Stri
 
 /// The structured result of `edit_file`: the path and the block count the
 /// text reports. All-or-nothing: any failed precondition returns `Err`.
-async fn edit_file_output(root_dir: &Path, args: EditFileArgs) -> Result<ToolOutput, String> {
+async fn edit_file_output(
+    root_dir: &Path,
+    scratch_dir: Option<&Path>,
+    args: EditFileArgs,
+) -> Result<ToolOutput, String> {
     let root_dir = root_dir.to_owned();
-    tokio::task::spawn_blocking(move || edit_file_sync(&root_dir, &args))
+    let scratch_dir = scratch_dir.map(Path::to_path_buf);
+    tokio::task::spawn_blocking(move || edit_file_sync(&root_dir, scratch_dir.as_deref(), &args))
         .await
         .map_err(|err| format!("The edit task failed: {err}"))?
 }
 
-fn edit_file_sync(root_dir: &Path, args: &EditFileArgs) -> Result<ToolOutput, String> {
+fn edit_file_sync(
+    root_dir: &Path,
+    scratch_dir: Option<&Path>,
+    args: &EditFileArgs,
+) -> Result<ToolOutput, String> {
     let path = Path::new(&args.path);
 
     let edits = &args.edits;
@@ -2963,7 +3055,7 @@ fn edit_file_sync(root_dir: &Path, args: &EditFileArgs) -> Result<ToolOutput, St
         return Err("Missing or invalid 'edits' argument (must be a non-empty array)".to_owned());
     }
 
-    let target = RootTarget::resolve(root_dir, path)?;
+    let target = RootTarget::resolve(root_dir, scratch_dir, path)?;
     let old_content = target.read(path)?;
 
     let mut spans: Vec<(usize, usize, usize, Edit)> = Vec::with_capacity(edits.len());

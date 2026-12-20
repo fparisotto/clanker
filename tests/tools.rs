@@ -54,6 +54,7 @@ async fn call(policy: ToolPolicy, root: &Path, name: &str, args: Value) -> ToolC
                 web: &WebConfig::default(),
                 taint: &Taint::default(),
                 mcp: &McpRegistry::default(),
+                scratch_dir: None,
             },
         )
         .await,
@@ -80,6 +81,7 @@ async fn call_in(
                 web: &WebConfig::default(),
                 taint: &Taint::default(),
                 mcp: &McpRegistry::default(),
+                scratch_dir: None,
             },
         )
         .await,
@@ -110,6 +112,7 @@ async fn data_of(
             web: &WebConfig::default(),
             taint: &Taint::default(),
             mcp: &McpRegistry::default(),
+            scratch_dir: None,
         },
     )
     .await?
@@ -915,6 +918,7 @@ async fn test_tool_call_bash_failure_output() -> anyhow::Result<()> {
             web: &WebConfig::default(),
             taint: &Taint::default(),
             mcp: &McpRegistry::default(),
+            scratch_dir: None,
         },
     )
     .await
@@ -1491,6 +1495,7 @@ async fn test_read_only_dispatch_refuses_write_tools() -> anyhow::Result<()> {
                 web: &WebConfig::default(),
                 taint: &Taint::default(),
                 mcp: &McpRegistry::default(),
+                scratch_dir: None,
             },
         )
         .await
@@ -1544,6 +1549,7 @@ async fn test_handle_tool_call_rejects_invalid_args() -> anyhow::Result<()> {
                 web: &WebConfig::default(),
                 taint: &Taint::default(),
                 mcp: &McpRegistry::default(),
+                scratch_dir: None,
             },
         )
         .await
@@ -1569,6 +1575,7 @@ async fn test_handle_tool_call_rejects_unknown_tool() -> anyhow::Result<()> {
             web: &WebConfig::default(),
             taint: &Taint::default(),
             mcp: &McpRegistry::default(),
+            scratch_dir: None,
         },
     )
     .await
@@ -1592,6 +1599,7 @@ async fn test_handle_tool_call_rejects_unknown_tool() -> anyhow::Result<()> {
             web: &WebConfig::default(),
             taint: &Taint::default(),
             mcp: &McpRegistry::default(),
+            scratch_dir: None,
         },
     )
     .await
@@ -2440,6 +2448,7 @@ async fn test_ask_gate_allow_runs_the_command() -> anyhow::Result<()> {
             web: &WebConfig::default(),
             taint: &Taint::default(),
             mcp: &McpRegistry::default(),
+            scratch_dir: None,
         },
     )
     .await
@@ -2465,6 +2474,7 @@ async fn test_ask_gate_block_does_not_run_the_command() -> anyhow::Result<()> {
             web: &WebConfig::default(),
             taint: &Taint::default(),
             mcp: &McpRegistry::default(),
+            scratch_dir: None,
         },
     )
     .await
@@ -2497,6 +2507,7 @@ async fn test_unattended_ask_gate_marks_the_command_unapproved() -> anyhow::Resu
             web: &WebConfig::default(),
             taint: &Taint::default(),
             mcp: &McpRegistry::default(),
+            scratch_dir: None,
         },
     )
     .await
@@ -2527,6 +2538,7 @@ async fn test_a_rejected_bash_call_never_asks_the_user() -> anyhow::Result<()> {
             web: &WebConfig::default(),
             taint: &Taint::default(),
             mcp: &McpRegistry::default(),
+            scratch_dir: None,
         },
     )
     .await
@@ -2557,6 +2569,7 @@ async fn test_read_only_refuses_bash_without_asking_the_user() -> anyhow::Result
             web: &WebConfig::default(),
             taint: &Taint::default(),
             mcp: &McpRegistry::default(),
+            scratch_dir: None,
         },
     )
     .await

@@ -54,6 +54,7 @@ async fn codemode(
             web: &WebConfig::default(),
             taint: &Taint::default(),
             mcp: &McpRegistry::default(),
+            scratch_dir: None,
         },
     )
     .await
@@ -453,6 +454,7 @@ async fn nested_bash_blocked_by_the_gate_is_a_catchable_error() {
             web: &WebConfig::default(),
             taint: &Taint::default(),
             mcp: &McpRegistry::default(),
+            scratch_dir: None,
         },
     )
     .await
@@ -631,6 +633,7 @@ async fn infinite_loop_hits_the_feed_duration_limit() {
             web: &WebConfig::default(),
             taint: &Taint::default(),
             mcp: &McpRegistry::default(),
+            scratch_dir: None,
         },
         &limits,
     )
@@ -1123,6 +1126,7 @@ async fn unattended_nested_bash_is_fatal_even_when_the_script_catches_it() -> an
             web: &WebConfig::default(),
             taint: &Taint::default(),
             mcp: &McpRegistry::default(),
+            scratch_dir: None,
         },
     )
     .await

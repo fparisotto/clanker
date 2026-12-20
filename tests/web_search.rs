@@ -45,6 +45,7 @@ async fn search(config: &WebConfig, args: Value) -> Result<clanker::tools::ToolO
             web: config,
             taint: &Taint::default(),
             mcp: &McpRegistry::default(),
+            scratch_dir: None,
         },
     )
     .await
@@ -445,6 +446,7 @@ async fn a_successful_search_sets_the_taint_flag() -> anyhow::Result<()> {
             web: &config(&url),
             taint: &taint,
             mcp: &McpRegistry::default(),
+            scratch_dir: None,
         },
     )
     .await

@@ -120,6 +120,7 @@ impl Ctx {
             web: &self.web,
             taint: &self.taint,
             mcp: registry,
+            scratch_dir: None,
         }
     }
 }

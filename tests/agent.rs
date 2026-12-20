@@ -1091,6 +1091,7 @@ async fn test_project_context_cannot_close_its_wrapper() -> anyhow::Result<()> {
         ToolPolicy::Full,
         ApprovalMode::Ask,
         &[],
+        None,
     )
     .await?;
     // The closing tag appears once: the wrapper's own, not the file's.
@@ -1452,6 +1453,7 @@ async fn test_build_system_prompt_per_policy() -> anyhow::Result<()> {
         ToolPolicy::ReadOnly,
         ApprovalMode::Ask,
         &[],
+        None,
     )
     .await?;
     assert!(read_only.contains("You do not modify files or run commands"));
@@ -1468,6 +1470,7 @@ async fn test_build_system_prompt_per_policy() -> anyhow::Result<()> {
         ToolPolicy::Offline,
         ApprovalMode::Ask,
         &[],
+        None,
     )
     .await?;
     assert!(offline.contains("executing commands, editing code"));
@@ -1482,6 +1485,7 @@ async fn test_build_system_prompt_per_policy() -> anyhow::Result<()> {
         ToolPolicy::Full,
         ApprovalMode::Ask,
         &[],
+        None,
     )
     .await?;
     assert!(full.contains("executing commands, editing code"));
@@ -2042,6 +2046,7 @@ async fn test_build_system_prompt_ask_mode_carries_the_approval_note() -> anyhow
         ToolPolicy::Full,
         ApprovalMode::Ask,
         &[],
+        None,
     )
     .await?;
     assert!(
@@ -2055,6 +2060,7 @@ async fn test_build_system_prompt_ask_mode_carries_the_approval_note() -> anyhow
         ToolPolicy::Full,
         ApprovalMode::Yolo,
         &[],
+        None,
     )
     .await?;
     assert!(
@@ -2090,6 +2096,7 @@ async fn test_skills_block_is_advertised() -> anyhow::Result<()> {
         ToolPolicy::Full,
         ApprovalMode::Ask,
         &skills,
+        None,
     )
     .await?;
     assert!(prompt.contains("<available_skills>"), "{prompt}");
@@ -2129,6 +2136,7 @@ async fn test_manual_skill_is_not_advertised() -> anyhow::Result<()> {
         ToolPolicy::Full,
         ApprovalMode::Ask,
         &skills,
+        None,
     )
     .await?;
     assert!(prompt.contains("<name>visible</name>"), "{prompt}");
@@ -2153,6 +2161,7 @@ async fn test_skills_block_escaped() -> anyhow::Result<()> {
         ToolPolicy::Full,
         ApprovalMode::Ask,
         &skills,
+        None,
     )
     .await?;
     assert!(
@@ -2187,6 +2196,7 @@ async fn test_inserted_text_is_never_rescanned() -> anyhow::Result<()> {
         ToolPolicy::Full,
         ApprovalMode::Ask,
         &skills,
+        None,
     )
     .await?;
     assert!(
@@ -2223,6 +2233,7 @@ async fn test_prompt_rendering_combinations() -> anyhow::Result<()> {
             ToolPolicy::Full,
             ApprovalMode::Ask,
             skills_slice,
+            None,
         )
         .await?;
         // No stray blank line anywhere: every blank line separates two

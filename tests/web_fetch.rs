@@ -55,6 +55,7 @@ async fn fetch_url(config: &WebConfig, url: &str) -> Result<ToolOutput, String> 
             web: config,
             taint: &Taint::default(),
             mcp: &McpRegistry::default(),
+            scratch_dir: None,
         },
     )
     .await
@@ -558,6 +559,7 @@ async fn a_successful_fetch_sets_the_taint_flag() -> anyhow::Result<()> {
             web: &config(),
             taint: &taint,
             mcp: &McpRegistry::default(),
+            scratch_dir: None,
         },
     )
     .await
@@ -591,6 +593,7 @@ async fn a_fetch_inside_a_script_taints_the_scripts_bash_call() -> anyhow::Resul
             web: &config(),
             taint: &taint,
             mcp: &McpRegistry::default(),
+            scratch_dir: None,
         },
     )
     .await
