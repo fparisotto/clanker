@@ -43,6 +43,16 @@ setup-radiance-swiftqwen4: dirs
 serve-radiance-swiftqwen4: setup-radiance-swiftqwen4
   podman compose -f engines/radiance/compose.yaml run --rm --name clanker-radiance-swiftqwen4 swift-qwen4
 
+# Download Mistral 5 Nano IQ8R-RTN for radiance and validate mistral5-nano.yaml.
+setup-radiance-mistral5nano: dirs
+  @just fetch {{hf}}/StillDeadcode/mistral-5-nano-iq8r-rtn/resolve/a306a8d7d421d3bf1e27083e0341843e9950e331/mistral-5-nano-iq8r-rtn.rad \
+    {{radiance_models}}/mistral-5-nano-iq8r-rtn.rad be890654dc21d9ca4970650c10ec5e19ca51053cc3f8bfa77937a3f72ff30073
+  podman compose -f engines/radiance/compose.yaml run --rm mistral5-nano --config /etc/radiance/mistral5-nano.yaml --check
+
+# Serve Mistral 5 Nano IQ8R-RTN on radiance (ROCm).
+serve-radiance-mistral5nano: setup-radiance-mistral5nano
+  podman compose -f engines/radiance/compose.yaml run --rm --name clanker-radiance-mistral5nano mistral5-nano
+
 # Download Swift 1.5 IQ3_XXS for Strata.
 setup-strata-swift: dirs
   #!/usr/bin/env bash

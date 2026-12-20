@@ -1,8 +1,8 @@
 # Engine benchmarks
 
-Measured on 2026-11-24, 2026-11-25, 2026-11-29, 2026-12-03, 2026-12-04, 2026-12-06, 2026-12-12, 2026-12-15
-and 2026-12-19: RX 9070 XT 16 GB (gfx1201), Ryzen 9 9950X, 64 GB RAM, with the display on the RX 9070 XT. Each row names its engine version. The rows
-with a recipe use the versions that the compose files pin: Strata 0.2.34 and radiance 2.9.0. The llama.cpp recipe
+Measured on 2026-11-24, 2026-11-25, 2026-11-29, 2026-12-03, 2026-12-04, 2026-12-06, 2026-12-12, 2026-12-15,
+2026-12-19 and 2026-12-20: RX 9070 XT 16 GB (gfx1201), Ryzen 9 9950X, 64 GB RAM, with the display on the RX 9070 XT. Each row names its engine version. The rows
+with a recipe use the versions that the compose files pin: Strata 0.2.34 and radiance 2.11.0. The llama.cpp recipe
 pins build 13499; its row was measured on build 13326. The raw results are in `~/.local/state/clanker-bench/*.jsonl`. No amdgpu reset or fault
 in the kernel log during any run. When a container stops, amdgpu logs some `Freeing queue vital
 buffer ..., queue evicted` lines: they come from the release of the GPU queues.
@@ -16,13 +16,16 @@ have the method and the details.
 | Engine | Model | Quant (size) | Prefill, long prompt | Decode, long prompt | Decode, short prompts | Context | Notes |
 |---|---|---|---|---|---|---|---|
 | Strata 0.2.34, ROCm | Swift 1.5 (Qwen3.8-Flash-Next fine-tune, MoE) | IQ3_XXS (76 GB) | 3,320 tok/s | 81 tok/s | 87 to 97 tok/s | 131K | `serve-strata-swift`; experts in RAM, 15 CPU workers; MTP drafter; 1 GiB of VRAM kept free |
-| radiance 2.9.0, ROCm | Swift Qwen4-35B-A3B (Qwen4-35B-A3B fine-tune, MoE) | IQ4R-V4 (39.85 GiB, 19.07 GiB of it the n-gram table) | 9,142 tok/s | 211 tok/s | 216 to 242 tok/s | 262K | `serve-radiance-swiftqwen4`; `reasoning-effort: xhigh`; DFlash2 drafter (3 tokens); experts in VRAM and in a 12.95 GiB pinned host pool; n-gram table read from disk |
+| radiance 2.11.0, ROCm | Swift Qwen4-35B-A3B (Qwen4-35B-A3B fine-tune, MoE) | IQ4R-V4 (39.85 GiB, 19.07 GiB of it the n-gram table) | 11,675 tok/s | 203 tok/s | 211 to 235 tok/s | 262K | `serve-radiance-swiftqwen4`; `reasoning-effort: xhigh`; DFlash2 drafter (3 tokens); experts in VRAM and in a 9.98 GiB pinned host pool; n-gram table read from disk |
+| radiance 2.11.0, ROCm | Mistral 5 Nano (NemoChonk-Nano-95B-A7B), MoE | IQ8R-RTN, MXFP4 experts (55.16 GiB) | 4,870 tok/s | 67 tok/s | 72 to 83 tok/s | 262K | `serve-radiance-mistral5nano`; MTP drafter (7 tokens, adaptive depth); fp8 KV; 43.93 GiB pinned host pool, needs the GTT limit raised to 48 GiB |
+| radiance 2.9.0, ROCm | Swift Qwen4-35B-A3B (Qwen4-35B-A3B fine-tune, MoE) | IQ4R-V4 (39.85 GiB, 19.07 GiB of it the n-gram table) | 9,142 tok/s | 211 tok/s | 216 to 242 tok/s | 262K | the same recipe on 2.9.0; `reasoning-effort: xhigh`; DFlash2 drafter (3 tokens); experts in VRAM and in a 12.95 GiB pinned host pool; n-gram table read from disk |
 | radiance 2.9.0, ROCm | Qwen4-35B-A3B, MoE | IQ4R-V4 (40.52 GiB, 19.07 GiB of it the n-gram table) | 8,974 tok/s | 170 to 184 tok/s | 186 to 229 tok/s | 262K | recipe removed; DFlash2 drafter (3 tokens); experts in VRAM and in a 12.95 GiB pinned host pool; n-gram table read from disk |
 | Strata 0.2.28, ROCm | Qwen4-35B-A3B, MoE | UD-IQ3_XXS (17.21 GB) + n-gram table (11.52 GB) | 3,662 tok/s | 88 tok/s | 112 to 125 tok/s | 131K | recipe removed; strata-q4-lite engine; 10.18 GiB expert cache in VRAM, the rest in RAM; MTP drafter; 1 GiB of VRAM kept free |
 | Strata 0.2.21, ROCm | Qwen3.8-Flash-Next | IQ3_XXS (76 GB) | 3,121 tok/s | 87 tok/s | 90 to 104 tok/s | 131K | no recipe |
 | radiance 2.6.0, ROCm | Qwen3.8-27B, dense | IQ3R-S-V4 (13.2 GB) | 2,664 tok/s | 104 tok/s | 100 to 117 tok/s | 46K | recipe removed; DFlash2 drafter |
 | radiance 2.2.0, ROCm | Qwen3.8-27B, dense | IQ3R-S-V4 | 2,885 tok/s (1) | 45 to 49 tok/s (1) | 49 tok/s (1) | 96K | drafter off |
-| radiance 2.9.0, ROCm | Swift Inkling 2 Mini (Inkling-2-Mini fine-tune, MoE) | IQ4R-V4 (14.43 GiB) | 5,527 tok/s | 129 tok/s | 144 to 172 tok/s | 131K | `serve-radiance-swiftinkling`; DFlash 2 drafter; `RADIANCE_REL_COMPACT_MIN=1 RADIANCE_REL_VARIANT=2`; experts in VRAM and in a 12.44 GiB pinned host pool |
+| radiance 2.11.0, ROCm | Swift Inkling 2 Mini (Inkling-2-Mini fine-tune, MoE) | IQ4R-V4 (14.43 GiB) | 5,703 tok/s | 110 tok/s | 124 to 161 tok/s | 131K | `serve-radiance-swiftinkling`; DFlash 2 drafter; `RADIANCE_REL_COMPACT_MIN=1 RADIANCE_REL_VARIANT=2`; 10.12 GiB in VRAM, 3.33 GiB in the host pool |
+| radiance 2.9.0, ROCm | Swift Inkling 2 Mini (Inkling-2-Mini fine-tune, MoE) | IQ4R-V4 (14.43 GiB) | 5,527 tok/s | 129 tok/s | 144 to 172 tok/s | 131K | the same recipe on 2.9.0; DFlash 2 drafter; `RADIANCE_REL_COMPACT_MIN=1 RADIANCE_REL_VARIANT=2`; experts in VRAM and in a 12.44 GiB pinned host pool |
 | radiance 2.4.1, ROCm | Inkling-2-Mini | IQ4R-V4 (14.43 GiB) | 5,032 tok/s | 82 tok/s | 78 to 98 tok/s | 131K | recipe removed; DFlash 2 drafter; `RADIANCE_REL_COMPACT_MIN=1 RADIANCE_REL_VARIANT=2`; 9.76 GiB in VRAM, 3.69 GiB pinned in RAM |
 | Strata 0.2.24, ROCm | Inkling-2-Mini | SQ-10 (10.5 GB) | 1,715 tok/s | 71 tok/s | 82 to 111 tok/s | 131K | recipe removed; DFlash 2 drafter; every expert in VRAM |
 | Strata 0.2.24, ROCm | Inkling-2-Mini | SQ-10 | 1,734 tok/s | 57 tok/s | 75 to 76 tok/s | 131K | recipe removed; drafter off |
@@ -413,6 +416,66 @@ of 3 tokens. Medians of 3 runs, 2026-12-06:
   more slowly (1,129 to 1,978 against 1,858 to 2,758 tok/s), which adds about 0.02 s to the first
   token. The answer checks (code, a sum, the secret word in a 203,737-token prompt) passed. Result:
   `20261206-193435-radiance-qwen4-iq4r-2.6.0-256k.jsonl`.
+
+### radiance 2.11.0: Swift Qwen4-35B-A3B, Mistral 5 Nano and Swift Inkling
+
+radiance 2.11.0 (2026-12-19) closes the 2.10.x issues that blocked this card: #1339 (empty
+answers at temperature 0), #1342 (requests with many tool schemas decode to garbage on the RX 9070
+XT), #1343 and #1389 (IQR expert models do not start on gfx1201). It also adds the `mistrallarge5`
+architecture. All radiance recipes moved from 2.9.0 to 2.11.0 with no change in their config files
+(`--check` passes). Medians of 3 runs, 2026-12-20.
+
+**Swift Qwen 4**, `swift-qwen4.yaml` unchanged. Against the 2.9.0 run of 2026-12-15:
+
+| Version | Prefill, long prompt (TTFT) | Decode, long prompt (min-max) | Decode, short prompts | Drafter acceptance |
+|---|---|---|---|---|
+| 2.9.0 | 9,142 tok/s (3.95 s) | 210.6 (184.2-215.6) tok/s | 216 to 242 tok/s | 53 to 59% (long prompt) |
+| 2.11.0 | 11,675 tok/s (3.10 s) | 202.8 (200.4-221.5) tok/s | 211 to 235 tok/s | 42 to 63% |
+
+- Prefill +28% on the long prompt. Decode −2 to −4%, and −10% on the `refactor` prompt (240.8
+  against 217.5 tok/s). Issue #1481 reports a 12% decode loss on gfx1201 from the chained launches
+  of 2.11.0; the fix is not in the release.
+- Answer checks: a sum, the same sum at temperature 0, a Python function, one tool call, one
+  request with 20 tool schemas (it calls `grep`), and the secret word at the start of a
+  150,053-token prompt. All passed.
+- Start to `/health`: 40 s. 8.64 GiB of weights and 2.81 GiB of KV cache in VRAM, 9.98 GiB in the
+  host pool. No amdgpu reset or fault.
+- Results: `20261220-103520-swiftqwen4-2.11.0.jsonl`.
+
+**Mistral 5 Nano** (NemoChonk-Nano-95B-A7B: 95B parameters, 6.7B active), `serve-radiance-mistral5nano`.
+The radiance author's IQ8R-RTN build: int8 Hadamard-rotated trunk, the 256 routed experts in
+Mistral's own MXFP4 (bit-exact), a 2-bit MTP draft head. No KL figure is published. Text only
+(`mm-max-patches: 0`), 256K context, fp8 KV.
+
+| Prefill, long prompt (TTFT) | Decode, long prompt (min-max) | Decode, short prompts | MTP acceptance |
+|---|---|---|---|
+| 4,870 tok/s (6.55 s, 31,922 tokens) | 66.8 (64.8-67.8) tok/s | 72 to 83 tok/s | 40 to 57% |
+
+- VRAM: 4.31 GiB of trunk, 3.89 GiB of experts, 1.63 GiB of KV cache, a 3.70 GiB activation
+  arena. 43.93 GiB of experts and the 1.50 GiB token embedding are pinned in host memory (45.50
+  GiB). About 6 GiB of RAM stays available while the server runs.
+- The GPU can map at most half of the RAM (30.24 GiB) by default, and startup stops with "out of
+  memory". The desktop's NixOS config sets `ttm.pages_limit=12582912 amdgpu.gttsize=49152` (48
+  GiB).
+- A 40 GiB host pool leaves 3.25 GiB of experts on the disk; 44 GiB holds them all.
+- Answer checks: the same six as for Swift Qwen 4, the secret word at the start of a
+  180,160-token prompt. All passed.
+- Start to `/health`: 105 s. No amdgpu reset or fault.
+- Result: `20261220-105609-mistral5nano-2.11.0.jsonl`.
+
+**Swift Inkling 2 Mini**, `swift-inkling.yaml` unchanged; the two `RADIANCE_REL_*` switches still
+exist in 2.11.0. Against the 2.9.0 run of 2026-12-12:
+
+| Version | Prefill, long prompt (TTFT) | Decode, long prompt (min-max) | Decode, short prompts |
+|---|---|---|---|
+| 2.9.0 | 5,527 tok/s (7.58 s) | 128.7 (124.6-134.6) tok/s | 144 to 172 tok/s |
+| 2.11.0 | 5,703 tok/s (7.35 s) | 109.8 (104.1-133.2) tok/s | 124 to 161 tok/s |
+
+- Prefill +3%. Decode −15% on the long prompt and −5 to −14% on the short prompts: larger than
+  for Swift Qwen 4, and in line with #1481.
+- Start to `/health`: 30 s. 10.12 GiB of weights in VRAM, 3.33 GiB in the host pool. No amdgpu
+  reset or fault.
+- Result: `20261220-111015-swiftinkling-2.11.0.jsonl`.
 
 ### Strata 0.2.34
 

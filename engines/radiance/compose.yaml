@@ -1,12 +1,12 @@
 # radiance on the RX 9070 XT, under rootless podman (`podman compose`).
-# Recipes in ../../justfile drive it: serve-radiance-swiftinkling, serve-radiance-swiftqwen4; their
-# setup recipes download the model and validate its config. Each model's settings (drafter, KV
-# type, context, placement) are in its config file.
+# Recipes in ../../justfile drive it: serve-radiance-swiftinkling, serve-radiance-swiftqwen4,
+# serve-radiance-mistral5nano; their setup recipes download the model and validate its config.
+# Each model's settings (drafter, KV type, context, placement) are in its config file.
 name: clanker-radiance
 
 x-radiance: &radiance
-  # radiance 2.9.0.
-  image: ${RADIANCE_IMAGE:-docker.io/stilldeadcode/radiance@sha256:cd312e7a25a0b4f2d1e7a56c3a456d9eab5ba96baf088077af081227213c58ca}
+  # radiance 2.11.0.
+  image: ${RADIANCE_IMAGE:-docker.io/stilldeadcode/radiance@sha256:b56da29bb34220667a785a6f0c576ab4ba8d5a371dfea884c1f62b3f79502c51}
   init: true
   # The config files bind the server to 127.0.0.1:8100.
   network_mode: host
@@ -55,3 +55,14 @@ services:
       - ${CLANKER_STORAGE:?run through the justfile}/radiance/models:/models:ro
       - ./swift-qwen4.yaml:/etc/radiance/swift-qwen4.yaml:ro
     command: --config /etc/radiance/swift-qwen4.yaml
+
+  # Mistral 5 Nano IQ8R-RTN: the most used experts in VRAM, the others in a pinned host pool.
+  mistral5-nano:
+    <<: *radiance
+    container_name: clanker-radiance-mistral5nano
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+    volumes:
+      - ${CLANKER_STORAGE:?run through the justfile}/radiance/models:/models:ro
+      - ./mistral5-nano.yaml:/etc/radiance/mistral5-nano.yaml:ro
+    command: --config /etc/radiance/mistral5-nano.yaml

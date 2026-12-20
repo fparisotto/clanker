@@ -1,0 +1,52 @@
+# radiance server configuration for Mistral 5 Nano, mounted read-only at
+# /etc/radiance/mistral5-nano.yaml by compose.yaml (service mistral5-nano).
+#
+# Without an API key, radiance answers loopback callers only.
+server:
+  host: 127.0.0.1
+  port: 8100
+memory:
+  # The display is on this card: leave room for the desktop.
+  gpu-headroom-mib: 1024
+models:
+  # Mistral 5 Nano (NemoChonk-Nano-95B-A7B, 95B parameters, 6.7B active) IQ8R-RTN (55.16 GiB file)
+  # by the radiance author: int8 Hadamard-rotated trunk, the routed experts in their native MXFP4,
+  # and a 2-bit MTP draft head. Settings follow the model card's one-card (R9700, 32 GB) config,
+  # with the host pool sized for a 16 GB card.
+  mistral-5-nano:
+    model: /models/mistral-5-nano-iq8r-rtn.rad
+    tp: 1
+    max-num-seqs: 1
+    max-num-batched-tokens: 8192
+    max-model-len: 262144
+    kv-cache-dtype: fp8
+    # The most used experts stay in VRAM, the others in a pinned host pool. On auto the pool is
+    # too small for the experts and startup runs out of memory. The pool and the embedding table
+    # (45.5 GiB pinned) need a GTT limit above the kernel's default of half the RAM
+    # (ttm.pages_limit, amdgpu.gttsize).
+    placement: expert_tiered
+    host-pool-mib: 45056
+    embedding-placement: ram
+    # Text only: the vision tower stays off the card and out of host RAM, and image inputs are
+    # refused.
+    mm-max-patches: 0
+    prefill-span: 4
+    prefill-span-min: 0
+    prefill-span-pass: step
+    prefill-span-first: on
+    prefill-tail-snapshot: off
+    checkpoint-dtype: bf16
+    num-speculative-tokens: 7
+    draft-coupling: on
+    draft-verify: traversal
+    draft-window: fixed
+    draft-depth: adaptive
+    draft-depth-stop: 0.90
+    draft-depth-lag: 1
+    draft-depth-load: on
+    draft-depth-load-from: 4
+    draft-hybrid: on
+    # Mistral's recommended sampling.
+    temp: 1.0
+    top-p: 1.0
+    min-p: 0.005
