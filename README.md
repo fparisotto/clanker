@@ -189,7 +189,7 @@ The arguments of a tool call are checked against the schema the tool advertised,
 
 ### MCP servers
 
-clanker reads an MCP config at boot — `--mcp PATH` / `CLANKER_MCP_CONFIG`, else `mcp = "path"` in `config.toml`, else `mcp.json` beside it — and connects every enabled server in the cross-agent `mcpServers` shape: a `command` entry is a stdio server, a `url` entry a streamable-HTTP server.
+clanker reads an MCP config at boot — `--mcp PATH` / `CLANKER_MCP_CONFIG`, else `mcp = "path"` in `config.toml`, else `mcp.json` beside it — and connects every enabled server in the cross-agent `mcpServers` shape: a `command` entry is a stdio server, a `url` entry a streamable-HTTP server. The deprecated HTTP+SSE transport (other agents' `"type": "sse"`) is not supported: such a server fails the connect with a diagnostic naming it, so point the config at the server's streamable-HTTP endpoint.
 
 ```json
 {

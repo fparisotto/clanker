@@ -6,7 +6,9 @@
 //! reader and no correlation map. A hand-rolled client covers the three RPCs
 //! the session needs (`initialize`, `tools/list`, `tools/call`); the trait is
 //! object-safe so a test fake is just another impl. Bearer auth is a config
-//! header with `${VAR}` expansion; there is no OAuth.
+//! header with `${VAR}` expansion; there is no OAuth. The deprecated HTTP+SSE
+//! transport (2024-11-05) is not implemented: its `endpoint` frame fails the
+//! connect with a name instead of a timeout.
 //!
 //! A configured server is operator config, so MCP results carry no web taint.
 
@@ -1488,7 +1490,9 @@ async fn drain_stderr(mut stderr: ChildStderr, tail: Arc<Mutex<String>>) {
 }
 
 /// Scan an event-stream response for the `data:` frame whose `id` matches,
-/// then drop the response: closing the stream is fine for streamable HTTP.
+/// then drop the response: closing the stream is fine for streamable HTTP. A
+/// `data:` frame that is not JSON is the `endpoint` announcement of the
+/// deprecated HTTP+SSE transport: fail at once, naming the transport.
 async fn read_sse_reply(response: reqwest::Response, id: u32) -> Result<Value, String> {
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
@@ -1502,7 +1506,12 @@ async fn read_sse_reply(response: reqwest::Response, id: u32) -> Result<Value, S
                 continue;
             };
             let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
-                continue;
+                return Err(
+                    "the server sent a non-JSON event frame: it may speak the deprecated \
+                     HTTP+SSE transport, which clanker does not support; use a \
+                     streamable-HTTP endpoint"
+                        .to_owned(),
+                );
             };
             if value.get("id").and_then(Value::as_u64) == Some(u64::from(id)) {
                 return Ok(value);

@@ -932,6 +932,28 @@ async fn test_http_sse_reply() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn test_http_legacy_sse_frame_is_named() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let endpoint = "event: endpoint\ndata: /mcp/messages/?session_id=abc\n\n";
+    let (url, handle) = fake_web_server(vec![common::WebResponse::text(
+        "text/event-stream",
+        endpoint,
+    )])
+    .await?;
+    let path = http_mcp(&dir, &url, json!({}));
+    let registry = mcp::connect(Some(&path)).await?;
+    handle.await??;
+    assert_eq!(registry.server_count(), 0);
+    assert_eq!(registry.diagnostics().len(), 1);
+    assert!(
+        registry.diagnostics()[0].contains("HTTP+SSE"),
+        "{:?}",
+        registry.diagnostics()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_http_404_reinits_once() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let not_found = common::WebResponse {
