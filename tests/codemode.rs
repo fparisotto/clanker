@@ -639,6 +639,45 @@ async fn filesystem_access_inside_the_sandbox_is_refused() {
 }
 
 #[tokio::test]
+async fn documented_imports_are_available_in_the_sandbox() {
+    let root = tempfile::tempdir().unwrap();
+    let code = r#"import asyncio
+import base64
+import binascii
+import bisect
+import collections
+import colorsys
+import copy
+import csv
+import dataclasses
+import datetime
+import decimal
+import fnmatch
+import functools
+import hashlib
+import itertools
+import json
+import keyword
+import math
+import random
+import re
+import stat
+import statistics
+import tomllib
+import typing
+import unicodedata
+
+payload = json.loads('{"ok": true}')
+assert payload['ok']
+assert re.match('ok', 'ok')
+print('documented imports ok')"#;
+    let result = codemode(ToolPolicy::Full, root.path(), code, &store())
+        .await
+        .expect("documented imports must be available");
+    assert!(result.contains("documented imports ok"), "{result}");
+}
+
+#[tokio::test]
 async fn infinite_loop_hits_the_feed_duration_limit() {
     let root = tempfile::tempdir().unwrap();
     // One second of feed time instead of the production 60, so the limit

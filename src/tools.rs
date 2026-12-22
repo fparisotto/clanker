@@ -1731,13 +1731,16 @@ fn read_file_tool(mode: SchemaMode) -> FunctionTool {
     FunctionTool {
         name: TOOL_READ_FILE.to_owned(),
         description: format!(
-            "Read the contents of a text file. Returns a header line, then numbered lines in the format \
-            `N | text`. The line numbers are not part of the file content. The final result text is capped at \
-            {READ_FILE_MAX_BYTES} bytes, including the header and continuation marker. Use offset/limit for large \
-            files. When you need the full file, continue with offset until complete. A line's content and its \
-            `[line cut]` marker are capped at {READ_FILE_MAX_LINE_BYTES} bytes at a character boundary. The header \
-            total is a lower bound, such as `of 5000+`, when the file is too large to count. A NUL byte in the first \
-            8 KiB is refused as a binary file, bytes that are not UTF-8 are shown as U+FFFD.{}
+            "Read the contents of a text file. Paths may be relative to the working directory or absolute; \
+            reads are not confined to the project root, so this can read spill files named in truncated results. \
+            Returns a header line, then numbered lines in the format `N | text`. The line numbers are not part of \
+            the file content. The final result text is capped at {READ_FILE_MAX_BYTES} bytes, including the header \
+            and continuation marker. Use offset/limit for large files. When you need the full file, continue with \
+            offset until complete. A line's content and its `[line cut]` marker are capped at \
+            {READ_FILE_MAX_LINE_BYTES} bytes at a character boundary; a cut line cannot be recovered with line \
+            offsets. The header total is a lower bound, such as `of 5000+`, when the file is too large to count. \
+            A NUL byte in the first 8 KiB is refused as a binary file, bytes that are not UTF-8 are shown as \
+            U+FFFD.{}
             ",
             output_shape_line(TOOL_READ_FILE)
         ),
@@ -1753,7 +1756,8 @@ fn edit_file_tool(mode: SchemaMode) -> FunctionTool {
             "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, \
             non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge \
             them into one  edit instead of emitting overlapping edits. Do not include large unchanged regions just to \
-            connect distant changes.{}",
+            connect distant changes. Paths are confined to the project root or, when configured, the session scratch \
+            directory; use read_file for reads outside those roots.{}",
             output_shape_line(TOOL_EDIT_FILE)
         ),
         parameters: Some(tool_schema::<EditFileArgs>(mode)),
@@ -1766,7 +1770,8 @@ fn write_file_tool(mode: SchemaMode) -> FunctionTool {
         name: TOOL_WRITE_FILE.to_owned(),
         description: format!(
             "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically \
-            creates parent directories.{}",
+            creates parent directories. Paths are confined to the project root or, when configured, the session \
+            scratch directory; use read_file for reads outside those roots.{}",
             output_shape_line(TOOL_WRITE_FILE)
         ),
         parameters: Some(tool_schema::<WriteFileArgs>(mode)),
@@ -1849,14 +1854,21 @@ Batch independent calls in one script instead of many tool round-trips; only wha
 or return comes back, so filter, join and count in the script.
 
 {surface} The host binds every tool; calls refused by the active policy return the same error as a direct call. ALL_TOOLS lists name and description of every tool, MCP tools included when the \
-session has any; call an MCP tool by the name ALL_TOOLS lists.
+session has any. Never guess an MCP tool name: filter ALL_TOOLS instead of printing the whole list, then call the exact exposed name:
+    print([t['name'] for t in ALL_TOOLS if '<server>' in t['name']])
+MCP names normally look like `mcp__<server>__<tool>`, but sanitization, truncation, and collision suffixes mean the ALL_TOOLS entry is authoritative.
+
+Direct Python OS, filesystem, and network calls are unavailable; use the declared host tools instead. Do not use `open()` or probe with `dir()`. Read files, including spill paths named in truncated results, with `await read_file(...)`; use `offset`/`limit` for large files. Use `write_file`/`edit_file` for writes under the permitted roots when available, and `bash` only when permitted and needed. If a read has `cut: true` or shows `[line cut]`, the returned text is incomplete; use a structured result or `bash` when available.
 
 store(key, value) keeps a small JSON value across codemode calls, load(key) reads one back \
 (None when missing) and store(key, None) deletes it; writes commit only when the script \
 succeeds. 256 KiB per value, 1 MiB total.
 
-print() collects your output. No filesystem, network, or imports beyond the sandbox modules \
-(json, re, math, collections, itertools, datetime, ...). Limits: 90 s wall clock, 60 s sandbox execution, 200 tool calls."
+print() collects your output. Imports are limited to Monty's bundled modules. Useful modules include \
+asyncio, base64, binascii, bisect, collections, colorsys, copy, csv, dataclasses, datetime, decimal, fnmatch, \
+functools, hashlib, itertools, json, keyword, math, random, re, stat, statistics, tomllib, typing, and \
+unicodedata. Other imports raise ModuleNotFoundError. OS-backed operations remain blocked even when their module \
+is importable; use the declared host tools instead. Limits: 90 s wall clock, 60 s sandbox execution, 200 tool calls."
         ),
         parameters: Some(tool_schema::<CodemodeArgs>(mode)),
         strict: mode.strict_flag(),
