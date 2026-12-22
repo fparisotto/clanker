@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 
 use clanker::agent::{
     AgentState, Interrupt, Output, Slash, Startup, TokenLedger, TokenReason, TokenRow,
-    build_system_prompt, compact, execute, parse_slash_command,
+    build_system_prompt, compact, effort_command, execute, parse_slash_command,
 };
 use clanker::codemode::CodemodeStore;
 use clanker::compaction::CompactionSettings;
 use clanker::llamacpp_client::{
-    ChatMessage, LlamaCppClient, Model, Object, ReasoningEffort, RequestOptions, Usage,
-    parse_sse_line,
+    ChatMessage, LlamaCppClient, Model, ModelCapabilities, Object, ReasoningEffort, RequestOptions,
+    Usage, parse_sse_line,
 };
 use clanker::mcp::McpRegistry;
 use clanker::skills::{Skill, SkillRegistry, SkillScope};
@@ -67,6 +67,7 @@ fn new_state_in(root_dir: &Path, policy: ToolPolicy, mode: SchemaMode) -> Arc<Mu
         created: 0,
         owned_by: Some("test".to_owned()),
         meta: Default::default(),
+        capabilities: None,
         extra: Default::default(),
     };
     let mut state = AgentState::new(
@@ -814,12 +815,26 @@ async fn test_execute_without_usage_sends_no_summary() -> anyhow::Result<()> {
 }
 
 fn small_state(root_dir: &Path, policy: ToolPolicy) -> AgentState {
+    small_state_in(root_dir, policy, None, ReasoningEffort::Low)
+}
+
+fn small_state_in(
+    root_dir: &Path,
+    policy: ToolPolicy,
+    efforts: Option<&[&str]>,
+    effort: ReasoningEffort,
+) -> AgentState {
+    let capabilities = efforts.map(|efforts| ModelCapabilities {
+        reasoning_efforts: Some(efforts.iter().copied().map(str::to_owned).collect()),
+        extra: Default::default(),
+    });
     let model = Model {
         id: "test-model".to_owned(),
         object: Some(Object::Model),
         created: 0,
         owned_by: Some("test".to_owned()),
         meta: Default::default(),
+        capabilities,
         extra: Default::default(),
     };
     let settings = CompactionSettings {
@@ -831,7 +846,7 @@ fn small_state(root_dir: &Path, policy: ToolPolicy) -> AgentState {
     let options = RequestOptions {
         temperature: Some(0.5),
         seed: Some(7),
-        reasoning_effort: Some(ReasoningEffort::Low),
+        reasoning_effort: Some(effort),
         max_tokens: Some(100),
         ..Default::default()
     };
@@ -2564,6 +2579,18 @@ fn test_parse_slash_command() {
     assert_eq!(parse_slash_command("/dump"), Some(Slash::Dump));
     assert_eq!(parse_slash_command("/untaint"), Some(Slash::Untaint));
     assert_eq!(parse_slash_command("/untaint now"), None);
+    assert_eq!(parse_slash_command("/effort"), Some(Slash::Effort(None)));
+    assert_eq!(
+        parse_slash_command("/effort low"),
+        Some(Slash::Effort(Some("low".to_owned())))
+    );
+    assert_eq!(
+        parse_slash_command("/effort low extra"),
+        Some(Slash::Effort(Some("low extra".to_owned())))
+    );
+    // The quirk pinned: `/effortx` is not a command, the model reads it.
+    assert_eq!(parse_slash_command("/effortx"), None);
+    assert_eq!(parse_slash_command("hello /effort"), None);
     // The quirk pinned: `/compactor` is not a command, the model reads it.
     assert_eq!(parse_slash_command("/compactor"), None);
     assert_eq!(parse_slash_command("/compactx"), None);
@@ -2600,4 +2627,99 @@ fn test_parse_slash_skill_command() {
     assert_eq!(parse_slash_command("hello /skill:x"), None);
     assert_eq!(parse_slash_command("/skills"), Some(Slash::Skills));
     assert_eq!(parse_slash_command("/skill listing"), None);
+}
+
+#[test]
+fn test_effort_command() {
+    let tempdir = Path::new("/");
+    let mut state = small_state(tempdir, ToolPolicy::Full);
+    assert_eq!(
+        effort_command(&mut state, None).expect("print"),
+        "reasoning effort: low · engine reports no effort levels"
+    );
+    assert_eq!(
+        effort_command(&mut state, Some("max")).expect("set"),
+        "reasoning effort: max"
+    );
+    assert_eq!(
+        effort_command(&mut state, Some("default")).expect("restore"),
+        "reasoning effort: low (process default)"
+    );
+    let err = effort_command(&mut state, Some("bogus")).expect_err("unknown level");
+    assert!(err.to_string().contains("unknown effort 'bogus'"));
+    let err = effort_command(&mut state, Some("low extra")).expect_err("two words");
+    assert!(err.to_string().contains("unknown effort 'low extra'"));
+}
+
+#[test]
+fn test_effort_command_validates_against_the_engine() {
+    let tempdir = Path::new("/");
+    let mut state = small_state_in(
+        tempdir,
+        ToolPolicy::Full,
+        Some(&["none", "low"]),
+        ReasoningEffort::High,
+    );
+    assert_eq!(
+        effort_command(&mut state, None).expect("print"),
+        "reasoning effort: high · engine supports: none, low"
+    );
+    assert_eq!(
+        effort_command(&mut state, Some("low")).expect("set"),
+        "reasoning effort: low"
+    );
+    let err = effort_command(&mut state, Some("medium")).expect_err("unsupported level");
+    assert_eq!(
+        err.to_string(),
+        "reasoning effort 'medium' is not supported by test-model; supported: none, low"
+    );
+    assert_eq!(
+        effort_command(&mut state, Some("DEFAULT")).expect("restore"),
+        "reasoning effort: high (process default)"
+    );
+}
+
+#[tokio::test]
+async fn test_effort_switches_the_request() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let mut state = small_state_in(
+        tempdir.path(),
+        ToolPolicy::Full,
+        Some(&["none", "low", "high"]),
+        ReasoningEffort::High,
+    );
+    state.push_message(ChatMessage::user_message("hi"));
+    let state = Arc::new(Mutex::new(state));
+    let reply = sse(&[delta(json!({"content": "done"}), Some("stop"))]);
+    let (url, server) = fake_server(vec![reply.clone(), reply]).await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+
+    let (tx, rx) = mpsc::channel(100);
+    execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+        &WebConfig::default(),
+    )
+    .await?;
+    drop(rx);
+    effort_command(&mut *state.lock().await, Some("low")).expect("set");
+    let (tx, rx) = mpsc::channel(100);
+    execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+        &WebConfig::default(),
+    )
+    .await?;
+    drop(rx);
+
+    let requests = server.await??;
+    assert_eq!(requests[0]["reasoning_effort"], "high");
+    assert_eq!(requests[1]["reasoning_effort"], "low");
+    Ok(())
 }

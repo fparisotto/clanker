@@ -362,6 +362,7 @@ fn model(id: &str) -> Model {
         created: 0,
         owned_by: None,
         meta: Default::default(),
+        capabilities: None,
         extra: Default::default(),
     }
 }
@@ -384,4 +385,32 @@ fn test_pick_model() {
     let empty = models(vec![]);
     let err = pick_model(&empty, None).expect_err("empty list");
     assert_eq!(err.to_string(), "Model not found");
+}
+
+#[test]
+fn test_model_capabilities() -> anyhow::Result<()> {
+    let list: ModelsResponse = serde_json::from_str(
+        r#"{"object":"list","data":[{"id":"swift-qwen4-35b-a3b","object":"model","created":0,"capabilities":{"chat":true,"reasoning":true,"reasoning_efforts":["none","low"]}}]}"#,
+    )?;
+    let capabilities = list.data[0].capabilities.as_ref().expect("capabilities");
+    assert_eq!(
+        capabilities.reasoning_efforts.as_deref(),
+        Some(&["none".to_owned(), "low".to_owned()][..])
+    );
+    assert_eq!(
+        capabilities.extra.get("chat"),
+        Some(&serde_json::json!(true))
+    );
+
+    let list: ModelsResponse = serde_json::from_str(
+        r#"{"object":"list","data":[{"id":"qwen","object":"model","created":0}]}"#,
+    )?;
+    assert!(list.data[0].capabilities.is_none());
+
+    let list: ModelsResponse = serde_json::from_str(
+        r#"{"object":"list","data":[{"id":"qwen","object":"model","created":0,"capabilities":{"reasoning_efforts":"low"}}]}"#,
+    )?;
+    let capabilities = list.data[0].capabilities.as_ref().expect("capabilities");
+    assert_eq!(capabilities.reasoning_efforts, None);
+    Ok(())
 }

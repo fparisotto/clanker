@@ -368,6 +368,14 @@ async fn chat(
                 println!("{}", ui.notice(&message));
                 continue;
             }
+            Some(Slash::Effort(arg)) => {
+                let message = {
+                    let mut state = state.lock().await;
+                    agent::effort_command(&mut state, arg.as_deref())
+                };
+                result(&ui, message);
+                continue;
+            }
             None => {}
         }
 

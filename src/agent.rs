@@ -15,8 +15,8 @@ use crate::compaction::{
 };
 use crate::config::Configuration;
 use crate::llamacpp_client::{
-    ChatCompletionTool, ChatMessage, ChatRequest, LlamaCppClient, Model, RequestOptions,
-    StreamOptions, Timings, Usage,
+    ChatCompletionTool, ChatMessage, ChatRequest, LlamaCppClient, Model, ReasoningEffort,
+    RequestOptions, StreamOptions, Timings, Usage,
 };
 use crate::mcp::{self, McpRegistry};
 use crate::session::{self, SessionLog};
@@ -27,6 +27,7 @@ use crate::tools::{
 };
 
 use anyhow::Context;
+use clap::ValueEnum;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -93,35 +94,16 @@ const BASH_ASK_NOTE: &str = "\
 pub enum Slash {
     Compact(Option<String>),
     Dump,
-
-    Skill {
-        name: String,
-        args: Option<String>,
-    },
-
+    Effort(Option<String>),
+    Skill { name: String, args: Option<String> },
     Skills,
-
     Untaint,
-
-    /// Open the newest session of this directory, replacing the history.
     Continue,
-
-    /// Open the session whose id the argument names.
     Resume(String),
-
-    /// Start a fresh session, keeping the old file as it is.
     New,
-
-    /// Set the session name, or print the current one when text is omitted.
     Name(Option<String>),
-
-    /// Print the current session's name, id, file and message count.
     Session,
-
-    /// List this directory's sessions, newest first.
     Sessions,
-
-    /// Write the history to a new session file under a new id.
     Copy,
 }
 
@@ -246,14 +228,14 @@ pub struct AgentState {
     schema_mode: SchemaMode,
     history: Vec<ChatMessage>,
     options: RequestOptions,
-
-    pub compaction: CompactionSettings,
+    default_effort: Option<ReasoningEffort>,
     last_usage: Option<(usize, usize)>,
     tokens: TokenLedger,
     summary: Option<String>,
     file_ops: FileOps,
     skills: SkillRegistry,
     taint: Taint,
+    pub compaction: CompactionSettings,
 
     /// The taint value the session log last wrote: `sync_taint` writes only
     /// when the flag moved past it. In-memory bookkeeping, not session data.
@@ -373,6 +355,7 @@ impl AgentState {
         skills: SkillRegistry,
         mcp: Arc<McpRegistry>,
     ) -> Self {
+        let default_effort = request.reasoning_effort;
         Self {
             model,
             root_dir: startup.root_dir,
@@ -380,6 +363,7 @@ impl AgentState {
             schema_mode,
             history: vec![ChatMessage::system(startup.system_prompt)],
             options: request,
+            default_effort,
             compaction,
             last_usage: None,
             tokens: TokenLedger::default(),
@@ -761,6 +745,15 @@ impl AgentState {
         &self.skills
     }
 
+    /// The effort levels the engine advertises for the session's model, in
+    /// wire spelling, `None` when the engine advertises none.
+    pub fn supported_efforts(&self) -> Option<&[String]> {
+        self.model
+            .capabilities
+            .as_ref()
+            .and_then(|capabilities| capabilities.reasoning_efforts.as_deref())
+    }
+
     /// The session's web-taint flag: the bash gate reads it, `/untaint`
     /// clears it, the web dispatch sets it.
     pub fn taint(&self) -> &Taint {
@@ -825,7 +818,64 @@ pub fn parse_slash_command(input: &str) -> Option<Slash> {
         ),
         _ => None,
     })
+    .or_else(|| match input.strip_prefix("/effort") {
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => Some(
+            Slash::Effort((!rest.trim().is_empty()).then(|| rest.trim().to_owned())),
+        ),
+        _ => None,
+    })
     .or_else(|| parse_skill_command(input))
+}
+
+/// `/effort`: with no argument, print the current effort and the levels the
+/// engine advertises; `default` restores the effort the process started with;
+/// any other argument sets the level. A level the engine does not advertise
+/// fails here, so the session does not send a request the engine would reject.
+pub fn effort_command(state: &mut AgentState, arg: Option<&str>) -> anyhow::Result<String> {
+    let Some(arg) = arg else {
+        let current = match state.options.reasoning_effort {
+            Some(effort) => effort.wire_name().to_owned(),
+            None => "server default".to_owned(),
+        };
+        return Ok(match state.supported_efforts() {
+            Some(supported) => {
+                format!(
+                    "reasoning effort: {current} · engine supports: {}",
+                    supported.join(", ")
+                )
+            }
+            None => format!("reasoning effort: {current} · engine reports no effort levels"),
+        });
+    };
+    if arg.eq_ignore_ascii_case("default") {
+        state.options.reasoning_effort = state.default_effort;
+        return Ok(match state.default_effort {
+            Some(effort) => {
+                format!("reasoning effort: {} (process default)", effort.wire_name())
+            }
+            None => "reasoning effort: server default".to_owned(),
+        });
+    }
+    let effort = match ReasoningEffort::from_str(arg, true) {
+        Ok(effort) => effort,
+        Err(_) => anyhow::bail!(
+            "unknown effort '{arg}'; use one of: none, minimal, low, medium, high, xhigh, max, default"
+        ),
+    };
+    let name = effort.wire_name();
+    if let Some(supported) = state.supported_efforts()
+        && !supported
+            .iter()
+            .any(|level| level.eq_ignore_ascii_case(name))
+    {
+        anyhow::bail!(
+            "reasoning effort '{name}' is not supported by {}; supported: {}",
+            state.model.id,
+            supported.join(", ")
+        );
+    }
+    state.options.reasoning_effort = Some(effort);
+    Ok(format!("reasoning effort: {name}"))
 }
 
 /// Build the system prompt: role, tool list, guidelines, project context

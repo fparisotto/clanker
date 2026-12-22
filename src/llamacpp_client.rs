@@ -229,6 +229,20 @@ pub struct Model {
     #[serde(default)]
     pub meta: BTreeMap<String, Value>,
 
+    #[serde(default)]
+    pub capabilities: Option<ModelCapabilities>,
+
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// The capabilities block of a model entry, kept as raw wire text so an
+/// engine that advertises a level clanker does not know still parses.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelCapabilities {
+    #[serde(default, deserialize_with = "effort_list")]
+    pub reasoning_efforts: Option<Vec<String>>,
+
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -524,6 +538,21 @@ impl Usage {
     }
 }
 
+impl ReasoningEffort {
+    /// Matches the serde name the request carries.
+    pub fn wire_name(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
 impl LlamaCppClient {
     /// The client of the provider at `url`, with the default read timeout.
     pub fn new(url: impl IntoUrl) -> anyhow::Result<Self> {
@@ -751,6 +780,20 @@ fn chunk_shape_is_valid(value: &Value) -> bool {
 
 fn detail_u64(details: &BTreeMap<String, Value>, key: &str) -> Option<u64> {
     details.get(key).and_then(Value::as_u64)
+}
+
+fn effort_list<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(value.as_array().map(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    }))
 }
 
 async fn check_status(response: Response) -> anyhow::Result<Response> {

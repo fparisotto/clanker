@@ -193,6 +193,7 @@ fn model() -> Model {
         created: 0,
         owned_by: Some("test".to_owned()),
         meta: Default::default(),
+        capabilities: None,
         extra: Default::default(),
     }
 }

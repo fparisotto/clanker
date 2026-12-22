@@ -98,6 +98,7 @@ so `chmod 600` it, or prefer `CLANKER_PROVIDER_API_KEY`.
 - `/continue` — open the newest session of this directory, replacing the history.
 - `/copy` — write the history to a new session file under a new id, and print the command that opens it.
 - `/dump` — write the session state to `clanker-state-<timestamp>.json`.
+- `/effort [level|default]` — switch the reasoning effort of the session's model; no argument prints the current one, `default` restores the process default.
 - `/name [text]` — name the session, or print the current name.
 - `/new` — start a fresh session; the old file is left as it is.
 - `/resume <id>` — open the session whose id this names, by prefix.

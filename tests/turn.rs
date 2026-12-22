@@ -35,6 +35,7 @@ fn new_state(root_dir: &Path) -> Arc<Mutex<AgentState>> {
         created: 0,
         owned_by: Some("test".to_owned()),
         meta: Default::default(),
+        capabilities: None,
         extra: Default::default(),
     };
     let state = AgentState::new(
