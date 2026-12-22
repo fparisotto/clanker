@@ -93,14 +93,14 @@ fn text_of(result: Result<ToolOutput, String>) -> ToolCallResult {
     result.map(|output| output.text)
 }
 
-/// The structured data of a dispatch result.
-async fn data_of(
+/// The full model-facing output of a dispatch result.
+async fn output_of(
     policy: ToolPolicy,
     root: &Path,
     name: &str,
     args: Value,
-) -> Result<Option<Value>, String> {
-    Ok(handle_tool_call(
+) -> Result<ToolOutput, String> {
+    handle_tool_call(
         policy,
         SchemaMode::Standard,
         root,
@@ -115,8 +115,17 @@ async fn data_of(
             scratch_dir: None,
         },
     )
-    .await?
-    .data)
+    .await
+}
+
+/// The structured data of a dispatch result.
+async fn data_of(
+    policy: ToolPolicy,
+    root: &Path,
+    name: &str,
+    args: Value,
+) -> Result<Option<Value>, String> {
+    Ok(output_of(policy, root, name, args).await?.data)
 }
 
 /// A gate that answers every command with `decision`, the renderer-shaped
@@ -201,6 +210,65 @@ async fn test_tool_call_list_dir() -> anyhow::Result<()> {
     assert!(lines.len() == 2);
     assert!(lines[0].ends_with("file1.txt"));
     assert!(lines[1].ends_with("file2.txt"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_list_dir_bounds_entries_and_model_facing_output() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    for index in 0..1_500 {
+        std::fs::write(
+            tempdir
+                .path()
+                .join(format!("file-{index:04}-with-a-long-name.txt")),
+            "x",
+        )?;
+    }
+    let output = output_of(
+        ToolPolicy::Full,
+        tempdir.path(),
+        TOOL_LIST_DIR,
+        json!({"path": tempdir.path()}),
+    )
+    .await
+    .expect("list dir");
+    let data = output.data.expect("list data");
+    let entries = data["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 200);
+    assert_eq!(data["total_entries"], json!(1_500));
+    assert_eq!(data["truncated"], json!(true));
+    assert!(output.text.len() <= 50 * 1024, "text was not capped");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_list_dir_spills_oversized_structured_json() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    for index in 0..200 {
+        std::fs::write(
+            tempdir
+                .path()
+                .join(format!("file-{index:04}-{}", "n".repeat(240))),
+            "x",
+        )?;
+    }
+    let output = output_of(
+        ToolPolicy::Full,
+        tempdir.path(),
+        TOOL_LIST_DIR,
+        json!({"path": tempdir.path()}),
+    )
+    .await
+    .expect("list dir");
+    assert!(output.text.len() <= 50 * 1024);
+    let data = output.data.expect("list data");
+    assert!(data.to_string().len() <= 50 * 1024);
+    assert_eq!(data["truncated"], json!(true));
+    assert!(data["entries"].as_array().expect("entries").is_empty());
+    let path = data["spill_path"].as_str().expect("JSON spill path");
+    let spilled = std::fs::read_to_string(path)?;
+    assert!(spilled.contains("file-0000-"));
+    std::fs::remove_file(path)?;
     Ok(())
 }
 

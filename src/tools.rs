@@ -101,6 +101,9 @@ const GREP_MAX_LINE_CHARS: usize = 500;
 const BASH_MAX_OUTPUT_LINES: usize = 500;
 const BASH_MAX_OUTPUT_BYTES: usize = 30 * 1024;
 const WEB_FETCH_MAX_BYTES: usize = 50 * 1024;
+const LIST_DIR_MAX_ENTRIES: usize = 200;
+const LIST_DIR_MAX_ERRORS: usize = 20;
+const LIST_DIR_MAX_OUTPUT_BYTES: usize = 50 * 1024;
 
 /// The most characters one `web_search` result's text carries: the client
 /// caps every field, and this bounds their sum.
@@ -108,6 +111,7 @@ const MAX_SEARCH_TEXT_BYTES: usize = 32 * 1024;
 const MAX_WEB_ATTR_CHARS: usize = 2048;
 const WEB_FETCH_TITLE_MAX_CHARS: usize = 1024;
 const WEB_FETCH_URL_MAX_CHARS: usize = 4096;
+const WEB_ERROR_MAX_BYTES: usize = 4 * 1024;
 
 /// The error of a `bash` call on a host with no bash program.
 pub const NO_BASH: &str =
@@ -264,7 +268,8 @@ total_exact, at_eof}",
         (
             TOOL_LIST_DIR,
             OutputSchema {
-                doc: "{path, entries: [{name, is_dir}], errors}",
+                doc: "{path, entries: [{name, is_dir}], errors, truncated?, total_entries?, \
+                      total_errors?, spill_path?, spill_error?}",
             },
         ),
         (
@@ -334,13 +339,19 @@ pub const BLOCKED: &str = "Command blocked by the user. The command did not run.
 pub const INTERRUPTED: &str = "Interrupted by the user. This call did not run. \
     Do not retry it, report the interruption to the user and ask what to do.";
 
+/// The tool result used when an agent or UI failure ends a turn with an
+/// unanswered tool call. The result was not recorded, and repeating the call
+/// can have side effects.
+pub const TOOL_CALL_ABORTED: &str = "The agent turn ended before this tool call's result was \
+    recorded. Do not retry it automatically; ask the user before repeating it.";
+
 /// The error a `bash` call returns when approval is required but nobody can
 /// answer: the one-shot `prompt` turn in ask mode. The agent loop turns it
-/// into a turn failure instead of a tool result the model could retry.
+/// into a turn failure and an explicit non-retryable tool answer.
 pub const APPROVAL_UNAVAILABLE: &str = "bash approval is required, and this one-shot run has no \
     terminal to ask in. Run 'clanker chat', pass --profile read-only, or pass --yolo.";
 
-/// The tools one profile can gate: the write trio and the web pair.
+/// The tools a restricted profile can refuse before dispatch.
 const GATED_TOOLS: &[&str] = &[
     TOOL_WRITE_FILE,
     TOOL_EDIT_FILE,
@@ -1834,7 +1845,9 @@ fn list_dir_tool(mode: SchemaMode) -> FunctionTool {
         name: TOOL_LIST_DIR.to_owned(),
         description: format!(
             "List the entries of a directory, sorted by path. Directory names end with '/'. Entries that \
-            .gitignore excludes and the .git directory are not listed.{}",
+            .gitignore excludes and the .git directory are not listed. Returns at most {LIST_DIR_MAX_ENTRIES} \
+            entries and {LIST_DIR_MAX_ERRORS} walk errors; larger results are truncated and may spill to a \
+            temp file. Structured results include truncation metadata when applicable.{}",
             output_shape_line(TOOL_LIST_DIR)
         ),
         parameters: Some(tool_schema::<ListDirArgs>(mode)),
@@ -2852,30 +2865,41 @@ fn list_dir_blocking(path: &str) -> Result<ToolOutput, String> {
         .build();
     let mut entries: Vec<DirEntry> = Vec::new();
     let mut errors = Vec::new();
+    let mut total_entries = 0usize;
+    let mut total_errors = 0usize;
     for entry_result in walker {
         match entry_result {
             Ok(entry) if entry.depth() == 0 => {}
             Ok(entry) => {
-                let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-                let name = entry
-                    .path()
-                    .strip_prefix(path)
-                    .unwrap_or(entry.path())
-                    .display()
-                    .to_string();
-                entries.push(DirEntry {
-                    display: entry.path().display().to_string(),
-                    name,
-                    is_dir,
-                });
+                total_entries = total_entries.saturating_add(1);
+                if entries.len() < LIST_DIR_MAX_ENTRIES {
+                    let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+                    let name = entry
+                        .path()
+                        .strip_prefix(path)
+                        .unwrap_or(entry.path())
+                        .display()
+                        .to_string();
+                    entries.push(DirEntry {
+                        display: entry.path().display().to_string(),
+                        name,
+                        is_dir,
+                    });
+                }
             }
-            Err(err) => errors.push(err.to_string()),
+            Err(err) => {
+                total_errors = total_errors.saturating_add(1);
+                if errors.len() < LIST_DIR_MAX_ERRORS {
+                    errors.push(err.to_string());
+                }
+            }
         }
     }
     entries.sort_by(|a, b| a.display.cmp(&b.display));
+    let truncated = total_entries > entries.len() || total_errors > errors.len();
 
     let mut output = String::new();
-    if entries.is_empty() {
+    if entries.is_empty() && total_entries == 0 {
         output.push_str("(Directory is empty)\n");
     }
     for entry in &entries {
@@ -2888,16 +2912,76 @@ fn list_dir_blocking(path: &str) -> Result<ToolOutput, String> {
             output.push_str(&format!("{err}\n"));
         }
     }
+    if truncated {
+        output.push_str(&format!(
+            "[... showing {} of {total_entries} entries and {} of {total_errors} errors ...]\n",
+            entries.len(),
+            errors.len()
+        ));
+    }
+
+    let mut spill_path = None;
+    if output.len() > LIST_DIR_MAX_OUTPUT_BYTES {
+        let full = output;
+        match crate::spill::write("list-dir", "txt", full.as_bytes()) {
+            Ok(path) => {
+                let path = path.display().to_string();
+                output = fit_framed_text(
+                    "",
+                    &full,
+                    &format!("\n[... listing truncated; full output at {path}]"),
+                    LIST_DIR_MAX_OUTPUT_BYTES,
+                );
+                spill_path = Some(path);
+            }
+            Err(err) => {
+                output = fit_framed_text(
+                    "",
+                    &full,
+                    &format!("\n[... listing truncated; full output could not be written: {err}]"),
+                    LIST_DIR_MAX_OUTPUT_BYTES,
+                );
+            }
+        }
+    }
+
+    let mut data = json!({
+        "path": path,
+        "entries": entries.iter().map(|entry| json!({
+            "name": entry.name,
+            "is_dir": entry.is_dir,
+        })).collect::<Vec<_>>(),
+        "errors": errors,
+    });
+    if truncated || spill_path.is_some() {
+        data["truncated"] = json!(true);
+        data["total_entries"] = json!(total_entries);
+        data["total_errors"] = json!(total_errors);
+    }
+    if let Some(path) = spill_path {
+        data["spill_path"] = json!(path);
+    }
+    if data.to_string().len() > LIST_DIR_MAX_OUTPUT_BYTES {
+        let serialized = data.to_string();
+        let mut bounded = json!({
+            "path": path,
+            "entries": [],
+            "errors": [],
+            "truncated": true,
+            "total_entries": total_entries,
+            "total_errors": total_errors,
+        });
+        match crate::spill::write("list-dir", "json", serialized.as_bytes()) {
+            Ok(path) => bounded["spill_path"] = json!(path.display().to_string()),
+            Err(err) => {
+                bounded["spill_error"] = json!(clip_chars(&err.to_string(), 200).to_owned());
+            }
+        }
+        data = bounded;
+    }
     Ok(ToolOutput {
         text: output,
-        data: Some(json!({
-            "path": path,
-            "entries": entries.iter().map(|entry| json!({
-                "name": entry.name,
-                "is_dir": entry.is_dir,
-            })).collect::<Vec<_>>(),
-            "errors": errors,
-        })),
+        data: Some(data),
     })
 }
 
@@ -3122,6 +3206,17 @@ fn edit_file_sync(
 // provenance wrapper marks every web result as data; the tainted flag and the
 // gate below are the load-bearing layer, the wrapper is the cheap one.
 // ---------------------------------------------------------------------------
+/// Wrap an already formatted model-facing body without a byte cap. Callers
+/// that need truncation use [`wrap_untrusted_capped`].
+pub(crate) fn wrap_untrusted(source: &str, body: &str) -> String {
+    format!(
+        "<untrusted_content source=\"{}\">\n{}\n</untrusted_content>\n{}",
+        escape_attr(source),
+        escape_xml(body),
+        UNTRUSTED_FOOTER
+    )
+}
+
 /// Wrap the model-facing text of a web tool result: the content inside an
 /// XML-escaped block that names its source, then the footer that states the
 /// rule once. The codemode `data` value stays clean: only `text` is wrapped.
@@ -3173,6 +3268,9 @@ async fn web_search_output(
         ));
     }
     let domains = args.domain_filter.clone().unwrap_or_default();
+    let query = clip_chars(&args.query, MAX_WEB_ATTR_CHARS);
+    let attrs = format!("query=\"{}\"", escape_attr(query));
+    taint.set();
     let output = web_search::search(
         web,
         base,
@@ -3181,8 +3279,10 @@ async fn web_search_output(
         args.recency_filter.as_deref(),
         &domains,
     )
-    .await?;
-    taint.set();
+    .await
+    .map_err(|err| {
+        wrap_untrusted_capped(TOOL_WEB_SEARCH, &attrs, &err, "", WEB_ERROR_MAX_BYTES).0
+    })?;
 
     let mut text = String::new();
     if !output.answers.is_empty() {
@@ -3205,8 +3305,6 @@ async fn web_search_output(
             ));
         }
     }
-    let query = clip_chars(&args.query, MAX_WEB_ATTR_CHARS);
-    let attrs = format!("query=\"{}\"", escape_attr(query));
     let (wrapped, _, truncated) = wrap_untrusted_capped(
         TOOL_WEB_SEARCH,
         &attrs,
@@ -3248,8 +3346,14 @@ async fn web_fetch_output(
     args: &WebFetchArgs,
 ) -> Result<ToolOutput, String> {
     let url = Url::parse(&args.url).map_err(|err| format!("Invalid URL '{}': {err}", args.url))?;
-    let result = web_fetch::fetch_page(web, &url, &web_fetch::Limits::default()).await?;
+    let error_url = clip_chars(&args.url, WEB_FETCH_URL_MAX_CHARS);
+    let error_attrs = format!("url=\"{}\"", escape_attr(error_url));
     taint.set();
+    let result = web_fetch::fetch_page(web, &url, &web_fetch::Limits::default())
+        .await
+        .map_err(|err| {
+            wrap_untrusted_capped(TOOL_WEB_FETCH, &error_attrs, &err, "", WEB_ERROR_MAX_BYTES).0
+        })?;
 
     let total_bytes = result.content.len();
     let title = clip_chars(&result.title, WEB_FETCH_TITLE_MAX_CHARS).to_owned();

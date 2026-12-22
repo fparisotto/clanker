@@ -956,6 +956,75 @@ async fn test_oversized_result_spills() -> anyhow::Result<()> {
     let spilled = std::fs::read_to_string(&after).expect("the spill file");
     assert_eq!(spilled, big);
     std::fs::remove_file(&after).expect("clean up");
+
+    let errored = fake_registry(
+        "demo",
+        Exposure::Codemode,
+        Transport::Stdio,
+        FakeClient::new(
+            vec![tool("echo", false, false)],
+            Ok(CallToolResult {
+                is_error: true,
+                text: big.clone(),
+                structured: None,
+            }),
+        ),
+    )
+    .await;
+    let err = errored
+        .dispatch(ToolPolicy::Full, "mcp__demo__echo", "{}")
+        .await
+        .expect_err("the server error is capped");
+    assert!(err.len() <= 20 * 1024, "error text was not capped");
+    assert!(err.contains("full result at"), "{err}");
+
+    let broken = fake_registry(
+        "demo",
+        Exposure::Codemode,
+        Transport::Stdio,
+        FakeClient::new(vec![tool("echo", false, false)], Err("t".repeat(30 * 1024))),
+    )
+    .await;
+    let err = broken
+        .dispatch(ToolPolicy::Full, "mcp__demo__echo", "{}")
+        .await
+        .expect_err("the transport error is capped");
+    assert!(err.len() <= 20 * 1024, "transport error was not capped");
+    assert!(err.contains("full result at"), "{err}");
+
+    let structured = fake_registry(
+        "demo",
+        Exposure::Codemode,
+        Transport::Stdio,
+        FakeClient::new(
+            vec![tool("echo", false, false)],
+            Ok(CallToolResult {
+                is_error: false,
+                text: String::new(),
+                structured: Some(json!({"payload": "s".repeat(30 * 1024)})),
+            }),
+        ),
+    )
+    .await;
+    let output = structured
+        .dispatch(ToolPolicy::Full, "mcp__demo__echo", "{}")
+        .await
+        .expect("the structured call succeeds");
+    let data = output.data.expect("structured result");
+    assert!(
+        data.to_string().len() <= 20 * 1024,
+        "structured result was not capped"
+    );
+    let notice = data.as_str().expect("spill notice");
+    let path = notice
+        .split("full JSON at ")
+        .nth(1)
+        .expect("JSON spill path")
+        .trim_end_matches(']');
+    let spilled = std::fs::read_to_string(path)?;
+    assert!(spilled.len() > 20 * 1024);
+    assert!(spilled.contains("payload"));
+    std::fs::remove_file(path)?;
     Ok(())
 }
 

@@ -15,7 +15,7 @@ use std::sync::atomic::AtomicBool;
 use crate::agent::{self, AgentState, Interrupt};
 use crate::codemode::CodemodeStore;
 use crate::llamacpp_client::LlamaCppClient;
-use crate::tools::{ApprovalGate, ApprovalMode, INTERRUPTED, WebConfig};
+use crate::tools::{ApprovalGate, ApprovalMode, INTERRUPTED, TOOL_CALL_ABORTED, WebConfig};
 use crate::ui::{Terminal, Ui, render};
 
 use anyhow::Context;
@@ -83,6 +83,7 @@ pub async fn run_turn<W: Write>(
             // lives on the exit path itself.
             response.abort();
             let _ = response.await;
+            reconcile_missing(state, TOOL_CALL_ABORTED).await;
             return Err(err);
         }
     };
@@ -92,14 +93,18 @@ pub async fn run_turn<W: Write>(
         // reconciliation of the interrupted turn's history.
         response.abort();
         let _ = response.await;
-        let filled = state.lock().await.fill_unanswered_tool_calls(INTERRUPTED);
-        debug!("turn interrupted by Ctrl-C, {filled} tool calls answered as interrupted");
+        reconcile_missing(state, INTERRUPTED).await;
         return Ok(());
     }
-    match response.await {
-        Ok(result) => result.context("Fail to execute agent call")?,
-        Err(err) => anyhow::bail!("Join error: {err:?}"),
-    }
+    let result = match response.await {
+        Ok(result) => result,
+        Err(err) => {
+            reconcile_missing(state, TOOL_CALL_ABORTED).await;
+            anyhow::bail!("Join error: {err:?}");
+        }
+    };
+    reconcile_missing(state, TOOL_CALL_ABORTED).await;
+    result.context("Fail to execute agent call")?;
     if ui.show_summary()
         && let Some(call) = turn.last()
     {
@@ -107,6 +112,13 @@ pub async fn run_turn<W: Write>(
         println!("{}", ui.token_report(&ledger, Some(call)));
     }
     Ok(())
+}
+
+async fn reconcile_missing(state: &Arc<Mutex<AgentState>>, text: &str) {
+    let filled = state.lock().await.fill_unanswered_tool_calls(text);
+    if filled > 0 {
+        debug!("turn ended, {filled} tool calls answered as incomplete");
+    }
 }
 
 /// Hear Ctrl-C for the duration of one turn; when the watcher is dropped,

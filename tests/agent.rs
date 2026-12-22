@@ -16,10 +16,11 @@ use clanker::llamacpp_client::{
     Usage, parse_sse_line,
 };
 use clanker::mcp::McpRegistry;
+use clanker::session::{self, Opened};
 use clanker::skills::{Skill, SkillRegistry, SkillScope};
 use clanker::tools::{
     APPROVAL_UNAVAILABLE, ApprovalGate, ApprovalMode, BLOCKED, Decision, INTERRUPTED, SchemaMode,
-    ToolPolicy, WebConfig,
+    TOOL_CALL_ABORTED, ToolPolicy, WebConfig,
 };
 use common::gate_answering;
 use common::{fake_server, fake_server_with_responses, fake_status_server, summary_body, usage};
@@ -85,6 +86,16 @@ fn new_state_in(root_dir: &Path, policy: ToolPolicy, mode: SchemaMode) -> Arc<Mu
     );
     state.push_message(ChatMessage::user_message("read both files"));
     Arc::new(Mutex::new(state))
+}
+
+async fn new_logged_state(root_dir: &Path) -> Arc<Mutex<AgentState>> {
+    let state = new_state(root_dir, ToolPolicy::Full);
+    {
+        let mut guard = state.lock().await;
+        guard.open(Opened::fresh(root_dir, root_dir, None));
+        guard.push_message(ChatMessage::user_message("read both files"));
+    }
+    state
 }
 
 #[tokio::test]
@@ -1934,8 +1945,8 @@ async fn test_execute_yolo_gate_runs_the_bash_command() -> anyhow::Result<()> {
 #[tokio::test]
 async fn test_execute_unattended_ask_gate_fails_the_turn() -> anyhow::Result<()> {
     // The one-shot `prompt` turn in ask mode: no terminal, nobody can answer.
-    // The turn fails with the approval error — the process exits 1 — and the
-    // command never runs; the model gets no retryable tool result.
+    // The turn fails with the approval error; reconciliation answers the call
+    // in history without running the command.
     let tempdir = tempfile::tempdir()?;
     let marker = tempdir.path().join("marker");
     let args = json!({"command": format!("touch {}", marker.display())}).to_string();
@@ -1943,7 +1954,7 @@ async fn test_execute_unattended_ask_gate_fails_the_turn() -> anyhow::Result<()>
     let (url, server) = fake_server(vec![first]).await?;
 
     let client = LlamaCppClient::new(url.as_str())?;
-    let state = new_state(tempdir.path(), ToolPolicy::Full);
+    let state = new_logged_state(tempdir.path()).await;
     let (tx, mut rx) = mpsc::channel(100);
     let err = execute(
         state.clone(),
@@ -1963,7 +1974,32 @@ async fn test_execute_unattended_ask_gate_fails_the_turn() -> anyhow::Result<()>
             results += 1;
         }
     }
-    assert_eq!(results, 0, "no tool result: the turn failed instead");
+    assert_eq!(results, 0, "no tool result event: the turn failed instead");
+    let (history, log_path) = {
+        let guard = state.lock().await;
+        let history = guard.history().cloned().collect::<Vec<_>>();
+        let log_path = guard.log().expect("the session log").path().to_owned();
+        (history, log_path)
+    };
+    assert!(
+        unanswered(&history).is_empty(),
+        "the failed turn left an unanswered call: {history:?}"
+    );
+    assert!(
+        history.iter().any(|message| {
+            message.tool_call_id.as_deref() == Some("call_bash")
+                && message.content == APPROVAL_UNAVAILABLE
+        }),
+        "the approval failure must answer the call: {history:?}"
+    );
+    let restored = session::load(&log_path)?;
+    assert!(
+        restored.messages.iter().any(|message| {
+            message.tool_call_id.as_deref() == Some("call_bash")
+                && message.content == APPROVAL_UNAVAILABLE
+        }),
+        "the answer must be in the append-only log"
+    );
     assert!(
         !tokio::fs::try_exists(&marker).await?,
         "an unapproved command never runs"
@@ -1985,7 +2021,7 @@ async fn test_execute_nested_unattended_approval_fails_the_turn() -> anyhow::Res
     let (url, server) = fake_server(vec![first]).await?;
 
     let client = LlamaCppClient::new(url.as_str())?;
-    let state = new_state(tempdir.path(), ToolPolicy::Full);
+    let state = new_logged_state(tempdir.path()).await;
     let (tx, mut rx) = mpsc::channel(100);
     let err = execute(
         state.clone(),
@@ -1998,6 +2034,18 @@ async fn test_execute_nested_unattended_approval_fails_the_turn() -> anyhow::Res
     .await
     .expect_err("nested approval failure must fail the turn");
     assert_eq!(err.to_string(), APPROVAL_UNAVAILABLE);
+    let history = state.lock().await.history().cloned().collect::<Vec<_>>();
+    assert!(
+        unanswered(&history).is_empty(),
+        "the nested failure left an unanswered outer call: {history:?}"
+    );
+    assert!(
+        history.iter().any(|message| {
+            message.tool_call_id.as_deref() == Some("call_cm")
+                && message.content == APPROVAL_UNAVAILABLE
+        }),
+        "the outer codemode call must also have an answer: {history:?}"
+    );
     assert!(!tokio::fs::try_exists(&marker).await?);
     while let Ok(output) = rx.try_recv() {
         assert!(
@@ -2005,6 +2053,46 @@ async fn test_execute_nested_unattended_approval_fails_the_turn() -> anyhow::Res
             "the failed turn must not emit a retryable tool result"
         );
     }
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_execute_closed_event_channel_answers_the_tool_call() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let marker = tempdir.path().join("marker");
+    let args = json!({"command": format!("touch {}", marker.display())}).to_string();
+    let first = sse(&[tool_call("call_closed", "bash", &args), tool_calls_done()]);
+    let (url, server) = fake_server(vec![first]).await?;
+    let client = LlamaCppClient::new(url.as_str())?;
+    let state = new_logged_state(tempdir.path()).await;
+    let (tx, rx) = mpsc::channel(100);
+    drop(rx);
+
+    execute(
+        state.clone(),
+        &client,
+        tx,
+        ApprovalGate::yolo(),
+        &CodemodeStore::default(),
+        &WebConfig::default(),
+    )
+    .await
+    .expect_err("the closed UI channel fails the turn");
+
+    let history = state.lock().await.history().cloned().collect::<Vec<_>>();
+    assert!(
+        unanswered(&history).is_empty(),
+        "the closed channel left an unanswered call: {history:?}"
+    );
+    assert!(
+        history.iter().any(|message| {
+            message.tool_call_id.as_deref() == Some("call_closed")
+                && message.content == TOOL_CALL_ABORTED
+        }),
+        "the closed channel must still answer the call: {history:?}"
+    );
+    assert!(!tokio::fs::try_exists(&marker).await?);
     server.await??;
     Ok(())
 }

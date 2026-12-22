@@ -15,8 +15,9 @@ use clanker::codemode::CodemodeStore;
 use clanker::compaction::CompactionSettings;
 use clanker::llamacpp_client::{ChatMessage, LlamaCppClient, Model, Object, RequestOptions};
 use clanker::mcp::McpRegistry;
+use clanker::session::{self, Opened};
 use clanker::skills::SkillRegistry;
-use clanker::tools::{ApprovalMode, SchemaMode, ToolPolicy, WebConfig};
+use clanker::tools::{ApprovalMode, SchemaMode, TOOL_CALL_ABORTED, ToolPolicy, WebConfig};
 use clanker::turn::{Turn, run_turn};
 use clanker::ui::{Terminal, Ui};
 use common::fake_server;
@@ -52,6 +53,7 @@ fn new_state(root_dir: &Path) -> Arc<Mutex<AgentState>> {
         Arc::new(McpRegistry::default()),
     );
     let mut state = state;
+    state.open(Opened::fresh(root_dir, root_dir, None));
     state.push_message(ChatMessage::user_message("run it"));
     Arc::new(Mutex::new(state))
 }
@@ -123,5 +125,21 @@ async fn a_render_failure_leaves_no_detached_agent_task() -> anyhow::Result<()> 
         "the agent task outlived the failed turn: {err:#}"
     );
     let _ = std::fs::remove_file(&marker);
+    let state = state.lock().await;
+    let answer = state
+        .history()
+        .find(|message| message.tool_call_id.as_deref() == Some("call_r"))
+        .expect("the failed render must still reconcile the tool call");
+    assert!(answer.content.contains(TOOL_CALL_ABORTED), "{answer:?}");
+    let log_path = state.log().expect("session log").path().to_owned();
+    drop(state);
+    let restored = session::load(&log_path)?;
+    assert!(
+        restored
+            .messages
+            .iter()
+            .any(|message| message.tool_call_id.as_deref() == Some("call_r")),
+        "the reconciled answer must be persisted"
+    );
     Ok(())
 }

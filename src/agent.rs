@@ -22,8 +22,9 @@ use crate::mcp::{self, McpRegistry};
 use crate::session::{self, SessionLog};
 use crate::skills::{Skill, SkillRegistry, load, skill_roots};
 use crate::tools::{
-    APPROVAL_UNAVAILABLE, ApprovalGate, ApprovalMode, Decision, SchemaMode, TOOL_CODEMODE,
-    TOOL_WEB_SEARCH, TOOL_WRITE_FILE, Taint, ToolContext, ToolPolicy, WebConfig, handle_tool_call,
+    APPROVAL_UNAVAILABLE, ApprovalGate, ApprovalMode, Decision, SchemaMode, TOOL_CALL_ABORTED,
+    TOOL_CODEMODE, TOOL_WEB_SEARCH, TOOL_WRITE_FILE, Taint, ToolContext, ToolPolicy, WebConfig,
+    handle_tool_call,
 };
 
 use anyhow::Context;
@@ -477,13 +478,15 @@ impl AgentState {
         let session::Opened { log, restored } = opened;
         self.log = Some(log);
         self.last_usage = None;
+        self.tokens = TokenLedger::default();
+        self.summary = None;
+        self.file_ops = FileOps::default();
+        self.history.truncate(1);
+        self.taint.clear();
+        self.taint_written = false;
         let Some(restored) = restored else {
-            self.history.truncate(1);
-            self.taint.clear();
-            self.taint_written = false;
             return;
         };
-        self.history.truncate(1);
         self.history.extend(restored.messages);
         self.summary = restored.summary;
         self.file_ops = restored.file_ops;
@@ -508,9 +511,6 @@ impl AgentState {
         );
         let opened = session::Opened::fresh(&self.session_dir()?, &self.root_dir, None);
         self.open(opened);
-        self.summary = None;
-        self.file_ops = FileOps::default();
-        self.tokens = TokenLedger::default();
         Ok(())
     }
 
@@ -704,11 +704,11 @@ impl AgentState {
     }
 
     /// Answer every tool call of the history that has no tool message, with
-    /// `text`, and return how many answers were appended. A turn cut off by
-    /// Ctrl-C stops between an assistant message and the answers of its tool
-    /// calls; chat templates reject a tool call with no answer, so the missing
-    /// answers are written before the session goes back to the prompt. They are
-    /// messages the model sees, so they are persisted like any other.
+    /// `text`, and return how many answers were appended. A terminated turn can
+    /// stop between an assistant message and the answers of its tool calls;
+    /// chat templates reject a tool call with no answer, so the missing answers
+    /// are written before the session goes back to the prompt. They are messages
+    /// the model sees, so they are persisted like any other.
     pub fn fill_unanswered_tool_calls(&mut self, text: &str) -> usize {
         let answered: HashSet<&str> = self
             .history
@@ -1019,8 +1019,29 @@ pub async fn compact(
 
 /// Run turns until the model stops calling tools: stream the response,
 /// dispatch its tool calls, feed the results back, and compact the history
-/// when the context is full. Events go to `event_sender` for the UI.
+/// when the context is full. Events go to `event_sender` for the UI. Every exit
+/// reconciles tool calls left unanswered by an error or a closed event channel.
 pub async fn execute(
+    state: Arc<Mutex<AgentState>>,
+    client: &LlamaCppClient,
+    event_sender: Sender<Output>,
+    gate: ApprovalGate,
+    store: &CodemodeStore,
+    web: &WebConfig,
+) -> anyhow::Result<()> {
+    let result = execute_inner(state.clone(), client, event_sender, gate, store, web).await;
+    let message = match &result {
+        Err(err) if err.to_string() == APPROVAL_UNAVAILABLE => APPROVAL_UNAVAILABLE,
+        _ => TOOL_CALL_ABORTED,
+    };
+    let filled = state.lock().await.fill_unanswered_tool_calls(message);
+    if filled > 0 {
+        debug!("agent task ended, {filled} tool calls answered as incomplete");
+    }
+    result
+}
+
+async fn execute_inner(
     state: Arc<Mutex<AgentState>>,
     client: &LlamaCppClient,
     event_sender: Sender<Output>,

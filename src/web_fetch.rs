@@ -20,6 +20,8 @@ pub const MIN_USEFUL_CONTENT: usize = 500;
 
 /// The body cap of one response, decompressed.
 const BODY_CAP: usize = 5 * 1024 * 1024;
+const MAX_HTML_ELEMENTS: usize = 10_000;
+const HTML_CLEAN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A browser-ish User-Agent: sites serve different documents to clients that
 /// do not identify as one.
@@ -108,7 +110,7 @@ async fn fetch_internal(
     let ct = content_type.as_str();
     Ok(match ct {
         "text/html" | "application/xhtml+xml" => {
-            let (title, markdown) = clean_html(&text, url.as_str())?;
+            let (title, markdown) = clean_html_bounded(text, url.to_string()).await?;
             FetchResult {
                 url: url.to_string(),
                 title,
@@ -128,6 +130,18 @@ async fn fetch_internal(
             ));
         }
     })
+}
+
+async fn clean_html_bounded(html: String, url: String) -> Result<(String, String), String> {
+    let task = tokio::task::spawn_blocking(move || clean_html(&html, &url));
+    match tokio::time::timeout(HTML_CLEAN_TIMEOUT, task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(err)) => Err(format!("HTML cleaning task failed: {err}")),
+        Err(_) => Err(format!(
+            "HTML cleaning exceeded the {} second limit",
+            HTML_CLEAN_TIMEOUT.as_secs()
+        )),
+    }
 }
 
 /// The lowercased media type of a response, without its parameters.
@@ -155,7 +169,7 @@ fn is_text_like(content_type: &str) -> bool {
 /// survives that could run, html2md renders the remainder as markdown.
 fn clean_html(html: &str, url: &str) -> Result<(String, String), String> {
     let config = dom_smoothie::Config {
-        max_elements_to_parse: usize::MAX,
+        max_elements_to_parse: MAX_HTML_ELEMENTS,
         ..Default::default()
     };
     let mut reader = dom_smoothie::Readability::new(html, Some(url), Some(config))

@@ -424,6 +424,39 @@ async fn unconfigured_search_reports_the_configuration_hint() -> anyhow::Result<
 }
 
 #[tokio::test]
+async fn web_search_errors_are_tainted_and_wrapped() -> anyhow::Result<()> {
+    let (url, requests) = fake_web_server(vec![WebResponse::redirect("http://[::1")]).await?;
+    let taint = Taint::default();
+    let err = handle_tool_call(
+        clanker::tools::ToolPolicy::Full,
+        SchemaMode::Standard,
+        Path::new("/"),
+        TOOL_WEB_SEARCH,
+        &json!({ "query": "q" }).to_string(),
+        &ToolContext {
+            gate: &ApprovalGate::yolo(),
+            store: &CodemodeStore::default(),
+            web: &config(&url),
+            taint: &taint,
+            mcp: &McpRegistry::default(),
+            scratch_dir: None,
+        },
+    )
+    .await
+    .expect_err("the malformed redirect fails");
+    assert!(
+        taint.tainted(),
+        "a web attempt must taint before the request"
+    );
+    assert!(
+        err.starts_with("<untrusted_content source=\"web_search\""),
+        "the error must retain provenance: {err}"
+    );
+    requests.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_successful_search_sets_the_taint_flag() -> anyhow::Result<()> {
     let body = json!({ "results": [] });
     let (url, _requests) = fake_web_server(vec![WebResponse::text(

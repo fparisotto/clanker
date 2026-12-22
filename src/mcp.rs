@@ -507,18 +507,18 @@ impl McpRegistry {
                     CALL_TIMEOUT.as_secs()
                 )
             })?
-            .map_err(|err| format!("Tool '{name}' failed: {err}"))?;
+            .map_err(|err| cap_result_text(format!("Tool '{name}' failed: {err}")))?;
         if result.is_error {
             let text = if result.text.trim().is_empty() {
                 "the server reported an error with no message".to_owned()
             } else {
-                result.text
+                cap_result_text(result.text)
             };
             return Err(text);
         }
         Ok(ToolOutput {
             text: cap_result_text(result.text),
-            data: result.structured,
+            data: cap_structured(result.structured),
         })
     }
 
@@ -1391,6 +1391,35 @@ fn map_call_result(result: &Value) -> CallToolResult {
 fn base64_len(data: &str) -> usize {
     let padding = data.ends_with("==") as usize + data.ends_with('=') as usize;
     (data.len() / 4) * 3 - padding.min(data.len() / 4)
+}
+
+/// Keep an ordinary structured value intact. An oversized value is replaced by
+/// a short notice naming the complete JSON spill file; JSON escaping a large
+/// head/tail string could otherwise expand it past the result cap.
+fn cap_structured(value: Option<Value>) -> Option<Value> {
+    value.map(|value| {
+        let serialized = value.to_string();
+        if serialized.len() <= MCP_MAX_RESULT_BYTES {
+            return value;
+        }
+        let total_bytes = serialized.len();
+        let notice = match crate::spill::write("mcp", "json", serialized.as_bytes()) {
+            Ok(path) => format!(
+                "[structured result spilled: {total_bytes} bytes total, full JSON at {}]",
+                path.display()
+            ),
+            Err(err) => format!(
+                "[structured result too large: {total_bytes} bytes total; the full JSON could not \
+                 be written: {err}]"
+            ),
+        };
+        let notice = Value::String(fit_result(notice));
+        if notice.to_string().len() <= MCP_MAX_RESULT_BYTES {
+            notice
+        } else {
+            Value::String("[structured result too large; spill path unavailable]".to_owned())
+        }
+    })
 }
 
 /// Keep head and tail of an oversized result text; the full text spills to a

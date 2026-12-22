@@ -26,6 +26,7 @@ use crate::tools::ToolContext;
 use crate::tools::ToolOutput;
 use crate::tools::ToolPolicy;
 use crate::tools::handle_tool_call;
+use crate::tools::wrap_untrusted;
 use monty::FunctionCall;
 use monty::MontyRun;
 use monty::RunProgress;
@@ -159,6 +160,8 @@ struct RunState {
     /// session store only when the script completes; a failed script's writes
     /// die with the run.
     writes: BTreeMap<String, Option<Value>>,
+
+    untrusted: bool,
 }
 
 /// The limits of one run; `Default` is what production uses.
@@ -411,6 +414,7 @@ pub async fn run(
         suspensions: 0,
         streams: CollectedStreams::default(),
         writes: BTreeMap::new(),
+        untrusted: false,
     };
     let started = Instant::now();
     let progress = runner
@@ -419,7 +423,7 @@ pub async fn run(
             ResourceTracker::new(resource_limits),
             state.writer(),
         )
-        .map_err(|err| shape_failure(err, &state))?;
+        .map_err(|err| shape_failure(err, &state, ctx.taint.tainted()))?;
 
     let outcome = match timeout(
         limits.wall_clock,
@@ -452,14 +456,23 @@ pub async fn run(
         Ok(value) => {
             ctx.store.apply(&state.writes);
             Ok(ToolOutput {
-                text: shape_success(&value, &state, started.elapsed()),
+                text: shape_success(
+                    &value,
+                    &state,
+                    started.elapsed(),
+                    state.untrusted || ctx.taint.tainted(),
+                ),
                 data: None,
             })
         }
         Err(err) if err.message() == Some(APPROVAL_UNAVAILABLE) => {
             Err(APPROVAL_UNAVAILABLE.to_owned())
         }
-        Err(err) => Err(shape_failure(err, &state)),
+        Err(err) => Err(shape_failure(
+            err,
+            &state,
+            state.untrusted || ctx.taint.tainted(),
+        )),
     }
 }
 
@@ -707,6 +720,9 @@ async fn drive_function_call(
     state
         .calls
         .push(format!("{tool_name}({} args)", arg_count(&args)));
+    if matches!(tool_name.as_str(), TOOL_WEB_SEARCH | TOOL_WEB_FETCH) {
+        state.untrusted = true;
+    }
     let result = handle_tool_call(
         dispatch.policy,
         dispatch.mode,
@@ -1126,7 +1142,12 @@ fn edit_file_args(mut args: Value) -> Result<Value, String> {
 
 /// The model-facing result of a completed script. The console output can
 /// carry external tool data, so it is escaped like other untrusted text.
-fn shape_success(value: &MontyObject, state: &RunState, elapsed: Duration) -> String {
+fn shape_success(
+    value: &MontyObject,
+    state: &RunState,
+    elapsed: Duration,
+    untrusted: bool,
+) -> String {
     let reference = value.as_ref();
     let mut output = match reference.as_str() {
         Some(text) => text.to_owned(),
@@ -1138,29 +1159,48 @@ fn shape_success(value: &MontyObject, state: &RunState, elapsed: Duration) -> St
         if !output.is_empty() {
             output.push('\n');
         }
-        output.push_str(&format!(
-            "<console_output>\n{}\n</console_output>",
-            escape_xml(printed.trim_end_matches('\n'))
-        ));
+        if untrusted {
+            output.push_str(&format!(
+                "Console output:\n{}",
+                printed.trim_end_matches('\n')
+            ));
+        } else {
+            output.push_str(&format!(
+                "<console_output>\n{}\n</console_output>",
+                escape_xml(printed.trim_end_matches('\n'))
+            ));
+        }
     }
-    spill_if_large(format!(
+    let output = format!(
         "Script completed\nWall time {:.1} seconds\nOutput:\n{output}",
         elapsed.as_secs_f64()
-    ))
+    );
+    spill_if_large(if untrusted {
+        wrap_untrusted("codemode", &output)
+    } else {
+        output
+    })
 }
 
 /// The model-facing result of a failed script: traceback, partial output, and
 /// the calls already made, whose side effects stand.
-fn shape_failure(err: MontyException, state: &RunState) -> String {
+fn shape_failure(err: MontyException, state: &RunState, untrusted: bool) -> String {
     let mut message = format!("Script failed\n{err}");
     let printed = state.printed();
     if !printed.is_empty() {
         // The complete failure message is capped after the traceback, console
         // output, and call summary have been assembled.
-        message.push_str(&format!(
-            "\n<console_output>\n{}\n</console_output>",
-            escape_xml(printed.trim_end_matches('\n'))
-        ));
+        if untrusted {
+            message.push_str(&format!(
+                "\nConsole output:\n{}",
+                printed.trim_end_matches('\n')
+            ));
+        } else {
+            message.push_str(&format!(
+                "\n<console_output>\n{}\n</console_output>",
+                escape_xml(printed.trim_end_matches('\n'))
+            ));
+        }
     }
     if state.calls.is_empty() {
         message.push_str("\nNo tool calls were made.");
@@ -1173,7 +1213,11 @@ fn shape_failure(err: MontyException, state: &RunState) -> String {
             message.push_str(&format!(" (+{more} more)"));
         }
     }
-    spill_if_large(message)
+    spill_if_large(if untrusted {
+        wrap_untrusted("codemode", &message)
+    } else {
+        message
+    })
 }
 
 /// Keep head and tail of oversized output; the full final message goes to a

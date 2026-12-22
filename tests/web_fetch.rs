@@ -16,6 +16,7 @@ use clanker::ssrf;
 use clanker::tools::ApprovalGate;
 use clanker::tools::Decision;
 use clanker::tools::SchemaMode;
+use clanker::tools::TOOL_BASH;
 use clanker::tools::TOOL_CODEMODE;
 use clanker::tools::TOOL_WEB_FETCH;
 use clanker::tools::Taint;
@@ -520,6 +521,17 @@ async fn the_body_cap_is_enforced() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn html_cleaning_rejects_documents_over_the_element_limit() -> anyhow::Result<()> {
+    let body = format!("<html><body>{}</body></html>", "<div></div>".repeat(10_001));
+    let (url, _requests) = fake_web_server(vec![WebResponse::text("text/html", &body)]).await?;
+    let err = web_fetch::fetch_page(&config(), &Url::parse(&url)?, &web_fetch::Limits::default())
+        .await
+        .expect_err("the document exceeds the element limit");
+    assert!(err.contains("too many elements"), "{err}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_timeout_is_enforced() -> anyhow::Result<()> {
     // A server that accepts and never answers: the timeout must cut the fetch.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -565,6 +577,67 @@ async fn a_successful_fetch_sets_the_taint_flag() -> anyhow::Result<()> {
     .await
     .expect("fetch");
     assert!(taint.tainted());
+    Ok(())
+}
+
+#[tokio::test]
+async fn web_fetch_errors_are_tainted_wrapped_and_gate_bash() -> anyhow::Result<()> {
+    let (url, requests) = fake_web_server(vec![WebResponse::redirect("http://[::1")]).await?;
+    let taint = Taint::default();
+    let err = handle_tool_call(
+        ToolPolicy::Full,
+        SchemaMode::Standard,
+        Path::new("/"),
+        TOOL_WEB_FETCH,
+        &json!({ "url": url }).to_string(),
+        &ToolContext {
+            gate: &ApprovalGate::yolo(),
+            store: &CodemodeStore::default(),
+            web: &config(),
+            taint: &taint,
+            mcp: &McpRegistry::default(),
+            scratch_dir: None,
+        },
+    )
+    .await
+    .expect_err("the malformed redirect fails");
+    assert!(
+        taint.tainted(),
+        "a web attempt must taint before the request"
+    );
+    assert!(
+        err.starts_with("<untrusted_content source=\"web_fetch\""),
+        "the error must retain provenance: {err}"
+    );
+    requests.await??;
+
+    let tempdir = tempfile::tempdir()?;
+    let marker = tempdir.path().join("marker");
+    let command = format!("touch {}", marker.display());
+    let (gate, asked) = gate_answering_yolo(vec![Decision::Block]);
+    let result = handle_tool_call(
+        ToolPolicy::Full,
+        SchemaMode::Standard,
+        tempdir.path(),
+        TOOL_BASH,
+        &json!({"command": command.clone()}).to_string(),
+        &ToolContext {
+            gate: &gate,
+            store: &CodemodeStore::default(),
+            web: &WebConfig::default(),
+            taint: &taint,
+            mcp: &McpRegistry::default(),
+            scratch_dir: None,
+        },
+    )
+    .await;
+    drop(gate);
+    assert!(
+        result.is_err(),
+        "a tainted yolo session must ask before bash"
+    );
+    assert_eq!(asked.await?, [command]);
+    assert!(!tokio::fs::try_exists(marker).await?);
     Ok(())
 }
 

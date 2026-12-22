@@ -6,11 +6,11 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use clanker::agent::{AgentState, Slash, Startup, compact, parse_slash_command};
+use clanker::agent::{AgentState, Slash, Startup, TokenReason, compact, parse_slash_command};
 use clanker::compaction::{CompactionSettings, FileOps, summary_message};
 use clanker::config::{Configuration, Overrides};
 use clanker::llamacpp_client::{
-    ChatMessage, ChatRole, LlamaCppClient, Model, Object, RequestOptions,
+    ChatMessage, ChatRole, LlamaCppClient, Model, Object, RequestOptions, Usage,
 };
 use clanker::mcp::McpRegistry;
 use clanker::session::{self, Request, SessionLog};
@@ -361,6 +361,54 @@ fn test_a_restore_rebuilds_the_system_prompt() -> anyhow::Result<()> {
         "system"
     );
     assert_eq!(resumed.history().count(), 2);
+    Ok(())
+}
+
+#[test]
+fn test_open_resets_previous_accounting_and_compaction_state() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut first = state_in(dir.path())?;
+    first.push_message(ChatMessage::user_message("one"));
+    let path = files(dir.path())?[0].clone();
+    let mut ops = FileOps::default();
+    ops.read.insert("old.txt".to_owned());
+    let summary = summary_message("old summary", &ops);
+    append_to(&path, dir.path()).append_summary(10, "old summary", &ops, &summary);
+
+    let usage: Usage = serde_json::from_value(usage(10, 5, None, 0))?;
+    let mut state = bare()?;
+    state.record_tokens(TokenReason::Agent, &usage);
+    state.record_usage(&usage);
+    state.open(session::Opened::resumed(&path, dir.path())?);
+    let resumed = serde_json::to_value(&state)?;
+    assert!(
+        resumed["tokens"]["rows"]
+            .as_object()
+            .expect("rows")
+            .is_empty()
+    );
+    assert!(resumed["last_usage"].is_null());
+    assert_eq!(resumed["summary"], json!("old summary"));
+    assert_eq!(resumed["file_ops"]["read"], json!(["old.txt"]));
+
+    state.record_tokens(TokenReason::Agent, &usage);
+    state.record_usage(&usage);
+    state.open(session::Opened::fresh(dir.path(), dir.path(), None));
+    let fresh = serde_json::to_value(&state)?;
+    assert!(
+        fresh["tokens"]["rows"]
+            .as_object()
+            .expect("rows")
+            .is_empty()
+    );
+    assert!(fresh["last_usage"].is_null());
+    assert!(fresh["summary"].is_null());
+    assert!(
+        fresh["file_ops"]["read"]
+            .as_array()
+            .expect("read")
+            .is_empty()
+    );
     Ok(())
 }
 
