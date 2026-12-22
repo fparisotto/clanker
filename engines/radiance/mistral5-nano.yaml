@@ -26,6 +26,8 @@ models:
     # (ttm.pages_limit, amdgpu.gttsize).
     placement: expert_tiered
     host-pool-mib: 45056
+    # In VRAM the table displaces experts that then fit nowhere.
+    embedding-placement: ram
     # Text only: the vision tower stays off the card and out of host RAM, and image inputs are
     # refused.
     mm-max-patches: 0
