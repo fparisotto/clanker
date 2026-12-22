@@ -1454,7 +1454,8 @@ async fn test_boot_connects_and_dispatches() -> anyhow::Result<()> {
         mcp_path: Some(path),
         ..configuration()
     };
-    let state = AgentState::boot(
+    let state = AgentState::boot_in(
+        dir.path(),
         model(),
         &config,
         CompactionSettings::for_context_window(65_536),
@@ -1503,7 +1504,8 @@ async fn test_boot_failed_server_warns_without_tools() -> anyhow::Result<()> {
         mcp_path: Some(path),
         ..configuration()
     };
-    let state = AgentState::boot(
+    let state = AgentState::boot_in(
+        dir.path(),
         model(),
         &config,
         CompactionSettings::for_context_window(65_536),

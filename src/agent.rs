@@ -394,15 +394,36 @@ impl AgentState {
         approval: ApprovalMode,
         session: Option<session::Opened>,
     ) -> anyhow::Result<Arc<Mutex<Self>>> {
+        Self::boot_in(
+            Path::new("."),
+            model,
+            configuration,
+            compaction,
+            approval,
+            session,
+        )
+        .await
+    }
+
+    /// Build a session from an explicit project root instead of the current directory.
+    pub async fn boot_in(
+        root: &Path,
+        model: Model,
+        configuration: &Configuration,
+        compaction: CompactionSettings,
+        approval: ApprovalMode,
+        session: Option<session::Opened>,
+    ) -> anyhow::Result<Arc<Mutex<Self>>> {
         let policy = configuration.profile;
         let schema_mode = if configuration.tool_strict {
             SchemaMode::Strict
         } else {
             SchemaMode::Standard
         };
-        let root_dir = tokio::fs::canonicalize(Path::new(".")).await?;
-        let context_files = if tokio::fs::try_exists("AGENTS.md").await? {
-            vec![tokio::fs::canonicalize("AGENTS.md").await?]
+        let root_dir = tokio::fs::canonicalize(root).await?;
+        let agents = root_dir.join("AGENTS.md");
+        let context_files = if tokio::fs::try_exists(&agents).await? {
+            vec![tokio::fs::canonicalize(agents).await?]
         } else {
             vec![]
         };
