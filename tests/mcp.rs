@@ -16,7 +16,7 @@ use serde_json::json;
 use clanker::agent::AgentState;
 use clanker::codemode::CodemodeStore;
 use clanker::compaction::CompactionSettings;
-use clanker::config::{self, Configuration};
+use clanker::config::{self, Configuration, WebConfig};
 use clanker::llamacpp_client::{ChatCompletionTool, Model, Object};
 use clanker::mcp::{
     self, CallFuture, CallToolResult, Exposure, ListFuture, McpClient, McpConfig, McpRegistry,
@@ -24,7 +24,7 @@ use clanker::mcp::{
 };
 use clanker::tools::{
     ApprovalGate, ApprovalMode, SchemaMode, TOOL_CODEMODE, Taint, ToolContext, ToolPolicy,
-    WebConfig, handle_tool_call,
+    handle_tool_call,
 };
 use common::fake_web_server;
 

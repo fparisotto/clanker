@@ -15,40 +15,28 @@
 //! A configured server is operator config, so MCP results carry no web taint.
 //! Profiles filter tools; they do not sandbox the server process or its access.
 
-use std::collections::BTreeMap;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::future::Future;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::llamacpp_client::ChatCompletionTool;
-use crate::llamacpp_client::FunctionTool;
-use crate::tools::ToolOutput;
-use crate::tools::ToolPolicy;
-use crate::tools::parse_tool_args;
+use crate::llamacpp_client::{ChatCompletionTool, FunctionTool};
+use crate::text::{previous_char_boundary, truncate_utf8};
+use crate::tools::{ToolOutput, ToolPolicy, parse_tool_args};
 
 use anyhow::Context;
 use futures_util::StreamExt;
 use reqwest::Url;
-use serde::Deserialize;
-use serde::Serialize;
-use serde_json::Value;
-use serde_json::json;
-use tokio::io::AsyncBufReadExt;
-use tokio::io::AsyncReadExt;
-use tokio::io::AsyncWriteExt;
-use tokio::io::BufReader;
-use tokio::process::Child;
-use tokio::process::ChildStderr;
-use tokio::process::ChildStdin;
-use tokio::process::ChildStdout;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 
@@ -179,6 +167,8 @@ pub struct CallToolResult {
 /// The future of [`McpClient::list_tools`].
 pub type ListFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Vec<RemoteTool>, String>> + Send + 'a>>;
+
+type RpcFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
 
 /// The future of [`McpClient::call`].
 pub type CallFuture<'a> = Pin<Box<dyn Future<Output = Result<CallToolResult, String>> + Send + 'a>>;
@@ -596,36 +586,9 @@ impl StdioClient {
 
 impl McpClient for StdioClient {
     fn list_tools(&self) -> ListFuture<'_> {
-        Box::pin(async move {
-            let mut tools = Vec::new();
-            let mut cursor = None;
-            for _page in 0..MAX_LIST_PAGES {
-                let params = match &cursor {
-                    Some(cursor) => json!({ "cursor": cursor }),
-                    None => json!({}),
-                };
-                let result = self.request("tools/list", params).await?;
-                let page = result
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                for tool in page {
-                    tools.push(remote_tool(&tool)?);
-                }
-                if tools.len() > MAX_TOOLS {
-                    return Err(tools_cap_error());
-                }
-                cursor = result
-                    .get("nextCursor")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                if cursor.is_none() {
-                    break;
-                }
-            }
-            Ok(tools)
-        })
+        Box::pin(list_all_tools(|params| {
+            Box::pin(self.request("tools/list", params))
+        }))
     }
 
     fn call<'a>(&'a self, tool: &'a str, args: Value) -> CallFuture<'a> {
@@ -643,12 +606,7 @@ impl StdioClient {
     /// echoes, then send the initialized notification. Waiting for a reply to
     /// the notification would deadlock.
     async fn initialize(&self) -> Result<(), String> {
-        let params = json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": { "name": "clanker", "version": env!("CARGO_PKG_VERSION") },
-        });
-        let reply = self.request("initialize", params).await?;
+        let reply = self.request("initialize", initialize_params()).await?;
         let _version = reply
             .get("protocolVersion")
             .and_then(Value::as_str)
@@ -812,12 +770,9 @@ impl HttpClient {
     /// of `request` calls it again, and async-fn recursion needs a box.
     fn initialize(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(async move {
-            let params = json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": { "name": "clanker", "version": env!("CARGO_PKG_VERSION") },
-            });
-            let reply = self.request("initialize", params, true).await?;
+            let reply = self
+                .request("initialize", initialize_params(), true)
+                .await?;
             let version = reply
                 .get("protocolVersion")
                 .and_then(Value::as_str)
@@ -831,36 +786,9 @@ impl HttpClient {
 
 impl McpClient for HttpClient {
     fn list_tools(&self) -> ListFuture<'_> {
-        Box::pin(async move {
-            let mut tools = Vec::new();
-            let mut cursor = None;
-            for _page in 0..MAX_LIST_PAGES {
-                let params = match &cursor {
-                    Some(cursor) => json!({ "cursor": cursor }),
-                    None => json!({}),
-                };
-                let result = self.request("tools/list", params, false).await?;
-                let page = result
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                for tool in page {
-                    tools.push(remote_tool(&tool)?);
-                }
-                if tools.len() > MAX_TOOLS {
-                    return Err(tools_cap_error());
-                }
-                cursor = result
-                    .get("nextCursor")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                if cursor.is_none() {
-                    break;
-                }
-            }
-            Ok(tools)
-        })
+        Box::pin(list_all_tools(|params| {
+            Box::pin(self.request("tools/list", params, false))
+        }))
     }
 
     fn call<'a>(&'a self, tool: &'a str, args: Value) -> CallFuture<'a> {
@@ -1078,48 +1006,32 @@ fn parse_config(path: &Path) -> anyhow::Result<BTreeMap<String, McpServerEntry>>
 async fn connect_entry(
     server: &Entry,
 ) -> Result<(Transport, Arc<dyn McpClient>, Vec<RemoteTool>), String> {
-    match server {
-        Entry::Stdio(stdio) => {
-            let client = timeout(CONNECT_TIMEOUT, StdioClient::connect(stdio))
+    let (transport, client) = timeout(CONNECT_TIMEOUT, async {
+        match server {
+            Entry::Stdio(stdio) => StdioClient::connect(stdio)
                 .await
-                .map_err(|_| {
-                    format!(
-                        "connect timed out after {} seconds",
-                        CONNECT_TIMEOUT.as_secs()
-                    )
-                })??;
-            let tools = timeout(LIST_TIMEOUT, client.list_tools())
+                .map(|client| (Transport::Stdio, Arc::new(client) as Arc<dyn McpClient>)),
+            Entry::Http(http) => HttpClient::connect(http)
                 .await
-                .map_err(|_| {
-                    format!(
-                        "tools/list timed out after {} seconds",
-                        LIST_TIMEOUT.as_secs()
-                    )
-                })??;
-            let client: Arc<dyn McpClient> = Arc::new(client);
-            Ok((Transport::Stdio, client, tools))
+                .map(|client| (Transport::Http, Arc::new(client) as Arc<dyn McpClient>)),
         }
-        Entry::Http(http) => {
-            let client = timeout(CONNECT_TIMEOUT, HttpClient::connect(http))
-                .await
-                .map_err(|_| {
-                    format!(
-                        "connect timed out after {} seconds",
-                        CONNECT_TIMEOUT.as_secs()
-                    )
-                })??;
-            let tools = timeout(LIST_TIMEOUT, client.list_tools())
-                .await
-                .map_err(|_| {
-                    format!(
-                        "tools/list timed out after {} seconds",
-                        LIST_TIMEOUT.as_secs()
-                    )
-                })??;
-            let client: Arc<dyn McpClient> = Arc::new(client);
-            Ok((Transport::Http, client, tools))
-        }
-    }
+    })
+    .await
+    .map_err(|_| {
+        format!(
+            "connect timed out after {} seconds",
+            CONNECT_TIMEOUT.as_secs()
+        )
+    })??;
+    let tools = timeout(LIST_TIMEOUT, client.list_tools())
+        .await
+        .map_err(|_| {
+            format!(
+                "tools/list timed out after {} seconds",
+                LIST_TIMEOUT.as_secs()
+            )
+        })??;
+    Ok((transport, client, tools))
 }
 
 /// Validate one entry and expand it: `command` and `url` are mutually
@@ -1301,6 +1213,47 @@ fn expand_home_str(text: &str) -> String {
     expand_home(Path::new(text)).to_string_lossy().into_owned()
 }
 
+fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": {},
+        "clientInfo": { "name": "clanker", "version": env!("CARGO_PKG_VERSION") },
+    })
+}
+
+async fn list_all_tools<'a>(
+    mut request: impl FnMut(Value) -> RpcFuture<'a>,
+) -> Result<Vec<RemoteTool>, String> {
+    let mut tools = Vec::new();
+    let mut cursor = None;
+    for _page in 0..MAX_LIST_PAGES {
+        let params = match &cursor {
+            Some(cursor) => json!({ "cursor": cursor }),
+            None => json!({}),
+        };
+        let result = request(params).await?;
+        let page = result
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for tool in page {
+            tools.push(remote_tool(&tool)?);
+        }
+        if tools.len() > MAX_TOOLS {
+            return Err(tools_cap_error());
+        }
+        cursor = result
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(tools)
+}
+
 /// One advertised tool as the client's shape, reading the annotation hints.
 fn remote_tool(tool: &Value) -> Result<RemoteTool, String> {
     let name = tool
@@ -1413,7 +1366,7 @@ fn cap_structured(value: Option<Value>) -> Option<Value> {
                  be written: {err}]"
             ),
         };
-        let notice = Value::String(fit_result(notice));
+        let notice = Value::String(truncate_utf8(notice, MCP_MAX_RESULT_BYTES));
         if notice.to_string().len() <= MCP_MAX_RESULT_BYTES {
             notice
         } else {
@@ -1451,22 +1404,11 @@ fn cap_result_text(text: String) -> String {
             return candidate;
         }
         if each == 0 {
-            return fit_result(candidate);
+            return truncate_utf8(candidate, MCP_MAX_RESULT_BYTES);
         }
         let overflow = candidate.len() - MCP_MAX_RESULT_BYTES;
         each = each.saturating_sub(overflow / 2 + 1);
     }
-}
-
-fn fit_result(mut text: String) -> String {
-    if text.len() > MCP_MAX_RESULT_BYTES {
-        let mut end = MCP_MAX_RESULT_BYTES;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-    }
-    text
 }
 
 fn cap_section(section: &str) -> String {
@@ -1475,10 +1417,7 @@ fn cap_section(section: &str) -> String {
     }
     let marker = "\n[... section truncated ...]";
     let budget = PROMPT_SECTION_MAX.saturating_sub(marker.len());
-    let end = (0..=budget)
-        .rev()
-        .find(|index| section.is_char_boundary(*index))
-        .unwrap_or(0);
+    let end = previous_char_boundary(section, budget);
     format!("{}{marker}", &section[..end])
 }
 

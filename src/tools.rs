@@ -25,12 +25,14 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use crate::agent::Output;
-use crate::agent::{escape_attr, escape_xml};
 use crate::codemode;
 use crate::codemode::CodemodeStore;
-use crate::config::Configuration;
+use crate::config::WebConfig;
 use crate::llamacpp_client::{ChatCompletionTool, FunctionTool};
 use crate::mcp::{MCP_PREFIX, McpRegistry};
+use crate::text::{
+    clip_chars, escape_attr, escape_xml, next_char_boundary, previous_char_boundary,
+};
 use crate::web_fetch;
 use crate::web_search;
 
@@ -395,17 +397,6 @@ pub struct ApprovalGate {
     ask_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// The web tool configuration: the provider endpoints and the local-address
-/// escape hatch. Built once at startup, then threaded into the session next
-/// to `root_dir`.
-#[derive(Debug, Clone, Default)]
-pub struct WebConfig {
-    pub searxng_url: Option<Url>,
-    pub crawl4ai_url: Option<Url>,
-    pub crawl4ai_token: Option<String>,
-    pub allow_local_fetch: bool,
-}
-
 /// The session plumbing every tool dispatch carries: the approval gate, the
 /// codemode store, the web config, the session's taint flag, the MCP registry
 /// and the optional scratch directory.
@@ -553,29 +544,6 @@ impl ApprovalGate {
     }
 }
 
-impl WebConfig {
-    /// Validate the base URLs once: an invalid endpoint fails at startup, not
-    /// at the first tool call.
-    pub fn from_configuration(configuration: &Configuration) -> anyhow::Result<Self> {
-        let searxng_url = configuration
-            .searxng_url
-            .as_deref()
-            .map(|raw| normalize_base_url(raw, "--searxng-url", "SEARXNG_BASE_URL"))
-            .transpose()?;
-        let crawl4ai_url = configuration
-            .crawl4ai_url
-            .as_deref()
-            .map(|raw| normalize_base_url(raw, "--crawl4ai-url", "CRAWL4AI_BASE_URL"))
-            .transpose()?;
-        Ok(Self {
-            searxng_url,
-            crawl4ai_url,
-            crawl4ai_token: configuration.crawl4ai_token.clone(),
-            allow_local_fetch: configuration.allow_local_fetch,
-        })
-    }
-}
-
 /// Execute one tool call: refuse tools outside the policy, check the JSON
 /// arguments against the schema advertised for the tool, ask the approval
 /// question a `bash` call carries, dispatch. A schema failure is an error the
@@ -652,28 +620,6 @@ where
 {
     serde_json::from_value(args)
         .map_err(|err| format!("Schema for tool '{name}' does not match its arguments: {err}"))
-}
-
-/// Validate a configured provider base URL: http(s) only, no userinfo, query
-/// and fragment dropped, trailing slashes stripped. The URL's own port is
-/// kept.
-fn normalize_base_url(raw: &str, flag: &str, env: &str) -> anyhow::Result<Url> {
-    let mut url =
-        Url::parse(raw).with_context(|| format!("{flag} / {env}: '{raw}' is not a valid URL"))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        anyhow::bail!(
-            "{flag} / {env}: '{raw}' must be an HTTP(S) URL, got scheme '{}'",
-            url.scheme()
-        );
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        anyhow::bail!("{flag} / {env}: '{raw}' must not carry userinfo (user:pass@)");
-    }
-    url.set_query(None);
-    url.set_fragment(None);
-    let path = url.path().trim_end_matches('/').to_owned();
-    url.set_path(&path);
-    Ok(url)
 }
 
 /// A tool result without a structured shape: the text, and nothing else.
@@ -1075,14 +1021,6 @@ pub fn parse_tool_args(name: &str, raw_args: &str) -> Result<Value, String> {
     })
 }
 
-/// The head of `text` up to `max_chars` characters, at a character boundary.
-pub fn clip_chars(text: &str, max_chars: usize) -> &str {
-    match text.char_indices().nth(max_chars) {
-        Some((index, _)) => &text[..index],
-        None => text,
-    }
-}
-
 /// Accept an integer as a number or as a numeric string: models serialize
 /// numbers as strings, the schema allows both.
 pub fn as_u64_lenient(value: &Value) -> Option<u64> {
@@ -1155,10 +1093,7 @@ fn truncate(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
     }
-    let end = (0..=max)
-        .rev()
-        .find(|&i| text.is_char_boundary(i))
-        .unwrap_or(0);
+    let end = previous_char_boundary(text, max);
     format!("{}...", &text[..end])
 }
 
@@ -1470,9 +1405,7 @@ pub fn keep_tail(text: &str, max_lines: usize, max_bytes: usize) -> String {
     let rendered = if complete {
         text.to_owned()
     } else if let (true, Some(last)) = (kept.is_empty(), text.lines().last()) {
-        let start = (last.len().saturating_sub(max_bytes)..last.len())
-            .find(|&i| last.is_char_boundary(i))
-            .unwrap_or(last.len());
+        let start = next_char_boundary(last, last.len().saturating_sub(max_bytes));
         format!(
             "[Output truncated: showing the end of the last line, {total_lines} lines in total]\n{}",
             &last[start..]
@@ -1501,12 +1434,11 @@ fn bound_encoded(text: String, max_bytes: usize) -> String {
     if max_bytes <= OUTPUT_TRUNCATION_MARKER.len() {
         return OUTPUT_TRUNCATION_MARKER[..max_bytes].to_owned();
     }
-    let mut start = text
-        .len()
-        .saturating_sub(max_bytes - OUTPUT_TRUNCATION_MARKER.len());
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
-    }
+    let start = next_char_boundary(
+        &text,
+        text.len()
+            .saturating_sub(max_bytes - OUTPUT_TRUNCATION_MARKER.len()),
+    );
     format!("{OUTPUT_TRUNCATION_MARKER}{}", &text[start..])
 }
 
@@ -1521,19 +1453,11 @@ fn bound_tail(rendered: String, max_bytes: usize) -> String {
     if marker.len() >= max_bytes {
         return bound_encoded(rendered, max_bytes);
     }
-    let mut start = content.len().saturating_sub(max_bytes - marker.len());
-    while start < content.len() && !content.is_char_boundary(start) {
-        start += 1;
-    }
+    let start = next_char_boundary(
+        content,
+        content.len().saturating_sub(max_bytes - marker.len()),
+    );
     format!("{marker}{}", &content[start..])
-}
-
-fn previous_char_boundary(text: &str, mut index: usize) -> usize {
-    index = index.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
 }
 
 fn fit_framed_text(prefix: &str, body: &str, trailer: &str, max_bytes: usize) -> String {
@@ -1542,10 +1466,7 @@ fn fit_framed_text(prefix: &str, body: &str, trailer: &str, max_bytes: usize) ->
         return full;
     }
     let budget = max_bytes.saturating_sub(prefix.len() + trailer.len());
-    let end = (0..=budget)
-        .rev()
-        .find(|index| body.is_char_boundary(*index))
-        .unwrap_or(0);
+    let end = previous_char_boundary(body, budget);
     let fitted = format!("{prefix}{}{trailer}", &body[..end]);
     if fitted.len() <= max_bytes {
         fitted
@@ -1739,6 +1660,19 @@ pub fn is_executable(path: &Path) -> bool {
 /// The bash program of this process, `None` when the host has none.
 pub fn bash_program() -> Option<PathBuf> {
     BASH.clone()
+}
+
+/// The bash startup line, or `None` when the policy does not enable bash.
+/// The resolver is called only for policies that enable bash.
+pub fn bash_line(
+    policy: ToolPolicy,
+    resolve_bash: impl FnOnce() -> Option<PathBuf>,
+) -> anyhow::Result<Option<String>> {
+    if !policy.allows(TOOL_BASH) {
+        return Ok(None);
+    }
+    let bash = resolve_bash().context(NO_BASH)?;
+    Ok(Some(format!("bash · {}", bash.display())))
 }
 
 /// Rewrite a generated schema into the shape grammar-constrained decoding asks
@@ -2753,10 +2687,7 @@ async fn read_file_output(args: &ReadFileArgs) -> Result<ToolOutput, String> {
         };
         // Take the cut at a character boundary, so the character that crosses the
         // cap is dropped, not shown as U+FFFD.
-        let end = (0..=line_cap)
-            .rev()
-            .find(|index| text.is_char_boundary(*index))
-            .unwrap_or(0);
+        let end = previous_char_boundary(&text, line_cap);
         let mark = if cut { LINE_CUT_MARK } else { "" };
         let rendered = format!("{:4} | {}{mark}\n", lines, &text[..end]);
         if !collected.is_empty()

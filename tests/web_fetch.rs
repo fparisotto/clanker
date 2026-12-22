@@ -11,6 +11,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use clanker::codemode::CodemodeStore;
+use clanker::config::WebConfig;
 use clanker::mcp::McpRegistry;
 use clanker::ssrf;
 use clanker::tools::ApprovalGate;
@@ -23,7 +24,6 @@ use clanker::tools::Taint;
 use clanker::tools::ToolContext;
 use clanker::tools::ToolOutput;
 use clanker::tools::ToolPolicy;
-use clanker::tools::WebConfig;
 use clanker::tools::handle_tool_call;
 use clanker::web_fetch;
 use common::WebResponse;

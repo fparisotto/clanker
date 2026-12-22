@@ -4,13 +4,13 @@ use std::sync::Arc;
 use clanker::agent::AgentState;
 use clanker::codemode::CodemodeStore;
 use clanker::compaction::CompactionSettings;
-use clanker::config::{Configuration, Overrides};
+use clanker::config::{Configuration, Overrides, WebConfig};
 use clanker::llamacpp_client::{Model, Object};
 use clanker::mcp::McpRegistry;
 use clanker::session;
 use clanker::tools::{
     ApprovalGate, ApprovalMode, SchemaMode, TOOL_EDIT_FILE, TOOL_WRITE_FILE, Taint, ToolContext,
-    ToolPolicy, WebConfig, handle_tool_call,
+    ToolPolicy, handle_tool_call,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;

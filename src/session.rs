@@ -17,8 +17,7 @@ use std::path::{Path, PathBuf};
 
 use crate::compaction::FileOps;
 use crate::llamacpp_client::{ChatMessage, ChatRole};
-use crate::tools::ToolPolicy;
-use crate::ui::Ui;
+use crate::text::{error_line, terminal_ansi};
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
@@ -384,7 +383,7 @@ impl SessionLog {
             return;
         }
         self.failed = true;
-        eprintln!("{}", Ui::new(false, false, ToolPolicy::Full).error(&err));
+        eprintln!("{}", error_line(&err, terminal_ansi()));
     }
 }
 
@@ -475,7 +474,7 @@ pub fn open(request: &Request, root: &Path, cwd: &Path) -> anyhow::Result<Option
     match request {
         Request::Off => Ok(None),
         Request::New { name } => Ok(Some(Opened::fresh(&dir, cwd, name.clone()))),
-        Request::Continue => match newest(&dir)? {
+        Request::Continue => match files(&dir)?.pop() {
             Some(path) => Ok(Some(Opened::from(load(&path)?, cwd))),
             None => Ok(Some(Opened::fresh(&dir, cwd, None))),
         },
@@ -646,11 +645,6 @@ fn files(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
         .collect();
     paths.sort();
     Ok(paths)
-}
-
-/// The path of the newest session file of `dir`, `None` when it holds none.
-fn newest(dir: &Path) -> anyhow::Result<Option<PathBuf>> {
-    Ok(files(dir)?.pop())
 }
 
 /// The header of one session file plus its label: the display name, else the

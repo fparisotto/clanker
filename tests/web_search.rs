@@ -7,13 +7,13 @@ mod common;
 use std::path::Path;
 
 use clanker::codemode::CodemodeStore;
+use clanker::config::WebConfig;
 use clanker::mcp::McpRegistry;
 use clanker::tools::ApprovalGate;
 use clanker::tools::SchemaMode;
 use clanker::tools::TOOL_WEB_SEARCH;
 use clanker::tools::Taint;
 use clanker::tools::ToolContext;
-use clanker::tools::WebConfig;
 use clanker::tools::handle_tool_call;
 use common::WebResponse;
 use common::fake_web_server;

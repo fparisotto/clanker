@@ -254,7 +254,7 @@ fn test_clip() {
 #[test]
 fn test_terminal_controls_are_visible() {
     assert_eq!(
-        clanker::agent::escape_terminal("a\x1b[2J\r\t\n"),
+        clanker::text::escape_terminal("a\x1b[2J\r\t\n"),
         "a\\x1b[2J\\x0d\\x09\n"
     );
 }

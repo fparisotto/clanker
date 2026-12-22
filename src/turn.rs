@@ -14,8 +14,9 @@ use std::sync::atomic::AtomicBool;
 
 use crate::agent::{self, AgentState, Interrupt};
 use crate::codemode::CodemodeStore;
+use crate::config::WebConfig;
 use crate::llamacpp_client::LlamaCppClient;
-use crate::tools::{ApprovalGate, ApprovalMode, INTERRUPTED, TOOL_CALL_ABORTED, WebConfig};
+use crate::tools::{ApprovalGate, ApprovalMode, INTERRUPTED, TOOL_CALL_ABORTED};
 use crate::ui::{Terminal, Ui, render};
 
 use anyhow::Context;

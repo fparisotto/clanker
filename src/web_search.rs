@@ -13,8 +13,9 @@
 
 use std::time::Duration;
 
+use crate::config::WebConfig;
 use crate::ssrf;
-use crate::tools::{WebConfig, clip_chars};
+use crate::text::clip_chars;
 
 use reqwest::Url;
 use serde_json::Value;

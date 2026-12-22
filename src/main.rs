@@ -15,12 +15,12 @@ use chrono::Local;
 use clanker::agent::{self, AgentState, Slash, parse_slash_command};
 use clanker::cli::{CliOptions, SessionOptions};
 use clanker::codemode::CodemodeStore;
-use clanker::config::{Configuration, Overrides, compaction_settings, load};
+use clanker::config::{Configuration, Overrides, WebConfig, compaction_settings, load};
 use clanker::editor::LineEditor;
 use clanker::llamacpp_client::{ChatMessage, LlamaCppClient, Model, pick_model};
 use clanker::session::{self, Request};
 use clanker::skills::{SkillScope, expand_skill_command};
-use clanker::tools::{ApprovalMode, NO_BASH, ToolPolicy, WebConfig, bash_program};
+use clanker::tools::{ApprovalMode, ToolPolicy, bash_line, bash_program};
 use clanker::turn::{Turn, run_turn};
 use clanker::ui::{self, Terminal, Ui, clip, replay};
 use clap::{Parser, Subcommand};
@@ -654,7 +654,9 @@ async fn boot_session(
         configuration.profile,
     )
     .with_approval(approval);
-    println!("{}", ui.notice(&bash_line()?));
+    if let Some(line) = bash_line(configuration.profile, bash_program)? {
+        println!("{}", ui.notice(&line));
+    }
     print_skills(&state, &ui).await;
     print_mcp(&state, &ui).await;
     Ok(Session {
@@ -663,12 +665,6 @@ async fn boot_session(
         state,
         ui,
     })
-}
-
-/// The startup line naming the program that will run the commands.
-fn bash_line() -> anyhow::Result<String> {
-    let bash = bash_program().context(NO_BASH)?;
-    Ok(format!("bash · {}", bash.display()))
 }
 
 /// The startup skills lines: the summary, and when project-scoped skills

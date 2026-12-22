@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 
 use crate::agent::{
     CompactionReport, Interrupt, LastCall, Output, TokenLedger, TokenReason, TokenRow,
-    escape_terminal,
 };
 use crate::editor::{Event, LineEditor};
 use crate::llamacpp_client::{ChatMessage, ChatRole};
-use crate::tools::{ApprovalMode, Decision, TOOL_BASH, ToolPolicy, clip_chars};
+use crate::text::{clip_chars, error_line, escape_terminal, terminal_ansi};
+use crate::tools::{ApprovalMode, Decision, TOOL_BASH, ToolPolicy};
 
 use serde_json::Value;
 use termimad::MadSkin;
@@ -152,8 +152,7 @@ pub enum TurnEnd {
 impl Ui {
     /// Colors are on when stdout is a terminal and `NO_COLOR` is unset.
     pub fn new(show_reasoning: bool, show_summary: bool, profile: ToolPolicy) -> Self {
-        let ansi = io::stdout().is_terminal()
-            && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
+        let ansi = terminal_ansi();
         Self {
             ansi,
             show_reasoning,
@@ -376,8 +375,7 @@ impl Ui {
 
     /// Red error line carrying the full chain of the error.
     pub fn error(&self, err: &anyhow::Error) -> String {
-        let err = escape_terminal(&format!("{err:#}"));
-        self.paint(RED, &format!("✗ {err}"))
+        error_line(err, self.ansi)
     }
 
     /// The approval question of one command: the full command, every line and

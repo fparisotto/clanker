@@ -13,7 +13,7 @@ use crate::codemode::CodemodeStore;
 use crate::compaction::{
     self, CompactionSettings, FileOps, estimate_tokens, find_cut_point, summary_message,
 };
-use crate::config::Configuration;
+use crate::config::{Configuration, WebConfig};
 use crate::llamacpp_client::{
     ChatCompletionTool, ChatMessage, ChatRequest, LlamaCppClient, Model, ReasoningEffort,
     RequestOptions, StreamOptions, Timings, Usage,
@@ -21,9 +21,10 @@ use crate::llamacpp_client::{
 use crate::mcp::{self, McpRegistry};
 use crate::session::{self, SessionLog};
 use crate::skills::{Skill, SkillRegistry, load, skill_roots};
+use crate::text::{escape_attr, escape_terminal, escape_xml};
 use crate::tools::{
     APPROVAL_UNAVAILABLE, ApprovalGate, ApprovalMode, Decision, SchemaMode, TOOL_CALL_ABORTED,
-    TOOL_CODEMODE, TOOL_WEB_SEARCH, TOOL_WRITE_FILE, Taint, ToolContext, ToolPolicy, WebConfig,
+    TOOL_CODEMODE, TOOL_WEB_SEARCH, TOOL_WRITE_FILE, Taint, ToolContext, ToolPolicy,
     handle_tool_call,
 };
 
@@ -776,29 +777,16 @@ impl AgentState {
 
 /// The slash command `input` names, `None` when it is not one.
 pub fn parse_slash_command(input: &str) -> Option<Slash> {
-    if input == "/dump" {
-        return Some(Slash::Dump);
-    }
-    if input == "/skills" {
-        return Some(Slash::Skills);
-    }
-    if input == "/untaint" {
-        return Some(Slash::Untaint);
-    }
-    if input == "/continue" {
-        return Some(Slash::Continue);
-    }
-    if input == "/new" {
-        return Some(Slash::New);
-    }
-    if input == "/session" {
-        return Some(Slash::Session);
-    }
-    if input == "/sessions" {
-        return Some(Slash::Sessions);
-    }
-    if input == "/copy" {
-        return Some(Slash::Copy);
+    match input {
+        "/dump" => return Some(Slash::Dump),
+        "/skills" => return Some(Slash::Skills),
+        "/untaint" => return Some(Slash::Untaint),
+        "/continue" => return Some(Slash::Continue),
+        "/new" => return Some(Slash::New),
+        "/session" => return Some(Slash::Session),
+        "/sessions" => return Some(Slash::Sessions),
+        "/copy" => return Some(Slash::Copy),
+        _ => {}
     }
     match input.strip_prefix("/resume") {
         Some(rest) if rest.starts_with(char::is_whitespace) && !rest.trim().is_empty() => {
@@ -958,40 +946,6 @@ pub async fn build_system_prompt(
     .filter(|part| !part.is_empty())
     .collect();
     Ok(parts.join("\n\n"))
-}
-
-/// Render terminal controls visibly, preserving newlines for multiline
-/// commands. Color sequences added by the UI are applied after this escaping.
-pub fn escape_terminal(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c == '\n' {
-            escaped.push(c);
-        } else if c.is_control() {
-            let code = c as u32;
-            if code <= 0xff {
-                escaped.push_str(&format!("\\x{code:02x}"));
-            } else {
-                escaped.push_str(&format!("\\u{{{code:x}}}"));
-            }
-        } else {
-            escaped.push(c);
-        }
-    }
-    escaped
-}
-
-/// Escape the XML markup characters of text. The web tools reuse it for their
-/// provenance wrapper.
-pub fn escape_xml(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-/// Escape the attribute value of an XML tag.
-pub fn escape_attr(text: &str) -> String {
-    escape_xml(text).replace('"', "&quot;")
 }
 
 /// Summarize the oldest messages into a single summary message. `focus`

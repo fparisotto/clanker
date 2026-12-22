@@ -38,10 +38,7 @@ pub fn write(prefix: &str, extension: &str, content: &[u8]) -> io::Result<PathBu
         file.write_all(content)?;
         return Ok(path);
     }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "the temp directory kept colliding on the spill name",
-    ))
+    Err(collision_error())
 }
 
 /// The async sibling of [`write`], for call sites that hold an async context:
@@ -65,10 +62,14 @@ pub async fn write_async(prefix: &str, extension: &str, content: &[u8]) -> io::R
         file.shutdown().await?;
         return Ok(path);
     }
-    Err(io::Error::new(
+    Err(collision_error())
+}
+
+fn collision_error() -> io::Error {
+    io::Error::new(
         io::ErrorKind::AlreadyExists,
         "the temp directory kept colliding on the spill name",
-    ))
+    )
 }
 
 fn temp_path(prefix: &str, extension: &str) -> PathBuf {

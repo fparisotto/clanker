@@ -9,8 +9,8 @@ mod common;
 
 use std::ffi::OsString;
 
+use clanker::config::WebConfig;
 use clanker::ssrf;
-use clanker::tools::WebConfig;
 use clanker::web_fetch;
 use common::WebResponse;
 use common::fake_web_server;

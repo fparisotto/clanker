@@ -5,9 +5,10 @@
 //! script tool in `codemode`, history summarization in `compaction`, session
 //! persistence in `session`, the persisted configuration in `config`, the
 //! terminal renderer in `ui`, the web tools in `web_search`, `web_fetch` and
-//! their SSRF guard in `ssrf`, the MCP servers in `mcp`, and the CLI plumbing
-//! in `cli`. The `clanker` binary wires them together. Tests drive the client
-//! against the fake server in `tests/common`.
+//! their SSRF guard in `ssrf`, the MCP servers in `mcp`, the CLI plumbing in
+//! `cli`, and shared text helpers in `text`. The `clanker` binary wires
+//! them together. Tests drive the client against the fake server in
+//! `tests/common`.
 
 pub mod agent;
 pub mod cli;
@@ -21,6 +22,7 @@ pub mod session;
 pub mod skills;
 pub mod spill;
 pub mod ssrf;
+pub mod text;
 pub mod tools;
 pub mod turn;
 pub mod ui;

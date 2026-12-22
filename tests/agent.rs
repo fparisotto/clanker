@@ -11,6 +11,7 @@ use clanker::agent::{
 };
 use clanker::codemode::CodemodeStore;
 use clanker::compaction::CompactionSettings;
+use clanker::config::WebConfig;
 use clanker::llamacpp_client::{
     ChatMessage, LlamaCppClient, Model, ModelCapabilities, Object, ReasoningEffort, RequestOptions,
     Usage, parse_sse_line,
@@ -20,7 +21,7 @@ use clanker::session::{self, Opened};
 use clanker::skills::{Skill, SkillRegistry, SkillScope};
 use clanker::tools::{
     APPROVAL_UNAVAILABLE, ApprovalGate, ApprovalMode, BLOCKED, Decision, INTERRUPTED, SchemaMode,
-    TOOL_CALL_ABORTED, ToolPolicy, WebConfig,
+    TOOL_CALL_ABORTED, ToolPolicy,
 };
 use common::gate_answering;
 use common::{fake_server, fake_server_with_responses, fake_status_server, summary_body, usage};

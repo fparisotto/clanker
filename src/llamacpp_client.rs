@@ -9,7 +9,8 @@ use anyhow::{Context, anyhow};
 use chrono::{DateTime, Utc};
 use futures_util::{Stream, StreamExt};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
-use reqwest::{Client, IntoUrl, Response, Url};
+use reqwest::{Client, IntoUrl, RequestBuilder, Response, Url};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -458,26 +459,12 @@ pub struct LlamaCppClient {
 impl ChatMessage {
     /// The system message of a history.
     pub fn system(text: impl Into<String>) -> Self {
-        Self {
-            role: ChatRole::System,
-            content: text.into(),
-            tool_call_id: None,
-            tool_calls: Default::default(),
-            reasoning_content: None,
-            extra: Default::default(),
-        }
+        Self::simple(ChatRole::System, text)
     }
 
     /// The user message of the history.
     pub fn user_message(text: impl Into<String>) -> Self {
-        Self {
-            role: ChatRole::User,
-            content: text.into(),
-            tool_call_id: None,
-            tool_calls: Default::default(),
-            reasoning_content: None,
-            extra: Default::default(),
-        }
+        Self::simple(ChatRole::User, text)
     }
 
     /// The assistant message: its text, its reasoning, and its tool calls as
@@ -513,10 +500,16 @@ impl ChatMessage {
 
     /// The tool result answering the call with id `id`.
     pub fn tool_answer(id: impl Into<String>, text: impl Into<String>) -> Self {
+        let mut message = Self::simple(ChatRole::Tool, text);
+        message.tool_call_id = Some(id.into());
+        message
+    }
+
+    fn simple(role: ChatRole, text: impl Into<String>) -> Self {
         Self {
-            role: ChatRole::Tool,
+            role,
             content: text.into(),
-            tool_call_id: Some(id.into()),
+            tool_call_id: None,
             tool_calls: Default::default(),
             reasoning_content: None,
             extra: Default::default(),
@@ -609,24 +602,12 @@ impl LlamaCppClient {
 
     /// GET `/props`: model path, chat template, `n_ctx` and generation defaults.
     pub async fn props(&self) -> anyhow::Result<PropsResponse> {
-        let response = self.http_client.get(self.url.join("props")?).send().await?;
-        let response = check_status(response).await?;
-        let value = response.json::<Value>().await?;
-        let models = serde_json::from_value(value)?;
-        Ok(models)
+        request_json(self.http_client.get(self.url.join("props")?)).await
     }
 
     /// GET `/v1/models`.
     pub async fn models(&self) -> anyhow::Result<ModelsResponse> {
-        let response = self
-            .http_client
-            .get(self.url.join("v1/models")?)
-            .send()
-            .await?;
-        let response = check_status(response).await?;
-        let value = response.json::<Value>().await?;
-        let models = serde_json::from_value(value)?;
-        Ok(models)
+        request_json(self.http_client.get(self.url.join("v1/models")?)).await
     }
 
     /// POST `/v1/chat/completions` with `stream: true`, parsed as an SSE
@@ -659,16 +640,12 @@ impl LlamaCppClient {
     /// POST `/v1/chat/completions` with `stream: false`. Used by compaction,
     /// so it runs on the longer read timeout.
     pub async fn chat_sync(&self, request: ChatRequest) -> anyhow::Result<ChatResponse> {
-        let response = self
-            .sync_client
-            .post(self.url.join("v1/chat/completions")?)
-            .json(&request)
-            .send()
-            .await?;
-        let response = check_status(response).await?;
-        let value = response.json::<Value>().await?;
-        let chat_response = serde_json::from_value(value)?;
-        Ok(chat_response)
+        request_json(
+            self.sync_client
+                .post(self.url.join("v1/chat/completions")?)
+                .json(&request),
+        )
+        .await
     }
 }
 
@@ -794,6 +771,16 @@ where
             .map(str::to_owned)
             .collect()
     }))
+}
+
+async fn request_json<T>(request: RequestBuilder) -> anyhow::Result<T>
+where
+    T: DeserializeOwned,
+{
+    let response = request.send().await?;
+    let response = check_status(response).await?;
+    let value = response.json::<Value>().await?;
+    Ok(serde_json::from_value(value)?)
 }
 
 async fn check_status(response: Response) -> anyhow::Result<Response> {

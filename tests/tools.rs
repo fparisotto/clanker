@@ -2,15 +2,16 @@ mod common;
 
 use clanker::agent::Output;
 use clanker::codemode::CodemodeStore;
+use clanker::config::WebConfig;
 use clanker::llamacpp_client::{ChatCompletionTool, FunctionTool};
 use clanker::mcp::McpRegistry;
 use clanker::tools::{
     APPROVAL_UNAVAILABLE, ApprovalGate, BASH_DEFAULT_TIMEOUT_SECS, BLOCKED, BashArgs, Decision,
-    ReadFileArgs, SchemaMode, TOOL_BASH, TOOL_CODEMODE, TOOL_EDIT_FILE, TOOL_GREP, TOOL_LIST_DIR,
-    TOOL_READ_FILE, TOOL_WEB_FETCH, TOOL_WEB_SEARCH, TOOL_WRITE_FILE, Tail, Taint, ToolContext,
-    ToolOutput, ToolPolicy, WebConfig, WriteFileArgs, as_u64_lenient, check_advertised_schema,
-    expected_shape, handle_tool_call, is_executable, keep_tail, parse_args, parse_tool_args,
-    resolve_bash, validate_tool_args,
+    NO_BASH, ReadFileArgs, SchemaMode, TOOL_BASH, TOOL_CODEMODE, TOOL_EDIT_FILE, TOOL_GREP,
+    TOOL_LIST_DIR, TOOL_READ_FILE, TOOL_WEB_FETCH, TOOL_WEB_SEARCH, TOOL_WRITE_FILE, Tail, Taint,
+    ToolContext, ToolOutput, ToolPolicy, WriteFileArgs, as_u64_lenient, bash_line,
+    check_advertised_schema, expected_shape, handle_tool_call, is_executable, keep_tail,
+    parse_args, parse_tool_args, resolve_bash, validate_tool_args,
 };
 use common::gate_answering;
 use pretty_assertions::assert_eq;
@@ -2433,6 +2434,32 @@ fn test_resolve_bash_is_a_runnable_absolute_path() {
         assert_eq!(bash, PathBuf::from("/bin/bash"));
     } else {
         assert_ne!(bash, PathBuf::from("/bin/bash"));
+    }
+}
+
+#[test]
+fn read_only_startup_skips_bash_resolution() {
+    let line = bash_line(ToolPolicy::ReadOnly, || -> Option<PathBuf> {
+        panic!("read-only startup must not resolve bash")
+    })
+    .expect("read-only startup should not require bash");
+    assert_eq!(line, None);
+}
+
+#[test]
+fn bash_profiles_keep_missing_bash_error() {
+    for policy in [ToolPolicy::Full, ToolPolicy::Offline] {
+        let error = bash_line(policy, || None).expect_err("missing bash should fail startup");
+        assert_eq!(error.to_string(), NO_BASH);
+    }
+}
+
+#[test]
+fn bash_profiles_format_resolved_program() {
+    for policy in [ToolPolicy::Full, ToolPolicy::Offline] {
+        let line = bash_line(policy, || Some(PathBuf::from("/bin/bash")))
+            .expect("resolved bash should produce a startup line");
+        assert_eq!(line.as_deref(), Some("bash · /bin/bash"));
     }
 }
 

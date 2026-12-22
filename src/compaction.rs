@@ -3,11 +3,11 @@
 
 use std::collections::BTreeSet;
 
-use crate::agent::escape_xml;
 use crate::llamacpp_client::{
     ChatMessage, ChatRequest, ChatRole, LlamaCppClient, RequestOptions, Usage,
 };
-use crate::tools::{TOOL_EDIT_FILE, TOOL_READ_FILE, TOOL_WRITE_FILE, clip_chars};
+use crate::text::{clip_chars, escape_xml};
+use crate::tools::{TOOL_EDIT_FILE, TOOL_READ_FILE, TOOL_WRITE_FILE};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

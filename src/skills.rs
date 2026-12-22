@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::agent::{escape_attr, escape_xml};
+use crate::text::{escape_attr, escape_xml};
 
 use anyhow::Context;
 use ignore::WalkBuilder;

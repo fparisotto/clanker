@@ -8,53 +8,29 @@
 //! its questions and the script previews its static commands); `codemode`
 //! itself is bound but refused.
 
-use crate::agent::escape_xml;
-use crate::llamacpp_client::ChatCompletionTool;
-use crate::mcp::McpRegistry;
-use crate::tools::APPROVAL_UNAVAILABLE;
-use crate::tools::SchemaMode;
-use crate::tools::TOOL_BASH;
-use crate::tools::TOOL_CODEMODE;
-use crate::tools::TOOL_EDIT_FILE;
-use crate::tools::TOOL_GREP;
-use crate::tools::TOOL_LIST_DIR;
-use crate::tools::TOOL_READ_FILE;
-use crate::tools::TOOL_WEB_FETCH;
-use crate::tools::TOOL_WEB_SEARCH;
-use crate::tools::TOOL_WRITE_FILE;
-use crate::tools::ToolContext;
-use crate::tools::ToolOutput;
-use crate::tools::ToolPolicy;
-use crate::tools::handle_tool_call;
-use crate::tools::wrap_untrusted;
-use monty::FunctionCall;
-use monty::MontyRun;
-use monty::RunProgress;
-use monty_types::CallArgs;
-use monty_types::CollectedStreams;
-use monty_types::CompileOptions;
-use monty_types::ExcType;
-use monty_types::ExtFunctionResult;
-use monty_types::MontyException;
-use monty_types::MontyObject;
-use monty_types::NameLookupResult;
-use monty_types::ObjectRef;
-use monty_types::OsFunctionCall;
-use monty_types::OsPolicy;
-use monty_types::PrintWriter;
-use monty_types::ResourceLimits;
-use monty_types::ResourceTracker;
-use monty_types::SleepMode;
-use serde_json::Map;
-use serde_json::Value;
-use serde_json::json;
-use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use crate::llamacpp_client::ChatCompletionTool;
+use crate::mcp::McpRegistry;
+use crate::text::{escape_xml, truncate_utf8};
+use crate::tools::{
+    APPROVAL_UNAVAILABLE, SchemaMode, TOOL_BASH, TOOL_CODEMODE, TOOL_EDIT_FILE, TOOL_GREP,
+    TOOL_LIST_DIR, TOOL_READ_FILE, TOOL_WEB_FETCH, TOOL_WEB_SEARCH, TOOL_WRITE_FILE, ToolContext,
+    ToolOutput, ToolPolicy, handle_tool_call, wrap_untrusted,
+};
+
+use monty::{FunctionCall, MontyRun, RunProgress};
+use monty_types::{
+    CallArgs, CollectedStreams, CompileOptions, ExcType, ExtFunctionResult, MontyException,
+    MontyObject, NameLookupResult, ObjectRef, OsFunctionCall, OsPolicy, PrintWriter,
+    ResourceLimits, ResourceTracker, SleepMode,
+};
+use serde_json::{Map, Value, json};
 use tokio::time::timeout;
+
 const SCRIPT_NAME: &str = "codemode.py";
 
 /// The name the script reads the tool list under.
@@ -717,9 +693,10 @@ async fn drive_function_call(
         }
     };
 
-    state
-        .calls
-        .push(format!("{tool_name}({} args)", arg_count(&args)));
+    state.calls.push(format!(
+        "{tool_name}({} args)",
+        args.as_object().map_or(0, |map| map.len())
+    ));
     if matches!(tool_name.as_str(), TOOL_WEB_SEARCH | TOOL_WEB_FETCH) {
         state.untrusted = true;
     }
@@ -985,11 +962,6 @@ fn runtime_error(message: String) -> MontyException {
     MontyException::new(ExcType::RuntimeError, Some(message))
 }
 
-/// The number of arguments of the JSON the tool will receive.
-fn arg_count(args: &Value) -> usize {
-    args.as_object().map_or(0, |map| map.len())
-}
-
 /// The call's arguments as the JSON object the tool's schema expects:
 /// positionals mapped to the parameter names in order, kwargs by name.
 fn call_args_to_json(name: &str, params: &[String], args: &CallArgs) -> Result<Value, String> {
@@ -1247,20 +1219,9 @@ fn spill_if_large(output: String) -> String {
             return candidate;
         }
         if each == 0 {
-            return fit_final(candidate);
+            return truncate_utf8(candidate, MAX_OUTPUT_BYTES);
         }
         let overflow = candidate.len() - MAX_OUTPUT_BYTES;
         each = each.saturating_sub(overflow / 2 + 1);
     }
-}
-
-fn fit_final(mut text: String) -> String {
-    if text.len() > MAX_OUTPUT_BYTES {
-        let mut end = MAX_OUTPUT_BYTES;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-    }
-    text
 }

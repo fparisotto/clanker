@@ -84,6 +84,24 @@ pub struct Configuration {
     pub request: RequestOptions,
 }
 
+/// The web tool configuration: the provider endpoints and the local-address
+/// escape hatch. Built once at startup, then threaded into the session next
+/// to `root_dir`.
+#[derive(Debug, Clone, Default)]
+pub struct WebConfig {
+    /// The SearXNG base URL, when web search is configured.
+    pub searxng_url: Option<Url>,
+
+    /// The Crawl4AI base URL, when the fetch fallback is configured.
+    pub crawl4ai_url: Option<Url>,
+
+    /// The bearer token for Crawl4AI requests.
+    pub crawl4ai_token: Option<String>,
+
+    /// Whether web requests may target local or private addresses.
+    pub allow_local_fetch: bool,
+}
+
 impl From<&CliOptions> for Overrides {
     fn from(cli: &CliOptions) -> Self {
         Self {
@@ -196,6 +214,29 @@ impl Overrides {
     }
 }
 
+impl WebConfig {
+    /// Validate the base URLs once: an invalid endpoint fails at startup, not
+    /// at the first tool call.
+    pub fn from_configuration(configuration: &Configuration) -> anyhow::Result<Self> {
+        let searxng_url = configuration
+            .searxng_url
+            .as_deref()
+            .map(|raw| normalize_base_url(raw, "--searxng-url", "SEARXNG_BASE_URL"))
+            .transpose()?;
+        let crawl4ai_url = configuration
+            .crawl4ai_url
+            .as_deref()
+            .map(|raw| normalize_base_url(raw, "--crawl4ai-url", "CRAWL4AI_BASE_URL"))
+            .transpose()?;
+        Ok(Self {
+            searxng_url,
+            crawl4ai_url,
+            crawl4ai_token: configuration.crawl4ai_token.clone(),
+            allow_local_fetch: configuration.allow_local_fetch,
+        })
+    }
+}
+
 /// The config file path: `--config` / `CLANKER_CONFIG`, else
 /// `$XDG_CONFIG_HOME/clanker/config.toml`, else `$HOME/.config/clanker/config.toml`.
 /// `None` when no source names a home directory.
@@ -290,6 +331,25 @@ pub async fn compaction_settings(
     let settings = resolve_settings(context_window, configuration);
     debug!("Compaction settings: {settings:?}");
     Ok(settings)
+}
+
+fn normalize_base_url(raw: &str, flag: &str, env: &str) -> anyhow::Result<Url> {
+    let mut url =
+        Url::parse(raw).with_context(|| format!("{flag} / {env}: '{raw}' is not a valid URL"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        anyhow::bail!(
+            "{flag} / {env}: '{raw}' must be an HTTP(S) URL, got scheme '{}'",
+            url.scheme()
+        );
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        anyhow::bail!("{flag} / {env}: '{raw}' must not carry userinfo (user:pass@)");
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    let path = url.path().trim_end_matches('/').to_owned();
+    url.set_path(&path);
+    Ok(url)
 }
 
 /// One skill path of the config file: `~` is the home directory, a relative

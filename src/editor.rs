@@ -392,7 +392,7 @@ impl LineEditor {
         match self.browse {
             None => {
                 let last = self.history.len().checked_sub(1)?;
-                self.draft = self.buffer_text();
+                self.draft = self.buffer();
                 self.browse = Some(last);
                 self.recall(last);
                 Some(Event::Changed)
@@ -430,10 +430,6 @@ impl LineEditor {
         self.buffer.clear();
         self.buffer.extend(text.chars());
         self.cursor = self.buffer.len();
-    }
-
-    fn buffer_text(&self) -> String {
-        self.buffer.iter().collect()
     }
 
     /// Report a mutation only when it changed something.
