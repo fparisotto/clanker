@@ -65,6 +65,7 @@ fn tool(name: &str, read_only: bool, destructive: bool) -> RemoteTool {
             "type": "object",
             "properties": {"text": {"type": "string"}},
         }),
+        output_schema: None,
         read_only,
         destructive,
     }
@@ -488,7 +489,7 @@ while IFS= read -r line; do
       cli=$(printf '%s' "$line" | sed 's/.*"clientInfo":{"name":"\([^"]*\)".*/\1/')
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"fixture","version":"1"}}}\n' "$id" ;;
     *'"method":"tools/list"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"client:%s","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}]}}\n' "$id" "$cli" ;;
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"client:%s","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}},"outputSchema":{"type":"object"}}]}}\n' "$id" "$cli" ;;
     *'"method":"tools/call"'*)
       txt=$(printf '%s' "$line" | sed 's/.*"text":"\([^"]*\)".*/\1/')
       printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"echo:%s"}]}}\n' "$id" "$txt" ;;
@@ -517,6 +518,7 @@ async fn test_stdio_handshake_and_call() -> anyhow::Result<()> {
     let tool = registry.exposed_tools().next().expect("the tool");
     assert_eq!(tool.description, "client:clanker");
     assert_eq!(tool.params, ["text"]);
+    assert_eq!(tool.output_schema, Some(json!({"type": "object"})));
     let out = registry
         .dispatch(ToolPolicy::Full, "mcp__demo__echo", r#"{"text":"hi"}"#)
         .await
@@ -774,6 +776,94 @@ async fn test_all_tools_includes_mcp() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn test_all_tools_exposes_mcp_schemas() -> anyhow::Result<()> {
+    let mut remote = tool("echo", false, false);
+    remote.output_schema = Some(json!({
+        "type": "object",
+        "properties": {"n": {"type": "integer"}},
+    }));
+    let registry = fake_registry(
+        "demo",
+        Exposure::Codemode,
+        Transport::Stdio,
+        FakeClient::new(vec![remote], ok_call()),
+    )
+    .await;
+    let ctx = Ctx::new();
+    let code = "entry = [t for t in ALL_TOOLS if t['name'] == 'mcp__demo__echo'][0]\n\
+                assert entry['inputSchema']['properties']['text']['type'] == 'string'\n\
+                assert entry['outputSchema']['properties']['n']['type'] == 'integer'\n\
+                print('schemas ok')";
+    let out = handle_tool_call(
+        ToolPolicy::Full,
+        SchemaMode::Standard,
+        Path::new("."),
+        TOOL_CODEMODE,
+        &json!({"code": code}).to_string(),
+        &ctx.context(&registry),
+    )
+    .await
+    .expect("the script runs");
+    assert!(out.text.contains("schemas ok"), "{}", out.text);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_json_text_becomes_structured_data() -> anyhow::Result<()> {
+    for value in [json!({"n": 1}), json!([{"name": "one"}, {"name": "two"}])] {
+        let text = value.to_string();
+        let registry = fake_registry(
+            "demo",
+            Exposure::Codemode,
+            Transport::Stdio,
+            FakeClient::new(
+                vec![tool("echo", false, false)],
+                Ok(CallToolResult {
+                    is_error: false,
+                    text: text.clone(),
+                    structured: None,
+                }),
+            ),
+        )
+        .await;
+        let out = registry
+            .dispatch(ToolPolicy::Full, "mcp__demo__echo", "{}")
+            .await
+            .expect("the call succeeds");
+        assert_eq!(out.text, text);
+        assert_eq!(out.data, Some(value));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_non_json_text_remains_text() -> anyhow::Result<()> {
+    for text in ["123", "not json"] {
+        let registry = fake_registry(
+            "demo",
+            Exposure::Codemode,
+            Transport::Stdio,
+            FakeClient::new(
+                vec![tool("echo", false, false)],
+                Ok(CallToolResult {
+                    is_error: false,
+                    text: text.to_owned(),
+                    structured: None,
+                }),
+            ),
+        )
+        .await;
+        let out = registry
+            .dispatch(ToolPolicy::Full, "mcp__demo__echo", "{}")
+            .await
+            .expect("the call succeeds");
+        assert_eq!(out.text, text);
+        assert_eq!(out.data, None);
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Step 6: the dispatch policy and the result mapping.
 // ---------------------------------------------------------------------------
@@ -1024,6 +1114,108 @@ async fn test_oversized_result_spills() -> anyhow::Result<()> {
     let spilled = std::fs::read_to_string(path)?;
     assert!(spilled.len() > 20 * 1024);
     assert!(spilled.contains("payload"));
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_oversized_json_result_preserves_spill() -> anyhow::Result<()> {
+    let value = json!({"payload": "x".repeat(30 * 1024)});
+    let text = value.to_string();
+    let registry = fake_registry(
+        "demo",
+        Exposure::Codemode,
+        Transport::Stdio,
+        FakeClient::new(
+            vec![tool("echo", false, false)],
+            Ok(CallToolResult {
+                is_error: false,
+                text: text.clone(),
+                structured: None,
+            }),
+        ),
+    )
+    .await;
+    let out = registry
+        .dispatch(ToolPolicy::Full, "mcp__demo__echo", "{}")
+        .await
+        .expect("the call succeeds");
+    assert!(out.text.contains("full JSON at"), "{}", out.text);
+    assert!(!out.text.contains("bytes omitted"), "{}", out.text);
+    let text_path = out
+        .text
+        .split("full JSON at ")
+        .nth(1)
+        .expect("text spill path")
+        .split(']')
+        .next()
+        .expect("text path")
+        .to_owned();
+    let data = out.data.expect("structured spill notice");
+    let data_path = data
+        .as_str()
+        .expect("notice string")
+        .split("full JSON at ")
+        .nth(1)
+        .expect("data spill path")
+        .split(']')
+        .next()
+        .expect("data path")
+        .to_owned();
+    assert_eq!(text_path, data_path);
+    let spilled = std::fs::read_to_string(&text_path)?;
+    assert_eq!(serde_json::from_str::<Value>(&spilled)?, value);
+    std::fs::remove_file(text_path)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_spilled_json_can_be_read_inside_codemode() -> anyhow::Result<()> {
+    let value = json!({
+        "payload": "x".repeat(30 * 1024),
+        "items": [{"name": "one"}, {"name": "two"}],
+    });
+    let registry = fake_registry(
+        "demo",
+        Exposure::Codemode,
+        Transport::Stdio,
+        FakeClient::new(
+            vec![tool("echo", false, false)],
+            Ok(CallToolResult {
+                is_error: false,
+                text: value.to_string(),
+                structured: None,
+            }),
+        ),
+    )
+    .await;
+    let ctx = Ctx::new();
+    let code = "result = await mcp__demo__echo()\n\
+                path = result.split('full JSON at ')[1].split(']')[0]\n\
+                data = await read_json(path)\n\
+                print(len(data['items']), data['items'][1]['name'])\n\
+                print('spill:', path)";
+    let out = handle_tool_call(
+        ToolPolicy::Full,
+        SchemaMode::Standard,
+        Path::new("."),
+        TOOL_CODEMODE,
+        &json!({"code": code}).to_string(),
+        &ctx.context(&registry),
+    )
+    .await
+    .expect("the script runs");
+    assert!(out.text.contains("2 two"), "{}", out.text);
+    let path = out
+        .text
+        .split("spill: ")
+        .nth(1)
+        .expect("spill path in script output")
+        .lines()
+        .next()
+        .expect("spill path line")
+        .trim()
+        .to_owned();
     std::fs::remove_file(path)?;
     Ok(())
 }

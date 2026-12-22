@@ -400,6 +400,71 @@ async fn read_file_returns_a_structured_dict() {
 }
 
 #[tokio::test]
+async fn read_json_returns_native_data_for_compact_spill() {
+    let root = tempfile::tempdir().unwrap();
+    let payload = json!({
+        "payload": "x".repeat(30 * 1024),
+        "items": [{"name": "one"}, {"name": "two"}],
+    })
+    .to_string();
+    fixture(root.path(), "spill.json", &payload);
+    let file = py_path(&root.path().join("spill.json"));
+    let result = codemode(
+        ToolPolicy::ReadOnly,
+        root.path(),
+        &format!("r = await read_json({file})\nprint(len(r['payload']), r['items'][1]['name'])"),
+        &store(),
+    )
+    .await
+    .expect("script must complete");
+    assert!(result.contains("30720 two"), "{result}");
+}
+
+#[tokio::test]
+async fn read_json_errors_are_catchable() {
+    let root = tempfile::tempdir().unwrap();
+    fixture(root.path(), "bad.json", "not json");
+    let bad = py_path(&root.path().join("bad.json"));
+    let result = codemode(
+        ToolPolicy::Full,
+        root.path(),
+        &format!("try:\n    await read_json({bad})\nexcept RuntimeError as e:\n    print(str(e))"),
+        &store(),
+    )
+    .await
+    .expect("script must complete");
+    assert!(result.contains("Failed to parse JSON file"), "{result}");
+
+    let missing = py_path(&root.path().join("missing.json"));
+    let result = codemode(
+        ToolPolicy::Full,
+        root.path(),
+        &format!(
+            "try:\n    await read_json({missing})\nexcept RuntimeError as e:\n    print(str(e))"
+        ),
+        &store(),
+    )
+    .await
+    .expect("script must complete");
+    assert!(result.contains("Failed to read JSON file"), "{result}");
+
+    let large = root.path().join("large.json");
+    std::fs::write(&large, vec![b' '; 4 * 1024 * 1024 + 1]).unwrap();
+    let large = py_path(&large);
+    let result = codemode(
+        ToolPolicy::Full,
+        root.path(),
+        &format!(
+            "try:\n    await read_json({large})\nexcept RuntimeError as e:\n    print(str(e))"
+        ),
+        &store(),
+    )
+    .await
+    .expect("script must complete");
+    assert!(result.contains("exceeds the"), "{result}");
+}
+
+#[tokio::test]
 async fn list_dir_returns_a_structured_dict() {
     let root = tempfile::tempdir().unwrap();
     fixture(root.path(), "one.txt", "1");
@@ -1027,6 +1092,23 @@ async fn all_tools_lists_the_advertised_tools() {
     ] {
         assert!(result.contains(name), "{result}");
     }
+}
+
+#[tokio::test]
+async fn all_tools_exposes_input_and_output_shape() {
+    let root = tempfile::tempdir().unwrap();
+    let result = codemode(
+        ToolPolicy::Full,
+        root.path(),
+        "entry = [t for t in ALL_TOOLS if t['name'] == 'read_file'][0]\n\
+         assert entry['inputSchema']['properties']['path']['type'] == 'string'\n\
+         assert 'outputShape' in entry\n\
+         print('schemas ok')",
+        &store(),
+    )
+    .await
+    .expect("script must complete");
+    assert!(result.contains("schemas ok"), "{result}");
 }
 
 #[tokio::test]

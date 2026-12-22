@@ -19,7 +19,7 @@ use crate::text::{escape_xml, truncate_utf8};
 use crate::tools::{
     APPROVAL_UNAVAILABLE, SchemaMode, TOOL_BASH, TOOL_CODEMODE, TOOL_EDIT_FILE, TOOL_GREP,
     TOOL_LIST_DIR, TOOL_READ_FILE, TOOL_WEB_FETCH, TOOL_WEB_SEARCH, TOOL_WRITE_FILE, ToolContext,
-    ToolOutput, ToolPolicy, handle_tool_call, wrap_untrusted,
+    ToolOutput, ToolPolicy, handle_tool_call, output_shape_doc, wrap_untrusted,
 };
 
 use monty::{FunctionCall, MontyRun, RunProgress};
@@ -29,6 +29,8 @@ use monty_types::{
     ResourceLimits, ResourceTracker, SleepMode,
 };
 use serde_json::{Map, Value, json};
+use tokio::fs::OpenOptions;
+use tokio::io::AsyncReadExt;
 use tokio::time::timeout;
 
 const SCRIPT_NAME: &str = "codemode.py";
@@ -68,6 +70,10 @@ const STORE_NAME: &str = "store";
 
 const LOAD_NAME: &str = "load";
 
+const READ_JSON_NAME: &str = "read_json";
+
+const READ_JSON_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 /// The most characters of JSON one stored value carries (Pi's cap).
 const MAX_STORE_VALUE_CHARS: usize = 256 * 1024;
 
@@ -87,6 +93,8 @@ enum HostTarget {
     Store,
 
     Load,
+
+    ReadJson,
 }
 
 /// The JSON key-value store codemode scripts share across calls of one
@@ -512,6 +520,11 @@ fn host_functions(policy: ToolPolicy, mcp: &McpRegistry) -> Vec<HostFn> {
             target: HostTarget::Refuse(NO_NESTED_CODEMODE),
         },
         HostFn {
+            name: READ_JSON_NAME.to_owned(),
+            params: vec!["path".to_owned()],
+            target: HostTarget::ReadJson,
+        },
+        HostFn {
             name: STORE_NAME.to_owned(),
             params: vec!["key".to_owned(), "value".to_owned()],
             target: HostTarget::Store,
@@ -537,31 +550,63 @@ fn all_tools(policy: ToolPolicy, mcp: &McpRegistry) -> MontyObject {
         .schemas(SchemaMode::Standard)
         .into_iter()
         .filter_map(|tool| match tool {
-            ChatCompletionTool::Function { function } => Some(MontyObject::dict([
-                (
-                    MontyObject::string("name"),
-                    MontyObject::string(function.name),
-                ),
-                (
-                    MontyObject::string("description"),
-                    MontyObject::string(function.description),
-                ),
-            ])),
+            ChatCompletionTool::Function { function } => {
+                let output_shape = output_shape_doc(&function.name);
+                Some(tool_metadata(
+                    function.name,
+                    function.description,
+                    function.parameters,
+                    None,
+                    output_shape,
+                ))
+            }
             ChatCompletionTool::Custom { .. } => None,
         })
         .chain(mcp.exposed_tools().map(|tool| {
-            MontyObject::dict([
-                (
-                    MontyObject::string("name"),
-                    MontyObject::string(tool.exposed.as_str()),
-                ),
-                (
-                    MontyObject::string("description"),
-                    MontyObject::string(tool.description.as_str()),
-                ),
-            ])
+            tool_metadata(
+                tool.exposed.clone(),
+                tool.description.clone(),
+                Some(tool.schema.clone()),
+                tool.output_schema.clone(),
+                None,
+            )
         }));
     MontyObject::list(tools)
+}
+
+fn tool_metadata(
+    name: String,
+    description: String,
+    input_schema: Option<Value>,
+    output_schema: Option<Value>,
+    output_shape: Option<String>,
+) -> MontyObject {
+    let mut entries = vec![
+        (MontyObject::string("name"), MontyObject::string(name)),
+        (
+            MontyObject::string("description"),
+            MontyObject::string(description),
+        ),
+    ];
+    if let Some(schema) = input_schema {
+        entries.push((
+            MontyObject::string("inputSchema"),
+            value_to_monty(&schema, 0),
+        ));
+    }
+    if let Some(schema) = output_schema {
+        entries.push((
+            MontyObject::string("outputSchema"),
+            value_to_monty(&schema, 0),
+        ));
+    }
+    if let Some(shape) = output_shape {
+        entries.push((
+            MontyObject::string("outputShape"),
+            MontyObject::string(shape),
+        ));
+    }
+    MontyObject::dict(entries)
 }
 
 /// Answer every suspension until the script completes.
@@ -661,6 +706,7 @@ async fn drive_function_call(
         HostTarget::Tool(tool_name) => tool_name.clone(),
         HostTarget::Store => return drive_store(call, function, dispatch, state),
         HostTarget::Load => return drive_load(call, function, dispatch, state),
+        HostTarget::ReadJson => return drive_read_json(call, function, state).await,
     };
 
     let args = call_args_to_json(&tool_name, &function.params, &call.args).and_then(|args| {
@@ -835,6 +881,74 @@ fn drive_load(
         None => MontyObject::none(),
     };
     call.resume(ExtFunctionResult::Return(result), state.writer())
+}
+
+async fn drive_read_json(
+    call: FunctionCall,
+    function: &HostFn,
+    state: &mut RunState,
+) -> Result<RunProgress, MontyException> {
+    let args = match call_args_to_json(READ_JSON_NAME, &function.params, &call.args) {
+        Ok(args) => args,
+        Err(err) => return settle_error(call, state, ExcType::TypeError, err),
+    };
+    let Some(path) = args.get("path").and_then(Value::as_str) else {
+        return settle_error(
+            call,
+            state,
+            ExcType::TypeError,
+            "read_json() path must be a string".to_owned(),
+        );
+    };
+    state.calls.push(format!(
+        "read_json({} args)",
+        args.as_object().map_or(0, |map| map.len())
+    ));
+    match read_json_file(path).await {
+        Ok(value) => answer(
+            call,
+            state,
+            Ok(ToolOutput {
+                text: String::new(),
+                data: Some(value),
+            }),
+        ),
+        Err(err) => answer(call, state, Err(err)),
+    }
+}
+
+async fn read_json_file(path: &str) -> Result<Value, String> {
+    let path = Path::new(path);
+    let read_error =
+        |err: std::io::Error| format!("Failed to read JSON file '{}': {err}", path.display());
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .await
+        .map_err(read_error)?;
+    if !file.metadata().await.map_err(read_error)?.is_file() {
+        return Err(format!(
+            "JSON path is not a regular file: {}",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(READ_JSON_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(read_error)?;
+    if bytes.len() > READ_JSON_MAX_BYTES {
+        return Err(format!(
+            "JSON file '{}' exceeds the {} byte read limit",
+            path.display(),
+            READ_JSON_MAX_BYTES
+        ));
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|err| format!("JSON file '{}' is not UTF-8: {err}", path.display()))?;
+    serde_json::from_str(text)
+        .map_err(|err| format!("Failed to parse JSON file '{}': {err}", path.display()))
 }
 
 /// Apply writes to a store: `Some(value)` stores, `None` deletes.

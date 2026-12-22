@@ -152,6 +152,7 @@ pub struct RemoteTool {
     pub name: String,
     pub description: String,
     pub schema: Value,
+    pub output_schema: Option<Value>,
     pub read_only: bool,
     pub destructive: bool,
 }
@@ -274,6 +275,9 @@ pub struct Tool {
     /// The `inputSchema` the server sent, advertised as-is for `direct`
     /// exposure.
     pub schema: Value,
+
+    /// The `outputSchema` the server sent, if it declares a structured result.
+    pub output_schema: Option<Value>,
 
     /// The keyword parameters of the codemode binding: the `properties` keys
     /// of the schema, in order.
@@ -506,10 +510,22 @@ impl McpRegistry {
             };
             return Err(text);
         }
-        Ok(ToolOutput {
-            text: cap_result_text(result.text),
-            data: cap_structured(result.structured),
-        })
+        let parsed_text = parse_json_object_or_array(&result.text);
+        let json_text = parsed_text.is_some();
+        let structured_from_text = result.structured.is_none() && json_text;
+        let structured = result.structured.or(parsed_text);
+        if json_text {
+            Ok(cap_json_result(
+                result.text,
+                structured,
+                structured_from_text,
+            ))
+        } else {
+            Ok(ToolOutput {
+                text: cap_result_text(result.text),
+                data: cap_structured(structured),
+            })
+        }
     }
 
     fn find(&self, name: &str) -> Option<(&Server, &Tool)> {
@@ -1125,6 +1141,7 @@ fn build_servers(servers: Vec<Prepared>) -> Vec<Server> {
                         exposed: unique_name(&base, &mut taken),
                         description: tool.description,
                         schema: tool.schema,
+                        output_schema: tool.output_schema,
                         params,
                         read_only: tool.read_only,
                         destructive: tool.destructive,
@@ -1272,6 +1289,10 @@ fn remote_tool(tool: &Value) -> Result<RemoteTool, String> {
             .get("inputSchema")
             .cloned()
             .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+        output_schema: tool
+            .get("outputSchema")
+            .filter(|value| !value.is_null())
+            .cloned(),
         read_only: annotations
             .and_then(|annotations| annotations.get("readOnlyHint"))
             .and_then(Value::as_bool)
@@ -1346,6 +1367,15 @@ fn base64_len(data: &str) -> usize {
     (data.len() / 4) * 3 - padding.min(data.len() / 4)
 }
 
+fn parse_json_object_or_array(text: &str) -> Option<Value> {
+    let value = serde_json::from_str::<Value>(text.trim()).ok()?;
+    if value.is_object() || value.is_array() {
+        Some(value)
+    } else {
+        None
+    }
+}
+
 /// Keep an ordinary structured value intact. An oversized value is replaced by
 /// a short notice naming the complete JSON spill file; JSON escaping a large
 /// head/tail string could otherwise expand it past the result cap.
@@ -1356,23 +1386,79 @@ fn cap_structured(value: Option<Value>) -> Option<Value> {
             return value;
         }
         let total_bytes = serialized.len();
-        let notice = match crate::spill::write("mcp", "json", serialized.as_bytes()) {
-            Ok(path) => format!(
-                "[structured result spilled: {total_bytes} bytes total, full JSON at {}]",
-                path.display()
-            ),
-            Err(err) => format!(
-                "[structured result too large: {total_bytes} bytes total; the full JSON could not \
-                 be written: {err}]"
-            ),
-        };
-        let notice = Value::String(truncate_utf8(notice, MCP_MAX_RESULT_BYTES));
-        if notice.to_string().len() <= MCP_MAX_RESULT_BYTES {
-            notice
-        } else {
-            Value::String("[structured result too large; spill path unavailable]".to_owned())
-        }
+        let spill = crate::spill::write("mcp", "json", serialized.as_bytes())
+            .map(|path| path.display().to_string())
+            .map_err(|err| err.to_string());
+        structured_notice(total_bytes, spill)
     })
+}
+
+fn cap_structured_at(value: Option<Value>, path: &Path) -> Option<Value> {
+    value.map(|value| {
+        let serialized = value.to_string();
+        if serialized.len() <= MCP_MAX_RESULT_BYTES {
+            return value;
+        }
+        structured_notice(serialized.len(), Ok(path.display().to_string()))
+    })
+}
+
+fn structured_notice(total_bytes: usize, spill: Result<String, String>) -> Value {
+    let notice = match spill {
+        Ok(path) => {
+            format!("[structured result spilled: {total_bytes} bytes total, full JSON at {path}]")
+        }
+        Err(err) => format!(
+            "[structured result too large: {total_bytes} bytes total; the full JSON could not \
+             be written: {err}]"
+        ),
+    };
+    let notice = Value::String(truncate_utf8(notice, MCP_MAX_RESULT_BYTES));
+    if notice.to_string().len() <= MCP_MAX_RESULT_BYTES {
+        notice
+    } else {
+        Value::String("[structured result too large; spill path unavailable]".to_owned())
+    }
+}
+
+fn cap_json_result(
+    text: String,
+    structured: Option<Value>,
+    share_structured_spill: bool,
+) -> ToolOutput {
+    if text.len() <= MCP_MAX_RESULT_BYTES {
+        return ToolOutput {
+            text,
+            data: cap_structured(structured),
+        };
+    }
+    let total_bytes = text.len();
+    match crate::spill::write("mcp", "json", text.as_bytes()) {
+        Ok(path) => {
+            let data = if share_structured_spill {
+                cap_structured_at(structured, &path)
+            } else {
+                cap_structured(structured)
+            };
+            let notice = format!(
+                "[JSON result spilled: {total_bytes} bytes total, full JSON at {}]",
+                path.display()
+            );
+            ToolOutput {
+                text: truncate_utf8(notice, MCP_MAX_RESULT_BYTES),
+                data,
+            }
+        }
+        Err(err) => {
+            let notice = format!(
+                "[JSON result too large: {total_bytes} bytes total; the full JSON could not be written: {err}]"
+            );
+            ToolOutput {
+                text: truncate_utf8(notice, MCP_MAX_RESULT_BYTES),
+                data: cap_structured(structured),
+            }
+        }
+    }
 }
 
 /// Keep head and tail of an oversized result text; the full text spills to a

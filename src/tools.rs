@@ -248,13 +248,17 @@ impl ToolPolicy {
 /// The script-facing shape line of one tool's description, empty when the
 /// tool declares no shape.
 pub fn output_shape_line(name: &str) -> String {
-    match output_schemas().get(name) {
-        Some(schema) => format!(
-            "\nIn codemode scripts, {name}(...) resolves to {}.",
-            schema.doc
-        ),
+    match output_shape_doc(name) {
+        Some(doc) => format!("\nIn codemode scripts, {name}(...) resolves to {doc}."),
         None => String::new(),
     }
+}
+
+/// The human-readable output shape of a built-in tool, if it has one.
+pub fn output_shape_doc(name: &str) -> Option<String> {
+    output_schemas()
+        .get(name)
+        .map(|schema| schema.doc.to_owned())
 }
 
 /// The structured shapes of the tools that have one, keyed by tool name.
@@ -1853,12 +1857,12 @@ fn codemode_tool(mode: SchemaMode, policy: ToolPolicy) -> FunctionTool {
 Batch independent calls in one script instead of many tool round-trips; only what you print \
 or return comes back, so filter, join and count in the script.
 
-{surface} The host binds every tool; calls refused by the active policy return the same error as a direct call. ALL_TOOLS lists name and description of every tool, MCP tools included when the \
+{surface} read_json(path) returns native JSON data from a bounded host read; use it for compact spill files. The host binds every tool; calls refused by the active policy return the same error as a direct call. ALL_TOOLS lists name, description, and available input/output schemas or output shape documentation of every tool, MCP tools included when the \
 session has any. Never guess an MCP tool name: filter ALL_TOOLS instead of printing the whole list, then call the exact exposed name:
     print([t['name'] for t in ALL_TOOLS if '<server>' in t['name']])
 MCP names normally look like `mcp__<server>__<tool>`, but sanitization, truncation, and collision suffixes mean the ALL_TOOLS entry is authoritative.
 
-Direct Python OS, filesystem, and network calls are unavailable; use the declared host tools instead. Do not use `open()` or probe with `dir()`. Read files, including spill paths named in truncated results, with `await read_file(...)`; use `offset`/`limit` for large files. Use `write_file`/`edit_file` for writes under the permitted roots when available, and `bash` only when permitted and needed. If a read has `cut: true` or shows `[line cut]`, the returned text is incomplete; use a structured result or `bash` when available.
+Direct Python OS, filesystem, and network calls are unavailable; use the declared host tools instead. Do not use `open()` or probe with `dir()`. Read files, including spill paths named in truncated results, with `await read_file(...)`; use `offset`/`limit` for large files. For compact JSON spill files, use `await read_json(path)` instead. Use `write_file`/`edit_file` for writes under the permitted roots when available, and `bash` only when permitted and needed. If a read has `cut: true` or shows `[line cut]`, the returned text is incomplete; use a structured result or `bash` when available.
 
 store(key, value) keeps a small JSON value across codemode calls, load(key) reads one back \
 (None when missing) and store(key, None) deletes it; writes commit only when the script \
