@@ -93,7 +93,9 @@ async fn new_logged_state(root_dir: &Path) -> Arc<Mutex<AgentState>> {
     let state = new_state(root_dir, ToolPolicy::Full);
     {
         let mut guard = state.lock().await;
-        guard.open(Opened::fresh(root_dir, root_dir, None));
+        guard
+            .open(Opened::fresh(root_dir, root_dir, None))
+            .expect("open a fresh session");
         guard.push_message(ChatMessage::user_message("read both files"));
     }
     state

@@ -7,14 +7,12 @@
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::Context;
 use chrono::Local;
 use clanker::agent::{self, AgentState, Slash, parse_slash_command};
 use clanker::cli::{CliOptions, SessionOptions};
-use clanker::codemode::CodemodeStore;
 use clanker::config::{Configuration, Overrides, WebConfig, compaction_settings, load};
 use clanker::editor::LineEditor;
 use clanker::llamacpp_client::{ChatMessage, LlamaCppClient, Model, pick_model};
@@ -216,15 +214,6 @@ async fn chat(
     }
     let mut editor = LineEditor::new();
     let marker = ui.input_marker();
-    let session = Arc::new(AtomicBool::new(false));
-    let store = CodemodeStore::default();
-    let turn = Turn {
-        approval,
-        session: &session,
-        store: &store,
-        web: &web,
-        interactive: true,
-    };
 
     loop {
         let prompt = {
@@ -240,6 +229,18 @@ async fn chat(
         if input.is_empty() {
             continue;
         }
+
+        let (session, store) = {
+            let state = state.lock().await;
+            (state.approval_session(), state.codemode_store())
+        };
+        let turn = Turn {
+            approval,
+            session: &session,
+            store: &store,
+            web: &web,
+            interactive: true,
+        };
 
         match parse_slash_command(input) {
             Some(Slash::Compact(focus)) => {
@@ -260,7 +261,7 @@ async fn chat(
                 continue;
             }
             Some(Slash::Dump) => {
-                match dump_state(&state, &store).await {
+                match dump_state(&state).await {
                     Ok(path) => println!(
                         "{}",
                         ui.notice(&format!("State dumped to {}", path.display()))
@@ -391,14 +392,14 @@ async fn chat(
     }
 }
 
-async fn dump_state(state: &Mutex<AgentState>, store: &CodemodeStore) -> anyhow::Result<PathBuf> {
+async fn dump_state(state: &Mutex<AgentState>) -> anyhow::Result<PathBuf> {
     let json = {
         let guard = state.lock().await;
         let mut value = serde_json::to_value(&*guard)?;
         if let Some(map) = value.as_object_mut() {
             map.insert(
                 "codemode_store".to_owned(),
-                serde_json::to_value(store.snapshot())?,
+                serde_json::to_value(guard.codemode_store().snapshot())?,
             );
         }
         serde_json::to_string_pretty(&value)?
@@ -440,7 +441,7 @@ async fn reopen(
             .to_path_buf();
         let opened = session::open(&request, &root, state.root_dir())?
             .context("This session runs with --no-session, so it has no session directory")?;
-        state.open(opened);
+        state.open(opened)?;
         request
     };
     if state.lock().await.history().count() <= 1 {
@@ -602,19 +603,18 @@ async fn prompt(
         ui,
     } = boot_session(&client, &configuration, &Request::Off, model).await?;
     let text = expand_prompt_text(&state, text, &ui).await;
-    state
-        .lock()
-        .await
-        .push_message(ChatMessage::user_message(text));
-    let session = Arc::new(AtomicBool::new(false));
-    let store = CodemodeStore::default();
+    let (session, store) = {
+        let mut state = state.lock().await;
+        state.push_message(ChatMessage::user_message(text));
+        (state.approval_session(), state.codemode_store())
+    };
     let mut term = Terminal::new();
     let turn = Turn {
         approval,
         session: &session,
         store: &store,
         web: &web,
-        interactive: false,
+        interactive: term.is_tty(),
     };
     run_turn(&client, &state, ui, &turn, &mut term, &mut io::stdout()).await
 }

@@ -35,7 +35,7 @@ fn state_in(root: &Path) -> anyhow::Result<AgentState> {
 /// compaction settings.
 fn state_with(root: &Path, compaction: CompactionSettings) -> anyhow::Result<AgentState> {
     let mut state = bare_with(compaction)?;
-    state.open(session::Opened::fresh(&log_dir(root), root, None));
+    state.open(session::Opened::fresh(&log_dir(root), root, None))?;
     Ok(state)
 }
 
@@ -200,7 +200,7 @@ fn test_a_name_written_before_the_first_message_is_kept() -> anyhow::Result<()> 
         &log_dir(dir.path()),
         dir.path(),
         Some("first".to_owned()),
-    ));
+    ))?;
     assert!(files(dir.path())?.is_empty());
     state.log_mut().expect("the log").set_name("renamed");
     state.push_message(ChatMessage::user_message("hi"));
@@ -355,7 +355,7 @@ fn test_a_restore_rebuilds_the_system_prompt() -> anyhow::Result<()> {
     state.push_message(ChatMessage::user_message("one"));
     let path = files(dir.path())?[0].clone();
     let mut resumed = bare()?;
-    resumed.open(session::Opened::resumed(&path, dir.path())?);
+    resumed.open(session::Opened::resumed(&path, dir.path())?)?;
     assert_eq!(
         resumed.history().next().expect("the prompt").content,
         "system"
@@ -379,7 +379,7 @@ fn test_open_resets_previous_accounting_and_compaction_state() -> anyhow::Result
     let mut state = bare()?;
     state.record_tokens(TokenReason::Agent, &usage);
     state.record_usage(&usage);
-    state.open(session::Opened::resumed(&path, dir.path())?);
+    state.open(session::Opened::resumed(&path, dir.path())?)?;
     let resumed = serde_json::to_value(&state)?;
     assert!(
         resumed["tokens"]["rows"]
@@ -393,7 +393,7 @@ fn test_open_resets_previous_accounting_and_compaction_state() -> anyhow::Result
 
     state.record_tokens(TokenReason::Agent, &usage);
     state.record_usage(&usage);
-    state.open(session::Opened::fresh(dir.path(), dir.path(), None));
+    state.open(session::Opened::fresh(dir.path(), dir.path(), None))?;
     let fresh = serde_json::to_value(&state)?;
     assert!(
         fresh["tokens"]["rows"]
@@ -435,12 +435,12 @@ fn test_continue_appends_and_restores_across_runs() -> anyhow::Result<()> {
     let id = first.log().expect("the log").id();
 
     let mut second = bare()?;
-    second.open(session::open(&Request::Continue, dir.path(), dir.path())?.expect("a session"));
+    second.open(session::open(&Request::Continue, dir.path(), dir.path())?.expect("a session"))?;
     assert_eq!(second.log().expect("the log").id(), id);
     second.push_message(ChatMessage::user_message("three"));
 
     let mut third = bare()?;
-    third.open(session::open(&Request::Continue, dir.path(), dir.path())?.expect("a session"));
+    third.open(session::open(&Request::Continue, dir.path(), dir.path())?.expect("a session"))?;
     assert_eq!(third.log().expect("the log").id(), id);
     let history = third
         .history()
@@ -463,7 +463,7 @@ fn test_resume_opens_the_file_the_id_names() -> anyhow::Result<()> {
     let mut resumed = bare()?;
     resumed.open(
         session::open(&Request::Resume(id.clone()), dir.path(), dir.path())?.expect("a session"),
-    );
+    )?;
     assert_eq!(resumed.history().count(), 2);
     assert_eq!(files(dir.path())?.len(), 1);
     Ok(())
@@ -960,7 +960,7 @@ fn test_a_write_failure_does_not_kill_the_session() -> anyhow::Result<()> {
     state.open(session::Opened {
         log: SessionLog::new(&blocker, dir.path(), None),
         restored: None,
-    });
+    })?;
     state.push_message(ChatMessage::user_message("one"));
     state.push_message(ChatMessage::user_message("two"));
     assert!(state.log().expect("the log").failed());
@@ -1101,7 +1101,7 @@ async fn test_a_restored_session_regains_its_taint() -> anyhow::Result<()> {
     let path = files(root.path())?.remove(0);
 
     let mut resumed = state_in(root.path())?;
-    resumed.open(session::Opened::resumed(&path, root.path())?);
+    resumed.open(session::Opened::resumed(&path, root.path())?)?;
     assert!(
         resumed.taint().tainted(),
         "a restored session that fetched web content stays tainted"

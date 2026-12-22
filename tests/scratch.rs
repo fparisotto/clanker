@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use clanker::agent::AgentState;
 use clanker::codemode::CodemodeStore;
@@ -9,8 +10,8 @@ use clanker::llamacpp_client::{Model, Object};
 use clanker::mcp::McpRegistry;
 use clanker::session;
 use clanker::tools::{
-    ApprovalGate, ApprovalMode, SchemaMode, TOOL_EDIT_FILE, TOOL_WRITE_FILE, Taint, ToolContext,
-    ToolPolicy, handle_tool_call,
+    ApprovalGate, ApprovalMode, SchemaMode, TOOL_CODEMODE, TOOL_EDIT_FILE, TOOL_WRITE_FILE, Taint,
+    ToolContext, ToolPolicy, handle_tool_call,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -253,5 +254,73 @@ async fn boot_creates_session_scratch_and_read_only_creates_none() -> anyhow::Re
         .content
         .clone();
     assert!(!prompt.contains("session scratch directory"), "{prompt}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn opening_a_new_session_replaces_session_local_state() -> anyhow::Result<()> {
+    let session_dir = tempfile::tempdir()?;
+    let cwd = tokio::fs::canonicalize(".").await?;
+    let opened = session::Opened::fresh(&session::dir(session_dir.path(), &cwd), &cwd, None);
+    let first_scratch = scratch_path(opened.log.id())?;
+    let _first_cleanup = ScratchCleanup(first_scratch.clone());
+    let state = boot(ToolPolicy::Full, session_dir.path(), Some(opened)).await?;
+
+    let (old_approval, old_store) = {
+        let guard = state.lock().await;
+        let approval = guard.approval_session();
+        approval.store(true, Ordering::Relaxed);
+        (approval, guard.codemode_store())
+    };
+    let gate = ApprovalGate::yolo();
+    let web = WebConfig::default();
+    let taint = Taint::default();
+    let mcp = McpRegistry::default();
+    handle_tool_call(
+        ToolPolicy::Full,
+        SchemaMode::Standard,
+        &cwd,
+        TOOL_CODEMODE,
+        &json!({"code": "store('session_key', 'old')"}).to_string(),
+        &ToolContext {
+            gate: &gate,
+            store: &old_store,
+            web: &web,
+            taint: &taint,
+            mcp: &mcp,
+            scratch_dir: None,
+        },
+    )
+    .await
+    .map_err(anyhow::Error::msg)?;
+    assert_eq!(old_store.snapshot().len(), 1);
+
+    state.lock().await.reset()?;
+    let guard = state.lock().await;
+    let new_approval = guard.approval_session();
+    assert!(!new_approval.load(Ordering::Relaxed));
+    assert!(!Arc::ptr_eq(&old_approval, &new_approval));
+    assert!(guard.codemode_store().snapshot().is_empty());
+
+    let second_scratch = guard
+        .scratch_dir()
+        .expect("a writable session has a scratch directory")
+        .to_path_buf();
+    let _second_cleanup = ScratchCleanup(second_scratch.clone());
+    let prompt = guard
+        .history()
+        .next()
+        .expect("system prompt")
+        .content
+        .clone();
+    assert_ne!(first_scratch, second_scratch);
+    assert!(
+        prompt.contains(&second_scratch.display().to_string()),
+        "the prompt names the new scratch directory: {prompt}"
+    );
+    assert!(
+        !prompt.contains(&first_scratch.display().to_string()),
+        "the prompt does not retain the old scratch directory: {prompt}"
+    );
     Ok(())
 }

@@ -54,7 +54,9 @@ fn new_state(root_dir: &Path) -> Arc<Mutex<AgentState>> {
         Arc::new(McpRegistry::default()),
     );
     let mut state = state;
-    state.open(Opened::fresh(root_dir, root_dir, None));
+    state
+        .open(Opened::fresh(root_dir, root_dir, None))
+        .expect("open a fresh session");
     state.push_message(ChatMessage::user_message("run it"));
     Arc::new(Mutex::new(state))
 }

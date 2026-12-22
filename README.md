@@ -96,7 +96,7 @@ so `chmod 600` it, or prefer `CLANKER_PROVIDER_API_KEY`.
 
 - `/compact [focus]` — compact the history now; `focus` steers the summary.
 - `/continue` — open the newest session of this directory, replacing the history.
-- `/copy` — write the history to a new session file under a new id, and print the command that opens it.
+- `/copy` — write the history to a new session file under a new id, and print the command that opens it. Use the copy in another terminal; do not write the same session file from two terminals.
 - `/dump` — write the session state to `clanker-state-<timestamp>.json`.
 - `/effort [level|default]` — switch the reasoning effort of the session's model; no argument prints the current one, `default` restores the process default.
 - `/name [text]` — name the session, or print the current name.
@@ -124,6 +124,10 @@ messages after the last compaction and rebuilds the system prompt from the
 current directory: a stored prompt would carry a stale `AGENTS.md`, a stale tool
 list and a stale skill list. The file keeps the summarized prefix, because it is
 the record of what was summarized; the model context does not.
+
+A session file has one writer at a time. To use its history in another terminal,
+run `/copy` in the first terminal and open the new file printed by the command.
+Do not resume and append to the same file from two terminals.
 
 A truncated last line, the mark of a process killed mid-write, is skipped and
 the rest of the session is restored. A file whose first line is not a header, or
@@ -269,8 +273,8 @@ reads the interruption as the reason, the way it reads a block. The half of the 
 arrived is not kept, and a cut call is not in the token ledger: the usage of a response
 arrives with its last chunk.
 
-Ctrl-C at the chat prompt, where no turn runs, quits clanker: the watcher of the key lives
-exactly as long as a turn.
+Ctrl-C at the chat prompt, where no turn runs, clears the current input and
+returns to a fresh prompt. Ctrl-D on an empty input, or end of input, quits clanker.
 
 ## Context compaction
 

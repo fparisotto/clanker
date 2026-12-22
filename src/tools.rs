@@ -385,8 +385,8 @@ pub enum Decision {
 pub struct Taint(Arc<AtomicBool>);
 
 /// The gate a `bash` command passes through. `Clone`, and the `session` flag
-/// of every clone is the same `Arc`: a session creates it once, above its turn
-/// loop, so "allow all this session" outlives the turn that granted it.
+/// of every clone is the same `Arc`: the session state creates it once, so
+/// "allow all this session" outlives the turn that granted it.
 #[derive(Debug, Clone)]
 pub struct ApprovalGate {
     events: Option<Sender<Output>>,

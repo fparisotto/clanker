@@ -7,8 +7,9 @@
 //! what was summarized, while the model context drops it.
 //!
 //! The system prompt is never written. It is built from the current directory,
-//! `AGENTS.md`, skills and MCP servers at boot, so replaying a stored one would
-//! run a resumed session on a stale prompt and a stale tool list.
+//! `AGENTS.md`, skills and MCP servers at boot and refreshed when chat opens
+//! another session, so replaying a stored one cannot restore a stale prompt or
+//! tool list.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
