@@ -1,5 +1,7 @@
 //! MCP server support: the `mcp.json` config, the stdio and streamable-HTTP
-//! clients, and the tool registry the dispatch and codemode read.
+//! clients, and the tool registry the dispatch and codemode read. The project
+//! directory's `.mcp.json` layers over the global config: an entry replaces
+//! the same-named global entry, matched by the exact name.
 //!
 //! One client per server, `tools/call` serialized per server behind a mutex:
 //! the stdio client is request/response under that lock, with no background
@@ -1009,34 +1011,32 @@ impl HttpClient {
     }
 }
 
-/// Connect the servers of `path` concurrently and build the registry. A file
-/// that exists but does not parse fails the start loudly, like `config.toml`;
+/// Connect the servers of the two config files concurrently and build the
+/// registry: the global file, then the project file, whose entries replace the
+/// same-named global ones. A file that exists but does not parse fails the
+/// start loudly, like `config.toml`; a missing project file is a silent no-op;
 /// a per-server failure is a diagnostic and the session starts without it.
-pub async fn connect(path: Option<&Path>) -> anyhow::Result<McpRegistry> {
+pub async fn connect(global: Option<&Path>, project: Option<&Path>) -> anyhow::Result<McpRegistry> {
     let mut diagnostics = Vec::new();
-    let Some(path) = path else {
-        return Ok(McpRegistry {
-            servers: Vec::new(),
-            diagnostics,
-        });
-    };
-    if !path.exists() {
-        diagnostics.push(format!(
-            "mcp config {}: the file does not exist; no servers loaded",
-            path.display()
-        ));
-        return Ok(McpRegistry {
-            servers: Vec::new(),
-            diagnostics,
-        });
+    let mut servers = BTreeMap::new();
+    if let Some(path) = global {
+        if path.exists() {
+            servers = parse_config(path)?;
+        } else {
+            diagnostics.push(format!(
+                "mcp config {}: the file does not exist; no servers loaded",
+                path.display()
+            ));
+        }
     }
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("Fail to read the MCP config {}", path.display()))?;
-    let config: McpConfig = serde_json::from_str(&text)
-        .with_context(|| format!("Fail to parse the MCP config {}", path.display()))?;
+    if let Some(path) = project
+        && path.exists()
+    {
+        servers.extend(parse_config(path)?);
+    }
     let mut prepared = Vec::new();
     let mut connecting = Vec::new();
-    for (name, entry) in config.servers {
+    for (name, entry) in servers {
         if entry.enabled == Some(false) {
             continue;
         }
@@ -1061,6 +1061,16 @@ pub async fn connect(path: Option<&Path>) -> anyhow::Result<McpRegistry> {
         servers: build_servers(prepared),
         diagnostics,
     })
+}
+
+/// One config file's `mcpServers` map. The caller has checked the file
+/// exists; a file that does not parse fails the start, naming the path.
+fn parse_config(path: &Path) -> anyhow::Result<BTreeMap<String, McpServerEntry>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("Fail to read the MCP config {}", path.display()))?;
+    let config: McpConfig = serde_json::from_str(&text)
+        .with_context(|| format!("Fail to parse the MCP config {}", path.display()))?;
+    Ok(config.servers)
 }
 
 /// Connect one resolved entry and list its tools, under the connect and list

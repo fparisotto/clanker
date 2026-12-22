@@ -428,7 +428,13 @@ impl AgentState {
             home.as_deref(),
         );
         let skills = load(&roots).await?;
-        let mcp = Arc::new(mcp::connect(configuration.mcp_path.as_deref()).await?);
+        let mcp = Arc::new(
+            mcp::connect(
+                configuration.mcp_path.as_deref(),
+                Some(&root_dir.join(".mcp.json")),
+            )
+            .await?,
+        );
         let scratch_dir = if policy.allows(TOOL_WRITE_FILE) {
             let (id, resumed) = match session.as_ref() {
                 Some(opened) => (opened.log.id(), opened.restored.is_some()),

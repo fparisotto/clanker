@@ -156,6 +156,12 @@ fn write_mcp(dir: impl AsRef<Path>, config: Value) -> PathBuf {
     path
 }
 
+fn write_project_mcp(dir: impl AsRef<Path>, config: Value) -> PathBuf {
+    let path = dir.as_ref().join(".mcp.json");
+    std::fs::write(&path, config.to_string()).expect("write");
+    path
+}
+
 fn configuration() -> Configuration {
     config::Overrides::default()
         .resolve()
@@ -235,7 +241,7 @@ async fn test_entry_validation_diagnostics() -> anyhow::Result<()> {
             "off": {"command": "true", "enabled": false},
         }}),
     );
-    let registry = mcp::connect(Some(&path)).await?;
+    let registry = mcp::connect(Some(&path), None).await?;
     assert_eq!(registry.server_count(), 0);
     // BTreeMap order: both, neither; `off` is skipped entirely.
     let diagnostics = registry.diagnostics();
@@ -263,7 +269,7 @@ async fn test_unset_var_fails_one_server() -> anyhow::Result<()> {
                    "headers": {"Authorization": "Bearer ${CLANKER_MCP_TEST_MIA}"}}
         }}),
     );
-    let registry = mcp::connect(Some(&path)).await?;
+    let registry = mcp::connect(Some(&path), None).await?;
     assert_eq!(registry.server_count(), 0);
     assert_eq!(
         registry.diagnostics().first().map(String::as_str),
@@ -280,21 +286,187 @@ async fn test_disabled_and_missing_and_absent() -> anyhow::Result<()> {
         &dir,
         json!({"mcpServers": {"off": {"command": "true", "enabled": false}}}),
     );
-    let registry = mcp::connect(Some(&path)).await?;
+    let registry = mcp::connect(Some(&path), None).await?;
     assert!(registry.is_empty());
-    assert!(mcp::connect(None).await?.is_empty());
+    assert!(mcp::connect(None, None).await?.is_empty());
 
     // A missing explicit path warns; the session starts without it.
-    let registry = mcp::connect(Some(&dir.path().join("absent.json"))).await?;
+    let registry = mcp::connect(Some(&dir.path().join("absent.json")), None).await?;
     assert_eq!(registry.diagnostics().len(), 1);
     assert!(registry.diagnostics()[0].contains("does not exist"));
 
     // A file that exists but does not parse fails the start loudly.
     std::fs::write(dir.path().join("broken.json"), "not json").expect("write");
-    let err = mcp::connect(Some(&dir.path().join("broken.json")))
+    let err = mcp::connect(Some(&dir.path().join("broken.json")), None)
         .await
         .expect_err("malformed");
     assert!(format!("{err:#}").contains("broken.json"), "{err:#}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Step 2: the project layer.
+// ---------------------------------------------------------------------------
+
+/// A fixture answering `initialize` and `tools/list` with one `echo` tool
+/// whose description is the marker, so a test can tell which file's entry
+/// connected.
+fn fixture_marked(marker: &str) -> String {
+    format!(
+        r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2025-06-18","capabilities":{{}},"serverInfo":{{"name":"fixture","version":"1"}}}}}}\n' "$id" ;;
+    *'"method":"tools/list"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"echo","description":"{marker}","inputSchema":{{"type":"object","properties":{{"text":{{"type":"string"}}}}}}}}]}}}}\n' "$id" ;;
+  esac
+done
+"#
+    )
+}
+
+#[tokio::test]
+async fn test_project_replaces_global_by_exact_name() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let global = write_mcp(
+        &dir,
+        json!({"mcpServers": {
+            "demo": {"command": "sh", "args": ["-c", fixture_marked("global")]},
+            "global-only": {"command": "sh", "args": ["-c", fixture_marked("global-only")]},
+        }}),
+    );
+    let project = write_project_mcp(
+        &dir,
+        json!({"mcpServers": {
+            "demo": {"command": "sh", "args": ["-c", fixture_marked("project")]},
+            "project-only": {"command": "sh", "args": ["-c", fixture_marked("project-only")]},
+        }}),
+    );
+    let registry = mcp::connect(Some(&global), Some(&project)).await?;
+    assert!(
+        registry.diagnostics().is_empty(),
+        "{:?}",
+        registry.diagnostics()
+    );
+    // The global `demo` is replaced whole by the project entry; the two
+    // one-sided servers both load.
+    assert_eq!(registry.server_count(), 3);
+    let demo = registry
+        .exposed_tools()
+        .find(|tool| tool.exposed == "mcp__demo__echo")
+        .expect("the demo tool");
+    assert_eq!(demo.description, "project");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_project_alone_without_global() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = write_project_mcp(
+        &dir,
+        json!({"mcpServers": {
+            "demo": {"command": "sh", "args": ["-c", fixture_marked("project")]},
+        }}),
+    );
+    let registry = mcp::connect(None, Some(&project)).await?;
+    assert_eq!(registry.server_count(), 1);
+    assert!(registry.diagnostics().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_project_partial_entry_is_a_diagnostic() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let global = write_mcp(
+        &dir,
+        json!({"mcpServers": {
+            "demo": {"command": "sh", "args": ["-c", fixture_marked("global")]},
+        }}),
+    );
+    // A project entry replaces the global one whole: without `command` or
+    // `url` it is an invalid entry, not an override of the global server.
+    let project = write_project_mcp(
+        &dir,
+        json!({"mcpServers": {"demo": {"exposure": "direct"}}}),
+    );
+    let registry = mcp::connect(Some(&global), Some(&project)).await?;
+    assert_eq!(registry.server_count(), 0);
+    let diagnostics = registry.diagnostics();
+    assert_eq!(diagnostics.len(), 1);
+    assert!(
+        diagnostics[0].contains("needs a command (stdio) or a url (HTTP)"),
+        "{diagnostics:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_project_can_disable_a_global_server() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let global = write_mcp(
+        &dir,
+        json!({"mcpServers": {
+            "demo": {"command": "sh", "args": ["-c", fixture_marked("global")]},
+        }}),
+    );
+    let project = write_project_mcp(&dir, json!({"mcpServers": {"demo": {"enabled": false}}}));
+    let registry = mcp::connect(Some(&global), Some(&project)).await?;
+    // The `enabled: false` skip runs before entry validation, so the entry
+    // needs no `command` or `url`.
+    assert!(registry.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_project_missing_is_silent_and_broken_fails() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let global = write_mcp(
+        &dir,
+        json!({"mcpServers": {
+            "demo": {"command": "sh", "args": ["-c", fixture_marked("global")]},
+        }}),
+    );
+    let registry = mcp::connect(Some(&global), Some(&dir.path().join("absent.json"))).await?;
+    assert_eq!(registry.server_count(), 1);
+    assert!(registry.diagnostics().is_empty());
+    std::fs::write(dir.path().join(".mcp.json"), "not json").expect("write");
+    let err = mcp::connect(Some(&global), Some(&dir.path().join(".mcp.json")))
+        .await
+        .expect_err("malformed");
+    assert!(format!("{err:#}").contains(".mcp.json"), "{err:#}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_project_match_is_the_exact_name() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let global = write_mcp(
+        &dir,
+        json!({"mcpServers": {
+            "work-files": {"command": "sh", "args": ["-c", fixture_marked("global")]},
+        }}),
+    );
+    let project = write_project_mcp(
+        &dir,
+        json!({"mcpServers": {
+            "work_files": {"command": "sh", "args": ["-c", fixture_marked("project")]},
+        }}),
+    );
+    let registry = mcp::connect(Some(&global), Some(&project)).await?;
+    // Names differing only in `-` and `_` are distinct entries: both load,
+    // and their identical sanitized tool names take the `_2` suffix.
+    assert_eq!(registry.server_count(), 2);
+    assert!(registry.diagnostics().is_empty());
+    let names = registry.exposed_names();
+    assert_eq!(names.len(), 2);
+    assert!(
+        names
+            .iter()
+            .all(|name| name.starts_with("mcp__work_files__echo")),
+        "{names:?}"
+    );
     Ok(())
 }
 
@@ -330,7 +502,7 @@ async fn test_stdio_handshake_and_call() -> anyhow::Result<()> {
         &dir,
         json!({"mcpServers": {"demo": {"command": "sh", "args": ["-c", FIXTURE]}}}),
     );
-    let registry = mcp::connect(Some(&path)).await?;
+    let registry = mcp::connect(Some(&path), None).await?;
     assert!(
         registry.diagnostics().is_empty(),
         "{:?}",
@@ -378,7 +550,7 @@ async fn test_stdio_pagination() -> anyhow::Result<()> {
         &dir,
         json!({"mcpServers": {"demo": {"command": "sh", "args": ["-c", FIXTURE_PAGINATED]}}}),
     );
-    let registry = mcp::connect(Some(&path)).await?;
+    let registry = mcp::connect(Some(&path), None).await?;
     assert!(registry.diagnostics().is_empty());
     // Sorted tool order: echo before ping.
     assert_eq!(
@@ -407,7 +579,7 @@ async fn test_stdio_malformed_output_is_a_diagnostic() -> anyhow::Result<()> {
         &dir,
         json!({"mcpServers": {"demo": {"command": "sh", "args": ["-c", FIXTURE_MALFORMED]}}}),
     );
-    let registry = mcp::connect(Some(&path)).await?;
+    let registry = mcp::connect(Some(&path), None).await?;
     assert_eq!(registry.server_count(), 0);
     assert_eq!(registry.diagnostics().len(), 1);
     assert!(
@@ -442,7 +614,7 @@ async fn test_stdio_failure_names_the_stderr_tail() -> anyhow::Result<()> {
         &dir,
         json!({"mcpServers": {"demo": {"command": "sh", "args": ["-c", FIXTURE_FAILING]}}}),
     );
-    let registry = mcp::connect(Some(&path)).await?;
+    let registry = mcp::connect(Some(&path), None).await?;
     let err = registry
         .dispatch(ToolPolicy::Full, "mcp__demo__echo", r#"{"text":"hi"}"#)
         .await
@@ -459,7 +631,7 @@ async fn test_stdio_spawn_failure_is_a_diagnostic() -> anyhow::Result<()> {
         &dir,
         json!({"mcpServers": {"gone": {"command": "clanker-no-such-mcp-server"}}}),
     );
-    let registry = mcp::connect(Some(&path)).await?;
+    let registry = mcp::connect(Some(&path), None).await?;
     assert_eq!(registry.server_count(), 0);
     assert_eq!(registry.diagnostics().len(), 1);
     assert!(registry.diagnostics()[0].contains("Failed to spawn"));
@@ -541,7 +713,7 @@ async fn test_registry_debug_hides_secrets() -> anyhow::Result<()> {
             "demo": {"url": url, "headers": {"Authorization": "Bearer ${CLANKER_MCP_TEST_SECRET}"}}
         }}),
     );
-    let registry = mcp::connect(Some(&path)).await?;
+    let registry = mcp::connect(Some(&path), None).await?;
     handle.await??;
     let debug = format!("{registry:?}");
     assert!(debug.contains("demo"), "{debug}");
@@ -913,7 +1085,7 @@ async fn test_http_headers_session_and_version() -> anyhow::Result<()> {
         &url,
         json!({"Authorization": "Bearer ${CLANKER_MCP_TEST_HTTP_TOKEN}"}),
     );
-    let registry = mcp::connect(Some(&path)).await?;
+    let registry = mcp::connect(Some(&path), None).await?;
     assert!(
         registry.diagnostics().is_empty(),
         "{:?}",
@@ -956,7 +1128,7 @@ async fn test_http_sse_reply() -> anyhow::Result<()> {
     ])
     .await?;
     let path = http_mcp(&dir, &url, json!({}));
-    let registry = mcp::connect(Some(&path)).await?;
+    let registry = mcp::connect(Some(&path), None).await?;
     handle.await??;
     assert_eq!(registry.tool_count(), 1);
     assert_eq!(registry.exposed_names(), ["mcp__demo__echo"]);
@@ -973,7 +1145,7 @@ async fn test_http_legacy_sse_frame_is_named() -> anyhow::Result<()> {
     )])
     .await?;
     let path = http_mcp(&dir, &url, json!({}));
-    let registry = mcp::connect(Some(&path)).await?;
+    let registry = mcp::connect(Some(&path), None).await?;
     handle.await??;
     assert_eq!(registry.server_count(), 0);
     assert_eq!(registry.diagnostics().len(), 1);
@@ -1003,7 +1175,7 @@ async fn test_http_sse_reply_survives_a_split_multibyte_character() -> anyhow::R
     ])
     .await?;
     let path = http_mcp(&dir, &url, json!({}));
-    let registry = mcp::connect(Some(&path)).await?;
+    let registry = mcp::connect(Some(&path), None).await?;
     handle.await??;
     assert_eq!(registry.server_count(), 0);
     let diagnostics = registry.diagnostics();
@@ -1023,7 +1195,7 @@ async fn test_http_sse_rejects_invalid_utf8() -> anyhow::Result<()> {
     ])
     .await?;
     let path = http_mcp(&dir, &url, json!({}));
-    let registry = mcp::connect(Some(&path)).await?;
+    let registry = mcp::connect(Some(&path), None).await?;
     handle.await??;
     assert_eq!(registry.server_count(), 0);
     assert!(
@@ -1048,7 +1220,7 @@ async fn test_http_sse_accepts_cr_only_event_framing() -> anyhow::Result<()> {
     ])
     .await?;
     let path = http_mcp(&dir, &url, json!({}));
-    let registry = mcp::connect(Some(&path)).await?;
+    let registry = mcp::connect(Some(&path), None).await?;
     handle.await??;
     assert_eq!(registry.tool_count(), 1);
     assert!(
@@ -1070,7 +1242,7 @@ async fn test_http_json_reply_over_the_cap_is_refused() -> anyhow::Result<()> {
     ])
     .await?;
     let path = http_mcp(&dir, &url, json!({}));
-    let registry = mcp::connect(Some(&path)).await?;
+    let registry = mcp::connect(Some(&path), None).await?;
     handle.await??;
     assert_eq!(registry.server_count(), 0);
     assert!(
@@ -1097,7 +1269,7 @@ async fn test_http_sse_joins_the_data_lines_of_one_event() -> anyhow::Result<()>
     ])
     .await?;
     let path = http_mcp(&dir, &url, json!({}));
-    let registry = mcp::connect(Some(&path)).await?;
+    let registry = mcp::connect(Some(&path), None).await?;
     handle.await??;
     assert_eq!(registry.server_count(), 1);
     assert_eq!(registry.tool_count(), 0);
@@ -1122,7 +1294,7 @@ async fn test_http_sse_frame_over_the_cap_is_refused() -> anyhow::Result<()> {
     ])
     .await?;
     let path = http_mcp(&dir, &url, json!({}));
-    let registry = mcp::connect(Some(&path)).await?;
+    let registry = mcp::connect(Some(&path), None).await?;
     handle.await??;
     assert_eq!(registry.server_count(), 0);
     let diagnostics = registry.diagnostics();
@@ -1153,7 +1325,7 @@ async fn test_http_404_reinits_once() -> anyhow::Result<()> {
     ])
     .await?;
     let path = http_mcp(&dir, &url, json!({}));
-    let registry = mcp::connect(Some(&path)).await?;
+    let registry = mcp::connect(Some(&path), None).await?;
     assert!(
         registry.diagnostics().is_empty(),
         "{:?}",
@@ -1184,7 +1356,7 @@ async fn test_http_jsonrpc_error_is_a_diagnostic() -> anyhow::Result<()> {
     ])
     .await?;
     let path = http_mcp(&dir, &url, json!({}));
-    let registry = mcp::connect(Some(&path)).await?;
+    let registry = mcp::connect(Some(&path), None).await?;
     handle.await??;
     assert_eq!(registry.server_count(), 0);
     assert_eq!(registry.diagnostics().len(), 1);

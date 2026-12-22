@@ -227,7 +227,7 @@ The arguments of a tool call are checked against the schema the tool advertised,
 
 ### MCP servers
 
-clanker reads an MCP config at boot — `--mcp PATH` / `CLANKER_MCP_CONFIG`, else `mcp = "path"` in `config.toml`, else `mcp.json` beside it — and connects every enabled server in the cross-agent `mcpServers` shape: a `command` entry is a stdio server, a `url` entry a streamable-HTTP server. The deprecated HTTP+SSE transport (other agents' `"type": "sse"`) is not supported: such a server fails the connect with a diagnostic naming it, so point the config at the server's streamable-HTTP endpoint.
+clanker reads an MCP config at boot — `--mcp PATH` / `CLANKER_MCP_CONFIG`, else `mcp = "path"` in `config.toml`, else `mcp.json` beside it — and layers `.mcp.json` from the working directory over it: a project entry replaces the same-named global entry, matched by the exact name. Every enabled server connects in the cross-agent `mcpServers` shape: a `command` entry is a stdio server, a `url` entry a streamable-HTTP server. The deprecated HTTP+SSE transport (other agents' `"type": "sse"`) is not supported: such a server fails the connect with a diagnostic naming it, so point the config at the server's streamable-HTTP endpoint.
 
 Configured MCP servers are trusted operator configuration. `read-only` and `offline` filter advertised and dispatched tools; they do not sandbox a stdio server's process, filesystem, network, or credentials. Use an independently confined server when its configuration or output is untrusted.
 
@@ -249,7 +249,7 @@ Configured MCP servers are trusted operator configuration. `read-only` and `offl
 
 `${VAR}` expands from the process environment inside `env` and `headers` values: an HTTP server's bearer token is a config header, and there is no OAuth. An unset variable fails that one server with a warning, and the session starts without it. A server entry may carry `cwd` and `enabled: false`, and `exposure`: `codemode` (default) binds the server's tools into `codemode` scripts as `mcp__<server>__<tool>`, `direct` additionally advertises them to the model. Keys clanker does not read are kept, so another agent's config file loads as-is.
 
-A failed server is a startup warning naming the reason, with the stderr tail of a stdio server. The profiles govern the MCP tools like the built-ins: `read-only` admits only tools annotated read-only and not destructive, `offline` admits stdio servers only. Deferred: OAuth, project-level configs and their trust gate, resources and prompts, server notifications, elicitation and sampling, request cancellation.
+A failed server is a startup warning naming the reason, with the stderr tail of a stdio server. The profiles govern the MCP tools like the built-ins: `read-only` admits only tools annotated read-only and not destructive, `offline` admits stdio servers only. Deferred: OAuth, a trust gate for project-level configs, resources and prompts, server notifications, elicitation and sampling, request cancellation.
 
 ### Interrupting a turn
 
