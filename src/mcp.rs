@@ -1521,8 +1521,8 @@ async fn drain_stderr(mut stderr: ChildStderr, tail: Arc<Mutex<String>>) {
 /// buffer is byte-based and capped, so a multibyte character split across
 /// network chunks stays whole inside one line, and a server that sends
 /// neither a complete event nor one within the cap is refused. A frame that
-/// is not JSON is the `endpoint` announcement of the deprecated HTTP+SSE
-/// transport: fail at once, naming the transport.
+/// carries data and is not JSON is the `endpoint` announcement of the
+/// deprecated HTTP+SSE transport: fail at once, naming the transport.
 async fn read_sse_reply(response: reqwest::Response, id: u32) -> Result<Value, String> {
     let mut stream = response.bytes_stream();
     let mut buffer: Vec<u8> = Vec::new();
@@ -1598,7 +1598,10 @@ fn handle_sse_line(line: &[u8], data: &mut Vec<u8>, id: u32) -> Result<Option<Va
 /// One event's accumulated data: the JSON frame whose `id` matches, or
 /// `None` to keep scanning.
 fn dispatch_event(data: &[u8], id: u32) -> Result<Option<Value>, String> {
-    if data.is_empty() {
+    // A data-less event carries framing only (`id:`, `retry:`); rmcp primes
+    // every reply stream with one, and a payload-less frame says nothing about
+    // the transport.
+    if !data.iter().any(|&byte| !byte.is_ascii_whitespace()) {
         return Ok(None);
     }
     let frame = std::str::from_utf8(data)

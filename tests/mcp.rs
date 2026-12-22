@@ -1206,6 +1206,34 @@ async fn test_http_sse_reply() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn test_http_sse_skips_a_data_less_priming_event() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    // rmcp primes every reply stream with an event that carries `id:` and
+    // `retry:` but no `data:`; the reply is the next event.
+    let sse = format!(
+        "data: \nid: 0/1\nretry: 3000\n\ndata: {}\nid: 1/0\n\n",
+        list_body()
+    );
+    let (url, handle) = fake_web_server(vec![
+        common::WebResponse::text("application/json", &init_body()),
+        notify_response(),
+        common::WebResponse::text("text/event-stream", &sse),
+    ])
+    .await?;
+    let path = http_mcp(&dir, &url, json!({}));
+    let registry = mcp::connect(Some(&path), None).await?;
+    handle.await??;
+    assert_eq!(registry.tool_count(), 1);
+    assert_eq!(registry.exposed_names(), ["mcp__demo__echo"]);
+    assert!(
+        registry.diagnostics().is_empty(),
+        "{:?}",
+        registry.diagnostics()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_http_legacy_sse_frame_is_named() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let endpoint = "event: endpoint\ndata: /mcp/messages/?session_id=abc\n\n";
