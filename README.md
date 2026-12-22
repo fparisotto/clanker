@@ -19,48 +19,17 @@ answers a command question, Ctrl-C stops a turn that is running.
 
 ## CLI
 
-```
-clanker [OPTIONS] <COMMAND>
-```
+Run `clanker --help` for the usage, the subcommands, and every flag with its doc comment and environment variable.
 
-| Command | Description |
-| --- | --- |
-| `models` | Print the provider model list as JSON. |
-| `props` | Print the provider `/props` as JSON (llama.cpp). |
-| `prompt <text>` | Run one agent turn on the text, then exit. |
-| `chat` | Interactive session, terminal only. |
+### Defaults
 
-### Options
+Help prints no computed defaults. The ones it cannot show:
 
-| Option | Default | Description |
-| --- | --- | --- |
-| `--provider-url` | env `CLANKER_PROVIDER_URL`, else `http://localhost:8100` | Base URL of the OpenAI-compatible server. |
-| `--api-key` | env `CLANKER_PROVIDER_API_KEY` | Sent as `Authorization: Bearer`. |
-| `--read-timeout` | 300 | Read timeout of a provider request in seconds, counted between response chunks. The compaction call is never below 1200. |
-| `--model` | first model of the provider | Model id. |
-| `--show-reasoning` | off | Stream the reasoning block of reasoning models. |
-| `--show-summary` | off | Per-call token lines and a session token report. |
-| `--context-window` | read from `/props` | Context size in tokens. |
-| `--reserve-tokens` | window/8, min 4096 | Tokens kept free of the window for the answer. |
-| `--keep-recent-tokens` | window/4 | Newest tokens kept verbatim when compacting. |
-| `--no-auto-compact` | off | Never compact automatically; use `/compact`. |
-| `--profile` | env `CLANKER_PROFILE`, `full` | Tool profile: `full` carries every tool, `read-only` drops write_file, edit_file and bash, `offline` drops the web tools. |
-| `--tool-strict` | env `CLANKER_TOOL_STRICT`, off | Advertise the strict tool schemas, `strict: true` on every tool. |
-| `--yolo` | env `CLANKER_YOLO`, off | Run bash commands without asking. Off means: ask for every command. |
-| `--skills <path>` | none | Load skills from this path, repeatable. A path may be a skills directory or a single `.md` file. |
-| `--no-skills` | env `CLANKER_NO_SKILLS`, off | Do not scan the project and user skill directories; `--skills` paths still load. |
-| `--mcp <path>` | env `CLANKER_MCP_CONFIG`, else `mcp.json` beside the config file | Path of the MCP server config. |
-| `--searxng-url` | env `SEARXNG_BASE_URL` | Base URL of the SearXNG instance `web_search` queries, e.g. `https://searx.example`. |
-| `--crawl4ai-url` | env `CRAWL4AI_BASE_URL` | Base URL of a Crawl4AI instance the `web_fetch` quality gate falls back to. |
-| `--crawl4ai-token` | env `CRAWL4AI_API_TOKEN` | Bearer token of the Crawl4AI instance, when it wants one. |
-| `--allow-local-fetch` | env `CLANKER_ALLOW_LOCAL_FETCH`, off | Let the web tools fetch local and private addresses, for a self-hosted SearXNG or Crawl4AI on localhost. |
-| `-c`, `--continue` | off | Open the newest session of the current directory instead of starting a new one. |
-| `--session <id>` | none | Open the session whose id this names. A prefix is accepted when exactly one session matches. |
-| `-n`, `--name <name>` | none | Name of a new session. |
-| `--no-session` | env `CLANKER_NO_SESSION`, off | Do not write the session to disk: the conversation lives in this process only. |
-| `--session-dir <path>` | env `CLANKER_SESSION_DIR`, else `$XDG_DATA_HOME/clanker/sessions` | Root of the session files. |
-| `--temperature` `--top-p` `--top-k` `--min-p` `--seed` `--max-tokens` | server default | Sampling, sent only when set. |
-| `--reasoning-effort` | server default | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
+- `--provider-url` falls back to `http://localhost:8100`.
+- `--read-timeout` defaults to 300 s.
+- `--reserve-tokens` defaults to `context_window / 8`, minimum 4096; `--keep-recent-tokens` to `context_window / 4`.
+- `--profile` defaults to `full`.
+- The sampling flags travel only when set; otherwise the server applies its defaults.
 
 ### Configuration file
 
@@ -136,32 +105,15 @@ through to an older session would restore a history the user did not choose.
 
 ### Environment
 
-| Variable | Effect |
-| --- | --- |
-| `RUST_LOG` | tracing filter, default `info`. |
-| `NO_COLOR` | disable ANSI colors. |
-| `CLANKER_PROVIDER_URL` | default for `--provider-url`. |
-| `CLANKER_PROVIDER_API_KEY` | default for `--api-key`. |
-| `CLANKER_PROFILE` | default for `--profile`. |
-| `CLANKER_TOOL_STRICT` | default for `--tool-strict`. |
-| `CLANKER_YOLO` | default for `--yolo`. |
-| `CLANKER_NO_SKILLS` | default for `--no-skills`. |
-| `CLANKER_NO_SESSION` | default for `--no-session`. |
-| `CLANKER_SESSION_DIR` | default for `--session-dir`. |
-| `CLANKER_MCP_CONFIG` | default for `--mcp`. |
-| `SEARXNG_BASE_URL` | default for `--searxng-url`. |
-| `CRAWL4AI_BASE_URL` | default for `--crawl4ai-url`. |
-| `CRAWL4AI_API_TOKEN` | default for `--crawl4ai-token`. |
-| `CLANKER_ALLOW_LOCAL_FETCH` | default for `--allow-local-fetch`. |
-| `CLANKER_CONFIG` | path of the config file, overriding the default location. |
+`RUST_LOG` sets the tracing filter, default `info`, and `NO_COLOR` disables ANSI colors. Every other environment variable is the default of one option; `clanker --help` names it beside the flag.
 
 ## Tools
 
 | Tool | Policy | Description |
 | --- | --- | --- |
 | `read_file` | read | Numbered lines, final text capped at 50 KiB including framing, `offset`/`limit` paging. Line content and its cut marker are capped at 4 KiB. |
-| `list_dir` | read | One directory level; `.git` skipped, hidden entries included. |
-| `grep` | read | Regex over a glob, at most 200 matching lines. |
+| `list_dir` | read | One directory level; `.git` skipped, hidden entries included. Output capped at 50 KiB; the full listing spills to a temp file the result names. |
+| `grep` | read | Regex over a glob, at most 200 matching lines. Matched text and its cut marker are capped at 500 characters. |
 | `codemode` | read + write | Runs a Python script in a sandbox. The script calls the other tools as async functions, batches with `asyncio.gather`, and filters large output before it reaches the conversation. `bash` inside a script passes the same approval gate, and is not available under the read-only profile. |
 | `write_file` | write | Create or overwrite, parent directories created. |
 | `edit_file` | write | Exact, non-overlapping text replacements. |
@@ -169,7 +121,7 @@ through to an older session would restore a history the user did not choose.
 | `web_search` | read | Search a SearXNG instance (`--searxng-url`): ranked results with title, URL and a snippet capped at 500 characters, plus any engine-provided answers. |
 | `web_fetch` | read | Fetch a URL as markdown: article extraction, sanitizing and markdown for HTML; plain text, JSON and markdown pass through. Non-public addresses are refused, see below. |
 
-`write_file` and `edit_file` refuse paths outside the working directory. The read tools have no path restriction, so the model can read dependency sources outside the repository. The profile gates the rest: `read-only` advertises only the read and web tools, `offline` drops the web tools, and a gated tool is refused at dispatch.
+`write_file` and `edit_file` refuse paths outside the working directory and the session scratch directory: `$TMPDIR/clanker-<session-id>`, created with mode 0700 when the profile allows writes, reused when a session resumes, and named in the system prompt. The read tools have no path restriction, so the model can read dependency sources outside the repository. The profile gates the rest: `read-only` advertises only the read and web tools, `offline` drops the web tools, and a gated tool is refused at dispatch.
 
 ### Command approval
 
@@ -218,7 +170,7 @@ for page in pages:
 
 The script surface follows the policy for built-in tools: policy-allowed calls are listed in the tool description. The host binds the full built-in and MCP tool surface so a refused name returns the same dispatch error as a direct call; this is not a process sandbox. `ALL_TOOLS` lists the names visible to the script. Nested calls go through the same dispatch as direct calls, so schema validation, policy refusal and the approval gate apply: a `bash` inside a script asks the same question, and a tainted session asks even under `--yolo`. `codemode` itself is bound but refused: scripts do not recurse.
 
-`ALL_TOOLS` lists the tools the session advertises. `store(key, value)` and `load(key)` carry small state between calls of one session, 256 KiB per value and 1 MiB total, and a write commits only when the script completes. The limits: 40 KiB of final output inline in bytes, including framing and markers; past it head and tail stay and the full final message spills to a temp file the result names; 90 s wall clock; 60 s of sandbox execution; a 64 MiB memory ceiling, soft, the sandbox raises `MemoryError` past it; 200 tool round trips. A failed script keeps its partial output and a summary of the calls it made, so the model can see how far it got. Spill files are created exclusively with owner-only `0600` permissions and retained for the user to read; clanker does not delete them itself, and the OS temp cleanup policy applies.
+`ALL_TOOLS` lists the tools the session advertises. `store(key, value)` and `load(key)` carry small state between calls of one session, 256 KiB per value and 1 MiB total, and a write commits only when the script completes. The limits: 40 KiB of final output inline in bytes, including framing and markers; past it head and tail stay and the full final message spills to a temp file the result names; 90 s wall clock; 60 s of sandbox execution; 30 s of execution between host round trips; a 64 MiB memory ceiling, soft, the sandbox raises `MemoryError` past it; 200 tool round trips. A failed script keeps its partial output and a summary of the calls it made, so the model can see how far it got. Spill files are created exclusively with owner-only `0600` permissions and retained for the user to read; clanker does not delete them itself, and the OS temp cleanup policy applies.
 
 ### Skills
 
@@ -282,32 +234,13 @@ Context size is measured from the server-reported prompt size. When it passes `c
 
 ## Engines
 
-`engines/` holds a compose file per inference engine: llama.cpp (Vulkan), radiance (ROCm), Strata (ROCm). The `just` recipes download model weights with SHA-256 verification and serve them on port 8100. `engines/BENCHMARKS.md` has the measured prefill and decode numbers.
-
-## Layout
-
-| Path | Role |
-| --- | --- |
-| `src/main.rs` | CLI: arguments, commands, chat loop. |
-| `src/turn.rs` | One interactive turn: the approval gate, the Ctrl-C watcher, the agent task, the renderer, and the cleanup that keeps the agent task from outliving the turn. |
-| `src/agent.rs` | Agent loop, system prompt, session state, token ledger. |
-| `src/llamacpp_client.rs` | HTTP/SSE client for the provider. |
-| `src/tools.rs` | Tool schemas, the approval gate of the bash tool, dispatch, the web tool config. |
-| `src/web_search.rs` | The SearXNG search client. |
-| `src/web_fetch.rs` | The guarded fetch-and-clean pipeline and the Crawl4AI fallback. |
-| `src/ssrf.rs` | The SSRF guard: scheme allowlist, address ranges, DNS pinning, and the guarded GET shared by the web tools. |
-| `src/skills.rs` | Skill discovery, frontmatter parse, validation, registry. |
-| `src/mcp.rs` | The MCP config, the stdio and HTTP clients, the tool registry. |
-| `src/compaction.rs` | History summarization. |
-| `src/session.rs` | Session persistence: the JSONL file, the restore, the listing. |
-| `src/ui.rs` | Terminal renderer. |
-| `engines/` | Engine containers, model recipes, benchmarks. |
+`engines/` holds a compose file per inference engine: llama.cpp (Vulkan), radiance (ROCm), Strata (ROCm). The `just` recipes download model weights with SHA-256 verification and serve them on port 8100. `engines/bench/` is the fixed test battery that produces the numbers in `engines/BENCHMARKS.md`: `ENGINE=<engine>-<model> engines/bench/run.sh`.
 
 ## Development
 
 ### Bootstrap
 
-The initial commits were written by hand, no AI assistance, the old way: reading the OpenAI API docs, building a bare minimal agent, reading Pi code. Once the minimal agent worked, it started writing itself: clanker runs on a local model and edits its own repository. That is the bootstrap. The local models were all from the Qwen family: initially DaisyRose 27B, served by llama.cpp; right after, Swift 1.5, a Qwen3.8-Flash-Next fine-tune served by Strata with a 131K context, wrote most of the agent code; and lately Qwen4-35B-A3B, served by radiance (`serve-radiance-qwen4`), is the model most used. They ran on an AMD Ryzen 9 9950X, 64 GB DDR5 RAM and an AMD Radeon RX 9070 XT. Frontier models touched only `engines/` and the `just` recipes that download and serve the models, where a hosted model helps with hardware, quantization and server choices.
+The initial commits were written by hand, no AI assistance, the old way: reading the OpenAI API docs, building a bare minimal agent, reading Pi code. Once the minimal agent worked, it started writing itself: clanker runs on a local model and edits its own repository. That is the bootstrap. The local models were all from the Qwen family: initially DaisyRose 27B, served by llama.cpp; right after, Swift 1.5, a Qwen3.8-Flash-Next fine-tune served by Strata with a 131K context, wrote most of the agent code; and lately Swift Qwen4-35B-A3B, a Qwen4-35B-A3B fine-tune served by radiance (`serve-radiance-swiftqwen4`), is the model most used. They ran on an AMD Ryzen 9 9950X, 64 GB DDR5 RAM and an AMD Radeon RX 9070 XT. Frontier models touched only `engines/` and the `just` recipes that download and serve the models, where a hosted model helps with hardware, quantization and server choices.
 
 ### Commands
 
