@@ -53,6 +53,19 @@ setup-radiance-mistral5nano: dirs
 serve-radiance-mistral5nano: setup-radiance-mistral5nano
   podman compose -f engines/radiance/compose.yaml run --rm --name clanker-radiance-mistral5nano mistral5-nano
 
+# Download Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS and its DFlash-2 drafter for Strata.
+setup-strata-glimmer: dirs
+  #!/usr/bin/env bash
+  set -euo pipefail
+  src={{hf}}/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/resolve/50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1
+  dst={{strata_models}}/glimmer
+  just fetch "$src/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf" "$dst/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf" 744d7b43e7b256047920671588dc3e6ad6fb23b99f5cc68e512cfc856c620762 mark
+  just fetch "$src/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf" "$dst/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf" c3e5501f312c505bd77debe4094e45a192aa7b06ec0d7e3a7a3ce0492b15d076 mark
+
+# Serve Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS on Strata (ROCm).
+serve-strata-glimmer: setup-strata-glimmer
+  podman compose -f engines/strata/compose.yaml run --rm --service-ports --name clanker-strata-glimmer glimmer
+
 # Download Swift 1.5 IQ3_XXS for Strata.
 setup-strata-swift: dirs
   #!/usr/bin/env bash

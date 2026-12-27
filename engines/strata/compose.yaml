@@ -1,15 +1,16 @@
 # Strata on the RX 9070 XT, under rootless podman (`podman compose`).
-# The serve-strata-swift recipe in ../../justfile drives it.
+# The serve-strata-swift and serve-strata-glimmer recipes in ../../justfile drive it.
 # The model files, the MTP drafter and the prepared packs live in CLANKER_STORAGE/strata; the
-# preset, the key, the logs and the conversation spill in CLANKER_STATE/strata. The setup-strata-swift
-# recipe downloads the model files and writes Strata's finish marker (<file>.done, "sha256 <hash>"),
-# so Strata only checks them. Their revisions and hashes come from Strata's terminal/setup.py
-# (HF_REVISIONS, SWIFT_FILES): check them again after a change of the image.
+# preset, the key, the logs and the conversation spill in CLANKER_STATE/strata. The setup recipes
+# download the model files and write Strata's finish marker (<file>.done, "sha256 <hash>"), so
+# Strata only checks them. Their revisions and hashes come from Strata's terminal/setup.py
+# (HF_REVISIONS, SWIFT_FILES) and terminal/strata_control/glimmer_family.py (GSQ_REVISION,
+# FILE_BYTES): check them again after a change of the image.
 name: clanker-strata
 
 x-strata: &strata
-  # 0.2.38-rocm-gfx120x: the Qwen engine 0.1.84.
-  image: ${STRATA_IMAGE:-ghcr.io/niko1221/strata@sha256:aa6267e4ff43762231221381336a7c3fb7f938be3700f2a38a42ab095b96dbf6}
+  # 0.2.44-rocm-gfx120x: the Qwen engine 0.1.94, the Glimmer engine 0.1.94.
+  image: ${STRATA_IMAGE:-ghcr.io/niko1221/strata@sha256:cac4d1f20af63aca2fe333fffe33a0aaf78a425554ff4e1dc91c14c717507014}
   # The server listens on every address inside the container, so the port is bound to loopback here.
   ports:
     - "127.0.0.1:${STRATA_PORT:-8100}:8080"
@@ -60,4 +61,19 @@ services:
       FAMILY: swift
       MODEL: IQ3_XXS
       KV: int8
+      DRAFTING: auto
+
+  # Muse Glimmer 1.5 30B (dense), ISTA-DASLab's GSQ-RCO IQ3_XXS (12.63 GB): the model card gives it
+  # 99.7% of the BF16 model's AIME25, GPQA-Diamond and LiveCodeBench v6 average. Strata's plan for a
+  # 16 GB card: every layer on the GPU, the BF16 token embedding in RAM, the DFlash-2 drafter, its
+  # own KV format.
+  glimmer:
+    <<: *strata
+    container_name: clanker-strata-glimmer
+    environment:
+      <<: *env
+      # The default preset, "docker", holds the Swift launch.
+      PRESET: glimmer
+      FAMILY: glimmer
+      MODEL: GSQ-RCO-IQ3_XXS
       DRAFTING: auto
