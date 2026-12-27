@@ -2,8 +2,7 @@
 
 Measured on 2026-11-24, 2026-11-25, 2026-11-29, 2026-12-03, 2026-12-04, 2026-12-06, 2026-12-12, 2026-12-15,
 2026-12-19, 2026-12-20, 2026-12-22 and 2026-12-27: RX 9070 XT 16 GB (gfx1201), Ryzen 9 9950X, 64 GB RAM, with the display on the RX 9070 XT. Each row names its engine version. The radiance
-rows with a recipe use the version that the compose file pins, 2.13.0. Strata is pinned at 0.2.44; the Swift 1.5 row
-was measured on 0.2.34 (Qwen engine 0.1.84), and 0.2.44 carries the Qwen engine 0.1.94, not measured with Swift 1.5.
+rows with a recipe use the version that the compose file pins, 2.13.0, and the Strata rows with a recipe 0.2.44.
 The llama.cpp recipe pins build 13728; its row was measured on build 13326. The raw results are in `~/.local/state/clanker-bench/*.jsonl`. No amdgpu reset or fault
 in the kernel log during any run. When a container stops, amdgpu logs some `Freeing queue vital
 buffer ..., queue evicted` lines: they come from the release of the GPU queues.
@@ -16,7 +15,8 @@ have the method and the details.
 
 | Engine | Model | Quant (size) | Prefill, long prompt | Decode, long prompt | Decode, short prompts | Context | Notes |
 |---|---|---|---|---|---|---|---|
-| Strata 0.2.34, ROCm | Swift 1.5 (Qwen3.8-Flash-Next fine-tune, MoE) | IQ3_XXS (76 GB) | 3,320 tok/s | 81 tok/s | 87 to 97 tok/s | 131K | `serve-strata-swift`; experts in RAM, 15 CPU workers; MTP drafter; 1 GiB of VRAM kept free |
+| Strata 0.2.44, ROCm | Swift 1.5 (Qwen3.8-Flash-Next fine-tune, MoE) | IQ3_XXS (76 GB) | 4,051 tok/s | 83 tok/s | 82 to 103 tok/s | 131K | `serve-strata-swift`; experts in RAM, 15 CPU workers; MTP drafter; 1 GiB of VRAM kept free |
+| Strata 0.2.34, ROCm | Swift 1.5 (Qwen3.8-Flash-Next fine-tune, MoE) | IQ3_XXS (76 GB) | 3,320 tok/s | 81 tok/s | 87 to 97 tok/s | 131K | the same recipe on 0.2.34; experts in RAM, 15 CPU workers; MTP drafter; 1 GiB of VRAM kept free |
 | Strata 0.2.44, ROCm | Muse Glimmer 1.5 30B, dense | GSQ-RCO IQ3_XXS (12.63 GB) | 1,065 tok/s | 42 tok/s | 65 to 108 tok/s | 131K | `serve-strata-glimmer`; DFlash-2 drafter (12 to 26% accepted); q4_1 KV; every layer on the GPU, 3.1 GiB of RAM |
 | radiance 2.13.0, ROCm | Swift Qwen4-35B-A3B (Qwen4-35B-A3B fine-tune, MoE) | IQ4R-V4 (39.85 GiB, 19.07 GiB of it the n-gram table) | 11,496 tok/s | 212 tok/s | 241 to 285 tok/s | 262K | `serve-radiance-swiftqwen4`; `reasoning-effort: xhigh`; DFlash2 drafter at its own depth (7), `draft-window: adaptive`, `prefix-cache-mib: 2048` (the model card's config); experts in VRAM and in a 9.54 GiB pinned host pool; n-gram table read from disk |
 | radiance 2.12.1, ROCm | Swift Qwen4-35B-A3B (Qwen4-35B-A3B fine-tune, MoE) | IQ4R-V4 (39.85 GiB, 19.07 GiB of it the n-gram table) | 11,726 tok/s | 230 tok/s | 246 to 291 tok/s | 262K | the same recipe on 2.12.1; `reasoning-effort: xhigh`; DFlash2 drafter at its own depth (7), `draft-window: adaptive`, `prefix-cache-mib: 2048` (the model card's config); experts in VRAM and in a 9.54 GiB pinned host pool; n-gram table read from disk |
@@ -425,6 +425,26 @@ of 3 tokens. Medians of 3 runs, 2026-12-06:
   more slowly (1,129 to 1,978 against 1,858 to 2,758 tok/s), which adds about 0.02 s to the first
   token. The answer checks (code, a sum, the secret word in a 203,737-token prompt) passed. Result:
   `20261206-193435-radiance-qwen4-iq4r-2.6.0-256k.jsonl`.
+
+### Swift 1.5 on Strata 0.2.44
+
+`serve-strata-swift`, the config unchanged. Strata 0.2.44 carries the Qwen engine 0.1.94 (0.2.34:
+0.1.84). Medians of 3 runs, 2026-12-27.
+
+| Version | Prefill, long prompt (TTFT) | Decode, long prompt (min-max) | Decode, short prompts | MTP acceptance |
+|---|---|---|---|---|
+| 0.2.34 | 3,320 tok/s | 81 tok/s | 87 to 97 tok/s | not recorded |
+| 0.2.44 | 4,051 tok/s (8.93 s) | 82.5 (81.7-85.9) tok/s | 82 to 103 tok/s | 59 to 79% |
+
+- Prefill +22%; decode equal on the long prompt, −6% to +6% on the short prompts.
+- Answer checks: the six of the radiance runs, the secret word at the start of a 95,082-token
+  prompt (the context is 131,072). All passed.
+- While requests run: 5.6 to 6.4 GiB of RAM available, 45.3 GiB resident in the engine (the
+  experts in RAM), no swap, 17 CPU cores busy (the expert workers), the GPU 99% busy at 253 W
+  median (342 W peak). No amdgpu reset or fault.
+- Start to `/health`: 103 s.
+- Results: `20261227-131753-strata-swift-0.2.44.jsonl` and
+  `20261227-131753-strata-swift-0.2.44-samples.csv`.
 
 ### radiance 2.13.0 and Muse Glimmer 1.5 on Strata 0.2.44
 
