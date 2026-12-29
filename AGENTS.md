@@ -17,7 +17,7 @@
 - No `unsafe` unless there is no safe alternative. If you use it, document the invariants that make it sound.
 - No `unwrap()` or `expect()` outside tests, build scripts, and `main`. Return `Result` and propagate with `?`.
 - Do not silence a compiler or clippy diagnostic to avoid the fix. If an `#[allow(...)]` is genuinely necessary, scope it to the smallest item.
-- Inline single-line helpers that have only one call site.
+- Inline single-call-site helpers by default; one level of indirection costs a jump and buys nothing. Keep one only when inlining would be worse: recursion, naming a multi-step sub-expression, isolating a fallible (`?`) or side-effecting step, or when the item must be `pub` for visibility reasons.
 - Keep comments sparse and short. Document public interfaces and subtle nuances only; no commentary that narrates changes or tracks history.
 - Read the crate source or `cargo doc` for external API types; do not guess.
 - All `use` statements at the top of the module. No `use` inside function bodies.
