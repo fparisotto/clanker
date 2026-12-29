@@ -28,29 +28,52 @@ pub const DEFAULT_PROVIDER_URL: &str = "http://localhost:8100";
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Overrides {
+    /// The provider URL, as raw text.
     pub provider_url: Option<String>,
+    /// The bearer token sent to the provider.
     pub api_key: Option<String>,
+    /// The read timeout of a call, in seconds.
     pub read_timeout: Option<u64>,
+    /// The model id the session uses.
     pub model: Option<String>,
+    /// Whether the UI shows the reasoning stream.
     pub show_reasoning: Option<bool>,
+    /// Whether the UI shows the per-call summary line.
     pub show_summary: Option<bool>,
+    /// The context window override; `None` takes the server's.
     pub context_window: Option<usize>,
+    /// Headroom kept for the response.
     pub reserve_tokens: Option<usize>,
+    /// The recent history kept verbatim when compacting.
     pub keep_recent_tokens: Option<usize>,
+    /// Whether automatic compaction is off.
     pub no_auto_compact: Option<bool>,
+    /// The tool policy of the session.
     pub profile: Option<ToolPolicy>,
+    /// Whether tool arguments are schema-strict.
     pub tool_strict: Option<bool>,
+    /// Whether bash runs without approval.
     pub yolo: Option<bool>,
+    /// The `--skills` paths.
     pub skills: Option<Vec<PathBuf>>,
+    /// Whether skill discovery is off.
     pub no_skills: Option<bool>,
+    /// The `mcp.json` path.
     pub mcp: Option<PathBuf>,
+    /// The SearXNG endpoint.
     pub searxng_url: Option<String>,
+    /// The Crawl4AI endpoint.
     pub crawl4ai_url: Option<String>,
+    /// The Crawl4AI bearer token.
     pub crawl4ai_token: Option<String>,
+    /// Whether web fetch may reach local addresses.
     pub allow_local_fetch: Option<bool>,
+    /// Whether the session log is off.
     pub no_session: Option<bool>,
+    /// The session file root.
     pub session_dir: Option<PathBuf>,
 
+    /// The sampling flags.
     #[serde(default)]
     pub request: RequestOptions,
 }
@@ -59,28 +82,51 @@ pub struct Overrides {
 /// over the built-in defaults. The single object the session boots from.
 #[derive(Debug, Clone)]
 pub struct Configuration {
+    /// The provider URL, parsed from raw text.
     pub provider_url: Url,
+    /// The bearer token sent to the provider.
     pub api_key: Option<String>,
+    /// The read timeout of a call, in seconds.
     pub read_timeout: u64,
+    /// The model id the session uses.
     pub model: Option<String>,
+    /// Whether the UI shows the reasoning stream.
     pub show_reasoning: bool,
+    /// Whether the UI shows the per-call summary line.
     pub show_summary: bool,
+    /// The context window override; `None` takes the server's.
     pub context_window: Option<usize>,
+    /// Headroom kept for the response.
     pub reserve_tokens: Option<usize>,
+    /// The recent history kept verbatim when compacting.
     pub keep_recent_tokens: Option<usize>,
+    /// Whether automatic compaction is off.
     pub no_auto_compact: bool,
+    /// The tool policy of the session.
     pub profile: ToolPolicy,
+    /// Whether tool arguments are schema-strict.
     pub tool_strict: bool,
+    /// Whether bash runs without approval.
     pub yolo: bool,
+    /// The `--skills` paths.
     pub skills: Vec<PathBuf>,
+    /// Whether skill discovery is off.
     pub no_skills: bool,
+    /// The `mcp.json` path.
     pub mcp_path: Option<PathBuf>,
+    /// The SearXNG endpoint.
     pub searxng_url: Option<String>,
+    /// The Crawl4AI endpoint.
     pub crawl4ai_url: Option<String>,
+    /// The Crawl4AI bearer token.
     pub crawl4ai_token: Option<String>,
+    /// Whether web fetch may reach local addresses.
     pub allow_local_fetch: bool,
+    /// Whether the session log is off.
     pub no_session: bool,
+    /// The session file root.
     pub session_dir: Option<PathBuf>,
+    /// The sampling flags.
     pub request: RequestOptions,
 }
 

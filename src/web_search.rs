@@ -51,15 +51,20 @@ const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// One search result, as the model and the script read it.
 #[derive(Debug, Clone)]
 pub struct SearchResult {
+    /// The title the engine reports.
     pub title: String,
+    /// The page the result links to.
     pub url: String,
+    /// The engine's text excerpt of the page.
     pub snippet: String,
 }
 
 /// One search: the engine-provided answers, when any, and the ranked results.
 #[derive(Debug, Clone)]
 pub struct SearchOutput {
+    /// The engine-provided direct answers, when any.
     pub answers: Vec<String>,
+    /// The ranked results.
     pub results: Vec<SearchResult>,
 }
 

@@ -33,30 +33,40 @@ pub type ChatResponseStream = Pin<Box<dyn Stream<Item = anyhow::Result<ChatRespo
 /// A `/v1/chat/completions` request body.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatRequest {
+    /// The model id the completion runs on.
     pub model: String,
 
+    /// The chat history, oldest first.
     pub messages: Vec<ChatMessage>,
 
+    /// The tools advertised to the model; empty when the policy admits none.
     pub tools: Vec<ChatCompletionTool>,
 
+    /// The sampling flags, flattened into the body.
     #[serde(flatten)]
     pub options: RequestOptions,
 
+    /// The output shape the server must produce.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_format: Option<ResponseFormat>,
 
+    /// Whether the server replies as SSE chunks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
 
+    /// Streaming extras: the usage request of the last chunk.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_options: Option<StreamOptions>,
 
+    /// Whether the server may return several tool calls per message.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parallel_tool_calls: Option<bool>,
 
+    /// llama.cpp extension: reuse the prompt's KV cache across calls.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_prompt: Option<bool>,
 
+    /// llama.cpp extension: report per-token timings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timings_per_token: Option<bool>,
 }
@@ -105,6 +115,7 @@ pub struct RequestOptions {
 /// the whole call in the last chunk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamOptions {
+    /// Ask the server for the call's usage in the last chunk.
     pub include_usage: bool,
 }
 
@@ -135,14 +146,18 @@ pub enum ResponseFormat {
 /// The `json_schema` payload of a `ResponseFormat::JsonSchema`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonSchemaFormat {
+    /// The name the schema gives the output.
     pub name: String,
 
+    /// The description shown beside the schema.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 
+    /// The JSON Schema the output must satisfy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<Value>,
 
+    /// Whether the server must build a grammar from the schema.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strict: Option<bool>,
 }
@@ -165,31 +180,41 @@ pub enum ChatCompletionTool {
 /// the JSON Schema of its arguments, and the `strict` flag.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FunctionTool {
+    /// The tool name the model calls.
     pub name: String,
 
+    /// The description the model reads to decide how to call it.
     pub description: String,
 
+    /// The JSON Schema of the arguments.
     pub parameters: Option<Value>,
 
+    /// Whether the server builds a grammar from `parameters`.
     pub strict: Option<bool>,
 }
 
 /// A message of the chat history.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
+    /// The wire role of the message.
     pub role: ChatRole,
 
+    /// The message text; empty for a pure tool-call message.
     pub content: String,
 
+    /// The id of the call this message answers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
 
+    /// The tool calls an assistant message makes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
 
+    /// The reasoning block, when the engine streams one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
 
+    /// Unmodeled wire fields, kept so an engine extension does not fail parsing.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -208,10 +233,13 @@ pub enum ChatRole {
 /// The `/v1/models` response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelsResponse {
+    /// The `object` discriminator; `list`.
     pub object: Option<Object>,
 
+    /// The models the provider serves.
     pub data: Vec<Model>,
 
+    /// Unmodeled wire fields, kept so an engine extension does not fail parsing.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -219,20 +247,27 @@ pub struct ModelsResponse {
 /// One model of `/v1/models`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Model {
+    /// The model id requests name.
     pub id: String,
 
+    /// The `object` discriminator; `model`.
     pub object: Option<Object>,
 
+    /// The creation timestamp, in seconds since the epoch.
     pub created: u64,
 
+    /// The owner the provider reports, when it reports one.
     pub owned_by: Option<String>,
 
+    /// The `meta` block the engine attaches to the entry.
     #[serde(default)]
     pub meta: BTreeMap<String, Value>,
 
+    /// The capabilities block, when the engine advertises one.
     #[serde(default)]
     pub capabilities: Option<ModelCapabilities>,
 
+    /// Unmodeled wire fields, kept so an engine extension does not fail parsing.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -241,9 +276,11 @@ pub struct Model {
 /// engine that advertises a level clanker does not know still parses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelCapabilities {
+    /// The reasoning-effort levels the engine supports, as raw wire text.
     #[serde(default, deserialize_with = "effort_list")]
     pub reasoning_efforts: Option<Vec<String>>,
 
+    /// Unmodeled wire fields, kept so an engine extension does not fail parsing.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -265,22 +302,31 @@ pub enum Object {
 /// The llama.cpp `/props` response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PropsResponse {
+    /// The server's default generation settings.
     pub default_generation_settings: GenerationSettings,
 
+    /// The number of KV slots the server runs.
     pub total_slots: u32,
 
+    /// The path of the loaded model on the server.
     pub model_path: String,
 
+    /// The chat template the server applies.
     pub chat_template: String,
 
+    /// The template's capabilities, as raw wire text.
     pub chat_template_caps: BTreeMap<String, Value>,
 
+    /// The modalities the model supports, as raw wire text.
     pub modalities: BTreeMap<String, Value>,
 
+    /// The server's build information.
     pub build_info: String,
 
+    /// Whether the server is asleep.
     pub is_sleeping: bool,
 
+    /// Unmodeled wire fields, kept so an engine extension does not fail parsing.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -289,10 +335,13 @@ pub struct PropsResponse {
 /// own parameters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenerationSettings {
+    /// The context window in tokens.
     pub n_ctx: u32,
 
+    /// The server's own generation parameters, as raw wire text.
     pub params: BTreeMap<String, Value>,
 
+    /// Unmodeled wire fields, kept so an engine extension does not fail parsing.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -300,22 +349,30 @@ pub struct GenerationSettings {
 /// A chat completion response, or one chunk of a streamed response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatResponse {
+    /// The completion id, when the server reports one.
     pub id: Option<String>,
 
+    /// The completion choices; one per `n`.
     #[serde(default)]
     pub choices: Vec<ChoiceEntry>,
 
+    /// The creation timestamp, when reported.
     #[serde(default, with = "chrono::serde::ts_seconds_option")]
     pub created: Option<DateTime<Utc>>,
 
+    /// The model that answered.
     pub model: Option<String>,
 
+    /// The `object` discriminator.
     pub object: Option<Object>,
 
+    /// The token usage of the call, when reported.
     pub usage: Option<Usage>,
 
+    /// The server-reported timings (llama.cpp extension), when reported.
     pub timings: Option<Timings>,
 
+    /// Unmodeled wire fields, kept so an engine extension does not fail parsing.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -323,22 +380,31 @@ pub struct ChatResponse {
 /// Server-reported per-call timings (llama.cpp extension).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Timings {
+    /// The prompt tokens served from the KV cache.
     pub cache_n: u32,
 
+    /// Milliseconds spent generating.
     pub predicted_ms: f32,
 
+    /// The tokens generated.
     pub predicted_n: u32,
 
+    /// Generation rate, tokens per second.
     pub predicted_per_second: Option<f32>,
 
+    /// Milliseconds per generated token.
     pub predicted_per_token_ms: Option<f32>,
 
+    /// Milliseconds spent on the prompt.
     pub prompt_ms: f32,
 
+    /// The prompt tokens processed.
     pub prompt_n: u32,
 
+    /// Prompt rate, tokens per second.
     pub prompt_per_second: Option<f32>,
 
+    /// Milliseconds per prompt token.
     pub prompt_per_token_ms: Option<f32>,
 
     /// Speculative decoding: draft tokens proposed by the model.
@@ -349,6 +415,7 @@ pub struct Timings {
     #[serde(default)]
     pub draft_n_accepted: Option<u32>,
 
+    /// Unmodeled wire fields, kept so an engine extension does not fail parsing.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -356,12 +423,16 @@ pub struct Timings {
 /// Server-reported token usage of one call.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Usage {
+    /// The tokens generated.
     pub completion_tokens: u64,
 
+    /// The prompt tokens processed.
     pub prompt_tokens: u64,
 
+    /// The sum of the two.
     pub total_tokens: u64,
 
+    /// The prompt breakdown, e.g. cache hits, as raw wire text.
     #[serde(default)]
     pub prompt_tokens_details: BTreeMap<String, Value>,
 
@@ -370,6 +441,7 @@ pub struct Usage {
     #[serde(default)]
     pub completion_tokens_details: BTreeMap<String, Value>,
 
+    /// Unmodeled wire fields, kept so an engine extension does not fail parsing.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -377,14 +449,19 @@ pub struct Usage {
 /// One entry of `choices`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChoiceEntry {
+    /// Why the choice stopped: `stop`, `length`, `tool_calls`.
     pub finish_reason: Option<String>,
 
+    /// The position of the choice.
     pub index: u32,
 
+    /// The whole message of a non-streamed choice.
     pub message: Option<ChatCompletionMessage>,
 
+    /// The incremental message of a streamed chunk.
     pub delta: Option<ChatCompletionMessage>,
 
+    /// Unmodeled wire fields, kept so an engine extension does not fail parsing.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -392,17 +469,23 @@ pub struct ChoiceEntry {
 /// The message of a non-streamed completion.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatCompletionMessage {
+    /// The message text.
     pub content: Option<String>,
 
+    /// The reasoning block, when the engine produces one.
     pub reasoning_content: Option<String>,
 
+    /// The refusal text, when the model refuses.
     pub refusal: Option<String>,
 
+    /// The wire role.
     pub role: Option<ChatRole>,
 
+    /// The tool calls of the message.
     #[serde(default)]
     pub tool_calls: Vec<ToolCall>,
 
+    /// Unmodeled wire fields, kept so an engine extension does not fail parsing.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -410,17 +493,22 @@ pub struct ChatCompletionMessage {
 /// One tool call of a message or a streamed delta.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall {
+    /// The call id the tool result answers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
 
+    /// The fragment index of a streamed tool call.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<u32>,
 
+    /// The `type` discriminator; `function`.
     #[serde(rename = "type")]
     pub tool_type: Option<ToolType>,
 
+    /// The called function and its arguments.
     pub function: FunctionCall,
 
+    /// Unmodeled wire fields, kept so an engine extension does not fail parsing.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -435,10 +523,13 @@ pub enum ToolType {
 /// The called function: its name and its arguments as a JSON string.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FunctionCall {
+    /// The function name; a streamed fragment may omit it.
     pub name: Option<String>,
 
+    /// The arguments as a JSON string, streamed in fragments.
     pub arguments: Option<String>,
 
+    /// Unmodeled wire fields, kept so an engine extension does not fail parsing.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }

@@ -157,12 +157,15 @@ pub enum Output {
 /// One finished model call, with the numbers the server reported.
 #[derive(Debug, Clone, Serialize)]
 pub struct LastCall {
+    /// Which call site produced it: the agent loop or the summarizer.
     pub reason: TokenReason,
+    /// The usage the server reported for this call.
     pub usage: Usage,
 
     /// `None` for calls that do not stream: the summarizer uses `chat_sync`.
     pub timings: Option<Timings>,
 
+    /// The terminal reason the server reported, `None` when it reported none.
     pub finish_reason: Option<String>,
 }
 
@@ -177,10 +180,15 @@ pub enum TokenReason {
 /// Sum of the server-reported usage of every call of one reason.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct TokenRow {
+    /// How many calls are summed into this row.
     pub calls: u32,
+    /// Prompt tokens of every summed call.
     pub prompt_tokens: u64,
+    /// Completion tokens of every summed call.
     pub completion_tokens: u64,
+    /// Total tokens of every summed call.
     pub total_tokens: u64,
+    /// Prompt tokens the engine served from its cache, summed across the row.
     pub cached_tokens: u64,
     /// `None` when any call in this row came from an engine that does not
     /// report the split. Never an estimate.
@@ -197,9 +205,13 @@ pub struct TokenLedger {
 /// What one compaction did, for the UI line.
 #[derive(Debug, Clone)]
 pub struct CompactionReport {
+    /// Context tokens before the compaction.
     pub tokens_before: usize,
+    /// Context tokens after it.
     pub tokens_after: usize,
+    /// How many history messages the summary replaced.
     pub summarized_messages: usize,
+    /// The usage of the summarizing call, `None` when the engine reported none.
     pub usage: Option<Usage>,
 }
 
@@ -245,6 +257,7 @@ pub struct AgentState {
     codemode_store: CodemodeStore,
     #[serde(skip)]
     prompt_context: Option<PromptContext>,
+    /// The settings the compaction check reads every turn.
     pub compaction: CompactionSettings,
 
     /// The taint value the session log last wrote: `sync_taint` writes only
@@ -273,7 +286,9 @@ pub struct AgentState {
 /// The two values `boot` derives from the working directory: where the
 /// session runs and the system prompt built for it.
 pub struct Startup {
+    /// The directory the session's tools run in.
     pub root_dir: PathBuf,
+    /// The system prompt built for this session.
     pub system_prompt: String,
 }
 
@@ -973,6 +988,53 @@ pub async fn build_system_prompt(
     ))
 }
 
+/// Summarize the oldest messages into a single summary message. `focus`
+/// steers the summary. Returns `None` when there is nothing to compact.
+pub async fn compact(
+    state: &Mutex<AgentState>,
+    client: &LlamaCppClient,
+    focus: Option<&str>,
+) -> anyhow::Result<Option<CompactionReport>> {
+    let Some(plan) = state.lock().await.plan_compaction() else {
+        return Ok(None);
+    };
+    let summary = compaction::summarize(
+        client,
+        &plan.model_id,
+        &plan.options,
+        &plan.messages,
+        plan.previous_summary.as_deref(),
+        focus,
+    )
+    .await
+    .context("Context compaction failed")?;
+    state.lock().await.apply_compaction(plan, summary).map(Some)
+}
+
+/// Run turns until the model stops calling tools: stream the response,
+/// dispatch its tool calls, feed the results back, and compact the history
+/// when the context is full. Events go to `event_sender` for the UI. Every exit
+/// reconciles tool calls left unanswered by an error or a closed event channel.
+pub async fn execute(
+    state: Arc<Mutex<AgentState>>,
+    client: &LlamaCppClient,
+    event_sender: Sender<Output>,
+    gate: ApprovalGate,
+    store: &CodemodeStore,
+    web: &WebConfig,
+) -> anyhow::Result<()> {
+    let result = execute_inner(state.clone(), client, event_sender, gate, store, web).await;
+    let message = match &result {
+        Err(err) if err.to_string() == APPROVAL_UNAVAILABLE => APPROVAL_UNAVAILABLE,
+        _ => TOOL_CALL_ABORTED,
+    };
+    let filled = state.lock().await.fill_unanswered_tool_calls(message);
+    if filled > 0 {
+        debug!("agent task ended, {filled} tool calls answered as incomplete");
+    }
+    result
+}
+
 async fn read_prompt_context(context_files: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, String)>> {
     let mut context = Vec::with_capacity(context_files.len());
     for path in context_files {
@@ -1060,53 +1122,6 @@ fn build_system_prompt_from_context(
     parts.join("\n\n")
 }
 
-/// Summarize the oldest messages into a single summary message. `focus`
-/// steers the summary. Returns `None` when there is nothing to compact.
-pub async fn compact(
-    state: &Mutex<AgentState>,
-    client: &LlamaCppClient,
-    focus: Option<&str>,
-) -> anyhow::Result<Option<CompactionReport>> {
-    let Some(plan) = state.lock().await.plan_compaction() else {
-        return Ok(None);
-    };
-    let summary = compaction::summarize(
-        client,
-        &plan.model_id,
-        &plan.options,
-        &plan.messages,
-        plan.previous_summary.as_deref(),
-        focus,
-    )
-    .await
-    .context("Context compaction failed")?;
-    state.lock().await.apply_compaction(plan, summary).map(Some)
-}
-
-/// Run turns until the model stops calling tools: stream the response,
-/// dispatch its tool calls, feed the results back, and compact the history
-/// when the context is full. Events go to `event_sender` for the UI. Every exit
-/// reconciles tool calls left unanswered by an error or a closed event channel.
-pub async fn execute(
-    state: Arc<Mutex<AgentState>>,
-    client: &LlamaCppClient,
-    event_sender: Sender<Output>,
-    gate: ApprovalGate,
-    store: &CodemodeStore,
-    web: &WebConfig,
-) -> anyhow::Result<()> {
-    let result = execute_inner(state.clone(), client, event_sender, gate, store, web).await;
-    let message = match &result {
-        Err(err) if err.to_string() == APPROVAL_UNAVAILABLE => APPROVAL_UNAVAILABLE,
-        _ => TOOL_CALL_ABORTED,
-    };
-    let filled = state.lock().await.fill_unanswered_tool_calls(message);
-    if filled > 0 {
-        debug!("agent task ended, {filled} tool calls answered as incomplete");
-    }
-    result
-}
-
 async fn execute_inner(
     state: Arc<Mutex<AgentState>>,
     client: &LlamaCppClient,
@@ -1191,7 +1206,12 @@ async fn execute_inner(
                             context_window: ctx_window,
                         })
                         .await?;
-                    match compact(&state, client, Some(overflow_recovery_focus())).await? {
+                    match compact(
+                        &state,
+                        client,
+                        Some("The previous request exceeded the model's context window. Preserve the current task, exact file paths and error messages."),
+                    )
+                    .await? {
                         Some(report) => {
                             event_sender.send(Output::Compaction(report)).await?;
                         }
@@ -1379,12 +1399,6 @@ fn skills_block(skills: &[Skill]) -> Option<String> {
 fn is_context_overflow(err: &anyhow::Error) -> bool {
     let text = format!("{err:#}").to_lowercase();
     OVERFLOW_MARKERS.iter().any(|marker| text.contains(marker))
-}
-
-/// The `focus` of the compaction a context overflow triggers.
-fn overflow_recovery_focus() -> &'static str {
-    "The previous request exceeded the model's context window. Preserve the current task, exact \
-     file paths and error messages."
 }
 
 async fn inner_execute(

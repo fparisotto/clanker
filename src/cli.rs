@@ -189,6 +189,7 @@ pub struct CliOptions {
     #[arg(long, value_name = "PATH", env = "CLANKER_SESSION_DIR")]
     pub session_dir: Option<PathBuf>,
 
+    /// The sampling flags, flattened into the command.
     #[command(flatten)]
     pub request: RequestOptions,
 }

@@ -82,6 +82,10 @@ const BLOCKED_V6_PREFIXES: &[(Ipv6Addr, u32)] = &[
     (Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10), // deprecated site-local
 ];
 
+/// The most redirect hops one guarded request follows; each hop re-enters
+/// the guard.
+pub const MAX_REDIRECTS: usize = 5;
+
 /// Step 1: http and https only.
 pub fn check_scheme(url: &Url) -> Result<(), String> {
     match url.scheme() {
@@ -158,10 +162,6 @@ pub async fn validate(url: &Url, allow_local: bool) -> Result<Vec<SocketAddr>, S
         .ok_or_else(|| format!("Refusing to fetch '{url}': no default port for its scheme"))?;
     resolve(host, port, allow_local).await
 }
-
-/// The most redirect hops one guarded request follows; each hop re-enters
-/// the guard.
-pub const MAX_REDIRECTS: usize = 5;
 
 /// The one guarded GET: every hop resolves and range-checks its URL, the
 /// connection pins to the validated addresses, and redirects are followed

@@ -46,24 +46,32 @@ pub enum SkillScope {
 /// One loaded skill.
 #[derive(Debug, Clone, Serialize)]
 pub struct Skill {
+    /// The skill name from its frontmatter.
     pub name: String,
 
+    /// The description the model reads to decide when to use it.
     pub description: String,
 
+    /// The `SKILL.md` file the skill was loaded from.
     pub file_path: PathBuf,
 
+    /// The skill's directory: the parent of `file_path`.
     pub base_dir: PathBuf,
 
+    /// Where the skill was discovered.
     pub scope: SkillScope,
 
+    /// Whether model invocation is disabled.
     pub disable_model_invocation: bool,
 }
 
 /// Why a scanned path produced no skill, or a warning about one that did.
 #[derive(Debug, Clone, Serialize)]
 pub struct SkillDiagnostic {
+    /// The scanned path the diagnostic is about.
     pub path: PathBuf,
 
+    /// What the scan found, flattened into the same object.
     #[serde(flatten)]
     pub kind: DiagnosticKind,
 }
@@ -106,10 +114,13 @@ pub enum DiagnosticKind {
 /// The loaded skills of a session and everything the scan reported.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SkillRegistry {
+    /// The skills that loaded.
     pub skills: Vec<Skill>,
 
+    /// What the scan reported: refusals and warnings.
     pub diagnostics: Vec<SkillDiagnostic>,
 
+    /// How many roots the scan walked.
     pub roots_scanned: usize,
 }
 

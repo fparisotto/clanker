@@ -80,9 +80,13 @@ Use this EXACT format:
 /// When to compact and how much of the recent history to keep.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CompactionSettings {
+    /// Whether the session compacts on its own when the context fills.
     pub auto: bool,
+    /// The token budget the history is measured against.
     pub context_window: usize,
+    /// Headroom kept for the response: compaction fires this far below the window.
     pub reserve_tokens: usize,
+    /// The recent history kept verbatim when compacting.
     pub keep_recent_tokens: usize,
 }
 
@@ -90,14 +94,18 @@ pub struct CompactionSettings {
 /// summary always lists them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileOps {
+    /// Every path a `read_file` call touched.
     pub read: BTreeSet<String>,
+    /// Every path a `write_file` or `edit_file` call touched.
     pub modified: BTreeSet<String>,
 }
 
 /// A generated summary and the usage of the call that produced it.
 #[derive(Debug)]
 pub struct Summary {
+    /// The summarized history, as text.
     pub text: String,
+    /// The usage of the call that produced it, `None` when the engine reported none.
     pub usage: Option<Usage>,
 }
 

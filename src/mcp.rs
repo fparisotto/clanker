@@ -108,6 +108,7 @@ pub enum Transport {
 /// One `mcp.json` file: the cross-agent `mcpServers` map.
 #[derive(Debug, Deserialize)]
 pub struct McpConfig {
+    /// The servers the file names, keyed by their `mcp.json` name.
     #[serde(default, rename = "mcpServers")]
     pub servers: BTreeMap<String, McpServerEntry>,
 }
@@ -149,19 +150,28 @@ pub struct McpServerEntry {
 /// One tool a server advertises, before clanker names it.
 #[derive(Clone)]
 pub struct RemoteTool {
+    /// The name the server gives the tool, before clanker namespaces it.
     pub name: String,
+    /// The description the server advertises.
     pub description: String,
+    /// The JSON Schema of the arguments.
     pub schema: Value,
+    /// The structured output shape, when the server declares one.
     pub output_schema: Option<Value>,
+    /// `annotations.readOnlyHint == true`.
     pub read_only: bool,
+    /// `annotations.destructiveHint == true`.
     pub destructive: bool,
 }
 
 /// One `tools/call` reply, before the dispatch maps it.
 #[derive(Clone)]
 pub struct CallToolResult {
+    /// Whether the server flagged the reply as an error.
     pub is_error: bool,
+    /// The text content blocks of the reply, joined.
     pub text: String,
+    /// The `structuredContent` of the reply, when present.
     pub structured: Option<Value>,
 }
 
@@ -1331,12 +1341,12 @@ fn map_call_result(result: &Value) -> CallToolResult {
                         .get("mimeType")
                         .and_then(Value::as_str)
                         .unwrap_or("image");
-                    let bytes = base64_len(
-                        block
-                            .get("data")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default(),
-                    );
+                    let data = block
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let padding = data.ends_with("==") as usize + data.ends_with('=') as usize;
+                    let bytes = (data.len() / 4) * 3 - padding.min(data.len() / 4);
                     text.push_str(&format!("\n[image: {mime}, {bytes} bytes]\n"));
                 }
                 Some("resource_link") => {
@@ -1359,12 +1369,6 @@ fn map_call_result(result: &Value) -> CallToolResult {
         text,
         structured,
     }
-}
-
-/// The decoded length of a base64 payload, for the image placeholder.
-fn base64_len(data: &str) -> usize {
-    let padding = data.ends_with("==") as usize + data.ends_with('=') as usize;
-    (data.len() / 4) * 3 - padding.min(data.len() / 4)
 }
 
 fn parse_json_object_or_array(text: &str) -> Option<Value> {
