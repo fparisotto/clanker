@@ -79,6 +79,7 @@ async fn booted(root: &Path) -> anyhow::Result<Arc<Mutex<AgentState>>> {
         &configuration,
         CompactionSettings::for_context_window(65_536),
         ApprovalMode::Yolo,
+        true,
         Some(opened),
     )
     .await

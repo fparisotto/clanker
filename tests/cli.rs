@@ -45,3 +45,21 @@ fn test_bool_flags_are_presence_aware() {
     assert_eq!(cli.options.allow_local_fetch, None);
     assert_eq!(cli.options.yolo, None);
 }
+
+#[test]
+fn test_trust_flags() {
+    // A bare flag before a subcommand does not swallow the subcommand.
+    let cli = Cli::try_parse_from(["clanker", "--trust", "chat"]).expect("parse");
+    assert!(cli.options.trust);
+    assert!(!cli.options.no_trust);
+    assert!(matches!(cli.command, Some(Command::Chat)));
+    let cli = Cli::try_parse_from(["clanker", "--no-trust", "chat"]).expect("parse");
+    assert!(!cli.options.trust);
+    assert!(cli.options.no_trust);
+    // The two contradict each other.
+    assert!(Cli::try_parse_from(["clanker", "--trust", "--no-trust", "chat"]).is_err());
+    // Neither given: no override, the saved decision or the question decides.
+    let cli = Cli::try_parse_from(["clanker", "chat"]).expect("parse");
+    assert!(!cli.options.trust);
+    assert!(!cli.options.no_trust);
+}

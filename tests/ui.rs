@@ -432,9 +432,8 @@ async fn test_render_gates_only_the_token_report() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The startup and skill-injection lines: the summary of a scan, the warning
-/// that project skills come from directories the user did not write, and the
-/// line naming an expanded `/skill:name`.
+/// The startup and skill-injection lines: the summary of a scan and the line
+/// naming an expanded `/skill:name`.
 #[test]
 fn test_skills_startup_lines() {
     let ui = plain();
@@ -442,19 +441,34 @@ fn test_skills_startup_lines() {
         ui.skills_summary(3, 1),
         "\u{25c6} skills: 3 loaded \u{b7} 1 warnings"
     );
-    // The plural is the point: a single untrusted skill still has to read as a
-    // thing to review.
-    assert_eq!(
-        ui.skills_untrusted(1),
-        "\u{25c6} 1 project skill from untrusted directories; review with /skills"
-    );
-    assert_eq!(
-        ui.skills_untrusted(2),
-        "\u{25c6} 2 project skills from untrusted directories; review with /skills"
-    );
     assert_eq!(
         ui.skill_invocation("pdf", 4_812),
         "\u{25c6} skill pdf \u{b7} 4812 chars of instructions"
+    );
+}
+
+/// The startup trust question: the directory and what it holds above the keys,
+/// and a hostile directory name cannot carry escape sequences into it.
+#[test]
+fn test_trust_question() {
+    let ui = plain();
+    assert_eq!(
+        ui.trust_question("/repo", ".mcp.json"),
+        concat!(
+            "◆ trust this project? /repo\n\n",
+            "  it holds .mcp.json: trusting loads them, and they can run code and steer the model.\n\n",
+            "  trust [t]           load them and save the decision\n\n",
+            "  trust parent [p]    load them and save the decision at the parent directory\n\n",
+            "  trust session [s]   load them and save nothing\n\n",
+            "  no [n]              skip them and save the decision\n\n",
+            "  no session [x]      skip them and save nothing",
+        )
+    );
+    let colored = Ui::new(false, false, ToolPolicy::Full).with_ansi(true);
+    let question = colored.trust_question("/repo\u{1b}[31m", ".mcp.json");
+    assert!(
+        question.contains("\\x1b"),
+        "the escape renders visibly: {question}"
     );
 }
 

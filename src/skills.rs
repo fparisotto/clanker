@@ -158,20 +158,24 @@ impl SkillRegistry {
 /// the order is the precedence. `--skills` paths come first, then the project
 /// directories under `cwd`, then the user directories under `home`.
 /// `no_skills` drops the project and user directories, the `--skills` paths
-/// stay.
+/// stay. `project_trusted` false drops the project directories too: their
+/// skills are untrusted until the user approves the project.
 pub fn skill_roots(
     cli_paths: &[PathBuf],
     no_skills: bool,
     cwd: &Path,
     home: Option<&Path>,
+    project_trusted: bool,
 ) -> Vec<(PathBuf, SkillScope)> {
     let mut roots = Vec::new();
     for path in cli_paths {
         roots.push((path.clone(), SkillScope::Cli));
     }
     if !no_skills {
-        for dir in [".clanker/skills", ".agents/skills"] {
-            roots.push((cwd.join(dir), SkillScope::Project));
+        if project_trusted {
+            for dir in [".clanker/skills", ".agents/skills"] {
+                roots.push((cwd.join(dir), SkillScope::Project));
+            }
         }
         if let Some(home) = home {
             for dir in [".clanker/skills", ".agents/skills"] {

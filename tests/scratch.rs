@@ -209,6 +209,7 @@ async fn boot(
         &configuration(profile, session_dir),
         CompactionSettings::for_context_window(65_536),
         ApprovalMode::Yolo,
+        true,
         opened,
     )
     .await

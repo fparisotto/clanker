@@ -230,7 +230,7 @@ fn test_root_precedence() {
         &skill_md("agent-skill", "Shared directory."),
     );
 
-    let roots = skill_roots(&[cli.join("dup")], false, &cwd, Some(&home));
+    let roots = skill_roots(&[cli.join("dup")], false, &cwd, Some(&home), true);
     let scopes: Vec<SkillScope> = roots.iter().map(|(_, scope)| *scope).collect();
     assert_eq!(
         scopes,
@@ -265,7 +265,7 @@ fn test_no_skills_keeps_cli_roots() {
         &skill_md("u", "d"),
     );
 
-    let roots = skill_roots(&[cli], true, &cwd, Some(&home));
+    let roots = skill_roots(&[cli], true, &cwd, Some(&home), true);
     assert_eq!(roots.len(), 1);
     assert_eq!(roots[0].1, SkillScope::Cli);
     let registry = load_roots(roots);
@@ -281,9 +281,23 @@ fn test_no_skills_keeps_cli_roots() {
 #[test]
 fn test_no_home_skips_user_roots() {
     let tempdir = tempfile::tempdir().expect("tempdir");
-    let roots = skill_roots(&[], false, tempdir.path(), None);
+    let roots = skill_roots(&[], false, tempdir.path(), None, true);
     assert!(roots.iter().all(|(_, scope)| *scope != SkillScope::User));
     assert_eq!(roots.len(), 2, "the project roots stay");
+}
+
+/// An untrusted project keeps its skill directories out; the `--skills` and
+/// user roots stay.
+#[test]
+fn test_untrusted_project_drops_project_roots() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let home = tempdir.path().join("home");
+    let roots = skill_roots(&[], false, tempdir.path(), Some(&home), false);
+    assert!(
+        roots.iter().all(|(_, scope)| *scope != SkillScope::Project),
+        "{roots:?}"
+    );
+    assert_eq!(roots.len(), 2, "the user roots stay");
 }
 
 /// A root reached twice through a symlink is scanned once: not a collision.

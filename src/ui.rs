@@ -347,17 +347,6 @@ impl Ui {
         )
     }
 
-    /// The line that tells the user project-scoped skills come from
-    /// directories they did not write: visibility is the only mitigation for
-    /// untrusted skill instructions.
-    pub fn skills_untrusted(&self, count: usize) -> String {
-        let skills = if count == 1 { "skill" } else { "skills" };
-        self.paint(
-            DIM,
-            &format!("◆ {count} project {skills} from untrusted directories; review with /skills"),
-        )
-    }
-
     /// One line for an expanded `/skill:name args`: the transcript keeps the
     /// full instructions in the history, this names what was injected.
     pub fn skill_invocation(&self, name: &str, args_len: usize) -> String {
@@ -415,6 +404,37 @@ impl Ui {
             Decision::Block => (RED, "  └ blocked"),
         };
         self.paint(style, text)
+    }
+
+    /// The startup trust question: the directory, what it holds and what
+    /// trusting allows, and the keys that answer. Shaped like an approval
+    /// question: the request in yellow, the keys in dim.
+    pub fn trust_question(&self, cwd: &str, resources: &str) -> String {
+        let mut question = self.paint(
+            YELLOW,
+            &format!("◆ trust this project? {}", escape_terminal(cwd)),
+        );
+        question.push_str(&format!(
+            "\n\n{}",
+            self.paint(
+                YELLOW,
+                &format!(
+                    "  it holds {resources}: trusting loads them, and they can run code and steer the model."
+                ),
+            )
+        ));
+        question.push_str(&format!(
+            "\n\n{}",
+            self.paint(
+                DIM,
+                "  trust [t]           load them and save the decision\n\
+                 \n  trust parent [p]    load them and save the decision at the parent directory\n\
+                 \n  trust session [s]   load them and save nothing\n\
+                 \n  no [n]              skip them and save the decision\n\
+                 \n  no session [x]      skip them and save nothing"
+            )
+        ));
+        question
     }
 
     /// The line that closes a turn the user cut off with Ctrl-C.

@@ -13,12 +13,17 @@ use anyhow::Context;
 use chrono::Local;
 use clanker::agent::{self, AgentState, Slash, parse_slash_command};
 use clanker::cli::{CliOptions, SessionOptions};
-use clanker::config::{Configuration, Overrides, WebConfig, compaction_settings, load};
+use clanker::config::{
+    Configuration, Overrides, WebConfig, compaction_settings, config_path, load,
+};
 use clanker::editor::LineEditor;
 use clanker::llamacpp_client::{ChatMessage, LlamaCppClient, Model, pick_model};
 use clanker::session::{self, Request};
-use clanker::skills::{SkillScope, expand_skill_command};
+use clanker::skills::expand_skill_command;
 use clanker::tools::{ApprovalMode, ToolPolicy, bash_line, bash_program};
+use clanker::trust::{
+    TrustDecision, TrustStore, decide, has_trust_requiring_resources, trust_requiring_paths,
+};
 use clanker::turn::{Turn, run_turn};
 use clanker::ui::{self, Terminal, Ui, clip, replay};
 use clap::{Parser, Subcommand};
@@ -76,6 +81,14 @@ struct Session {
     ui: Ui,
 }
 
+/// The trust state a run boots with: the working directory, the decision
+/// store, and the one-shot CLI override.
+struct TrustSetup {
+    cwd: PathBuf,
+    store: TrustStore,
+    flag: Option<bool>,
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::registry()
@@ -97,6 +110,15 @@ async fn main() -> anyhow::Result<()> {
     if let Some(api_key) = &configuration.api_key {
         client = client.with_api_key(api_key)?;
     }
+    let trust = TrustSetup {
+        cwd: tokio::fs::canonicalize(Path::new(".")).await?,
+        store: TrustStore::new(config_path(args.config.as_deref()).as_deref()),
+        flag: args
+            .options
+            .trust
+            .then_some(true)
+            .or(args.options.no_trust.then_some(false)),
+    };
     match args.command {
         Commands::Models => models(client).await?,
         Commands::Props => props(client).await?,
@@ -113,15 +135,113 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
             let model = load_model(&client, configuration.model.clone()).await?;
-            prompt(client, configuration, model, text).await?
+            prompt(client, configuration, model, text, trust).await?
         }
         Commands::Chat => {
             let request = open_request(&configuration, &args.session)?;
             let model = load_model(&client, configuration.model.clone()).await?;
-            chat(client, configuration, request, model).await?
+            chat(client, configuration, request, model, trust).await?
         }
     }
     Ok(())
+}
+
+/// The chat decision: [`decide`] answers it, `Ask` is the question.
+async fn resolve_chat_trust(
+    trust: &TrustSetup,
+    term: &mut Terminal,
+    ui: &Ui,
+) -> anyhow::Result<bool> {
+    match decide(
+        trust.flag,
+        trust.store.get(&trust.cwd),
+        has_trust_requiring_resources(&trust.cwd),
+    ) {
+        TrustDecision::Trusted => return Ok(true),
+        TrustDecision::Untrusted => return Ok(false),
+        TrustDecision::Ask => {}
+    }
+    print_trust_question(&trust.cwd, ui);
+    // One keypress answers, the approval gate's way: raw mode for the question
+    // only, `t`/`p`/`s`/`n`/`x` decide, any other key is ignored.
+    let _raw = ui::RawGuard::enable(term.is_tty())?;
+    loop {
+        let answer = term.read_byte().await?;
+        match answer {
+            Some(b't') => {
+                save_trust_decision(&trust.store, &trust.cwd, true);
+                return Ok(true);
+            }
+            Some(b'p') => {
+                let parent = trust.cwd.parent().unwrap_or(&trust.cwd);
+                save_trust_decision(&trust.store, parent, true);
+                return Ok(true);
+            }
+            Some(b's') => return Ok(true),
+            Some(b'n') => {
+                save_trust_decision(&trust.store, &trust.cwd, false);
+                return Ok(false);
+            }
+            Some(b'x') => return Ok(false),
+            // End of input, and Ctrl-C (a byte with ISIG off): nobody answers.
+            None | Some(0x03) => anyhow::bail!("the trust question got no answer"),
+            Some(_) => continue,
+        }
+    }
+}
+
+/// The trust question: what the directory holds and what each answer does.
+fn print_trust_question(cwd: &Path, ui: &Ui) {
+    let resources = trust_requiring_paths(cwd).join(", ");
+    println!(
+        "{}",
+        ui.trust_question(&cwd.display().to_string(), &resources)
+    );
+}
+
+/// Save a trust decision, warning instead of failing: the decision is a
+/// convenience for the next boot, and the run continues either way.
+fn save_trust_decision(store: &TrustStore, path: &Path, decision: bool) {
+    if let Err(err) = store.set(path, decision) {
+        eprintln!("could not save the trust decision: {err}");
+    }
+}
+
+/// The startup line of an untrusted run: what was skipped and how to load it.
+fn untrusted_note(cwd: &Path, interactive: bool) -> String {
+    let resources = trust_requiring_paths(cwd).join(", ");
+    let escape = if interactive {
+        "--trust loads them for this run, /trust prints the decision"
+    } else {
+        "--trust loads them for this run"
+    };
+    format!("project untrusted: {resources} ignored; {escape}")
+}
+
+/// The `/trust` line: the saved decision with its source directory, and what
+/// this session runs with. A saved decision applies at the next boot; the
+/// session keeps the decision it booted with.
+fn trust_message(cwd: &Path, store: &TrustStore, trusted: bool) -> String {
+    let session = if trusted { "trusted" } else { "untrusted" };
+    match store.entry(cwd) {
+        None => format!("project trust: this session is {session}, no saved decision"),
+        Some(entry) => {
+            let decision = if entry.decision {
+                "trusted"
+            } else {
+                "untrusted"
+            };
+            let inherited = if entry.path == cwd {
+                String::new()
+            } else {
+                format!(" (inherited from {})", entry.path.display())
+            };
+            format!(
+                "project trust: this session is {session}, saved {decision} at {}{inherited}",
+                entry.path.display()
+            )
+        }
+    }
 }
 
 /// The session flag `session` sets, for the errors that refuse one.
@@ -196,19 +316,40 @@ async fn chat(
     configuration: Configuration,
     request: Request,
     model: Model,
+    trust: TrustSetup,
 ) -> anyhow::Result<()> {
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
         anyhow::bail!("Chat only supports terminal");
     }
+    let approval = ApprovalMode::from_yolo(configuration.yolo);
+    let ui = Ui::new(
+        configuration.show_reasoning,
+        configuration.show_summary,
+        configuration.profile,
+    )
+    .with_approval(approval);
+    let mut term = Terminal::new();
+    let trusted = resolve_chat_trust(&trust, &mut term, &ui).await?;
     let Session {
         approval,
         web,
         state,
         ui,
-    } = boot_session(&client, &configuration, &request, model).await?;
+    } = boot_session(
+        &client,
+        &configuration,
+        &request,
+        model,
+        approval,
+        ui,
+        trusted,
+    )
+    .await?;
+    if !trusted && has_trust_requiring_resources(&trust.cwd) {
+        println!("{}", ui.notice(&untrusted_note(&trust.cwd, true)));
+    }
 
-    let mut term = Terminal::new();
     if !matches!(request, Request::Off) {
         replay_state(&state, ui, &mut term, &request).await?;
     }
@@ -336,6 +477,14 @@ async fn chat(
                     sessions_message(&state)
                 };
                 result(&ui, listing);
+                continue;
+            }
+            Some(Slash::Trust) => {
+                let cwd = {
+                    let state = state.lock().await;
+                    state.root_dir().to_path_buf()
+                };
+                println!("{}", ui.notice(&trust_message(&cwd, &trust.store, trusted)));
                 continue;
             }
             Some(Slash::Copy) => {
@@ -595,13 +744,43 @@ async fn prompt(
     configuration: Configuration,
     model: Model,
     text: String,
+    trust: TrustSetup,
 ) -> anyhow::Result<()> {
+    // The prompt decision: `decide` answers it, with `Ask` failing closed.
+    // There is no terminal to ask in, so an undecided project stays untrusted.
+    let trusted = matches!(
+        decide(
+            trust.flag,
+            trust.store.get(&trust.cwd),
+            has_trust_requiring_resources(&trust.cwd),
+        ),
+        TrustDecision::Trusted
+    );
+    let approval = ApprovalMode::from_yolo(configuration.yolo);
+    let ui = Ui::new(
+        configuration.show_reasoning,
+        configuration.show_summary,
+        configuration.profile,
+    )
+    .with_approval(approval);
     let Session {
         approval,
         web,
         state,
         ui,
-    } = boot_session(&client, &configuration, &Request::Off, model).await?;
+    } = boot_session(
+        &client,
+        &configuration,
+        &Request::Off,
+        model,
+        approval,
+        ui,
+        trusted,
+    )
+    .await?;
+    if !trusted && has_trust_requiring_resources(&trust.cwd) {
+        println!("{}", ui.notice(&untrusted_note(&trust.cwd, false)));
+    }
     let text = expand_prompt_text(&state, text, &ui).await;
     let (session, store) = {
         let mut state = state.lock().await;
@@ -624,8 +803,10 @@ async fn boot_session(
     configuration: &Configuration,
     request: &Request,
     model: Model,
+    approval: ApprovalMode,
+    ui: Ui,
+    project_trusted: bool,
 ) -> anyhow::Result<Session> {
-    let approval = ApprovalMode::from_yolo(configuration.yolo);
     let web = WebConfig::from_configuration(configuration)?;
     // A run with no session needs no directory, so a machine with no home still
     // runs under `--no-session`.
@@ -645,15 +826,10 @@ async fn boot_session(
         configuration,
         compaction_settings(client, configuration).await?,
         approval,
+        project_trusted,
         opened,
     )
     .await?;
-    let ui = Ui::new(
-        configuration.show_reasoning,
-        configuration.show_summary,
-        configuration.profile,
-    )
-    .with_approval(approval);
     if let Some(line) = bash_line(configuration.profile, bash_program)? {
         println!("{}", ui.notice(&line));
     }
@@ -667,32 +843,23 @@ async fn boot_session(
     })
 }
 
-/// The startup skills lines: the summary, and when project-scoped skills
-/// loaded, the untrusted-sources line. Printed whenever the session scanned
-/// any root, so a fully gitignored skills tree shows `0 loaded` rather than
-/// silence; a session with no roots prints nothing.
+/// The startup skills line: the summary of a scan. Printed whenever the
+/// session scanned any root, so a fully gitignored skills tree shows `0
+/// loaded` rather than silence; a session with no roots prints nothing.
 async fn print_skills(state: &Arc<Mutex<AgentState>>, ui: &Ui) {
-    let (loaded, warnings, roots, project) = {
+    let (loaded, warnings, roots) = {
         let state = state.lock().await;
         let registry = state.skills();
         (
             registry.skills.len(),
             registry.diagnostics.len(),
             registry.roots_scanned,
-            registry
-                .skills
-                .iter()
-                .filter(|skill| skill.scope == SkillScope::Project)
-                .count(),
         )
     };
     if roots == 0 {
         return;
     }
     println!("{}", ui.skills_summary(loaded, warnings));
-    if project > 0 {
-        println!("{}", ui.skills_untrusted(project));
-    }
 }
 
 /// The startup MCP line: the servers and tools that connected, and the

@@ -100,6 +100,7 @@ pub enum Slash {
     Effort(Option<String>),
     Skill { name: String, args: Option<String> },
     Skills,
+    Trust,
     Untaint,
     Continue,
     Resume(String),
@@ -400,14 +401,17 @@ impl AgentState {
     /// Build the session for a binary start: derive the tool policy and schema
     /// mode from the configuration, read the working directory and `AGENTS.md`
     /// of the current directory, scan the skill roots, fill the system prompt,
-    /// and fill the history from `session` when it restores one. `last_usage`
-    /// stays `None`: the restored history has a different length, and a stale
-    /// cursor would make `context_tokens` read the wrong suffix.
+    /// and fill the history from `session` when it restores one. An untrusted
+    /// project keeps its `.mcp.json` and project skills out; `AGENTS.md`
+    /// loads either way. `last_usage` stays `None`: the restored history has a
+    /// different length, and a stale cursor would make `context_tokens` read
+    /// the wrong suffix.
     pub async fn boot(
         model: Model,
         configuration: &Configuration,
         compaction: CompactionSettings,
         approval: ApprovalMode,
+        project_trusted: bool,
         session: Option<session::Opened>,
     ) -> anyhow::Result<Arc<Mutex<Self>>> {
         Self::boot_in(
@@ -416,18 +420,22 @@ impl AgentState {
             configuration,
             compaction,
             approval,
+            project_trusted,
             session,
         )
         .await
     }
 
-    /// Build a session from an explicit project root instead of the current directory.
+    /// Build a session from an explicit project root instead of the current
+    /// directory. An untrusted project keeps its `.mcp.json` and project skills
+    /// out; `AGENTS.md` loads either way.
     pub async fn boot_in(
         root: &Path,
         model: Model,
         configuration: &Configuration,
         compaction: CompactionSettings,
         approval: ApprovalMode,
+        project_trusted: bool,
         session: Option<session::Opened>,
     ) -> anyhow::Result<Arc<Mutex<Self>>> {
         let policy = configuration.profile;
@@ -449,14 +457,12 @@ impl AgentState {
             configuration.no_skills,
             &root_dir,
             home.as_deref(),
+            project_trusted,
         );
         let skills = load(&roots).await?;
+        let project_mcp = project_trusted.then(|| root_dir.join(".mcp.json"));
         let mcp = Arc::new(
-            mcp::connect(
-                configuration.mcp_path.as_deref(),
-                Some(&root_dir.join(".mcp.json")),
-            )
-            .await?,
+            mcp::connect(configuration.mcp_path.as_deref(), project_mcp.as_deref()).await?,
         );
         let project_context = read_prompt_context(&context_files).await?;
         let scratch_dir = prepare_session_scratch(session.as_ref(), policy)?;
@@ -858,6 +864,7 @@ pub fn parse_slash_command(input: &str) -> Option<Slash> {
     match input {
         "/dump" => return Some(Slash::Dump),
         "/skills" => return Some(Slash::Skills),
+        "/trust" => return Some(Slash::Trust),
         "/untaint" => return Some(Slash::Untaint),
         "/continue" => return Some(Slash::Continue),
         "/new" => return Some(Slash::New),

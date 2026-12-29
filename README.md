@@ -75,6 +75,7 @@ so `chmod 600` it, or prefer `CLANKER_PROVIDER_API_KEY`.
 - `/sessions` — list this directory's sessions, newest first.
 - `/skill:name [args]` — inject the named skill's instructions into the message, with `args` appended.
 - `/skills` — list the loaded skills, their scope and location, and the scan warnings.
+- `/trust` — print the saved project trust decision and what this session runs with.
 - `/untaint` — clear the web-taint flag; bash approvals follow the session mode again.
 
 ### Sessions
@@ -102,6 +103,27 @@ A truncated last line, the mark of a process killed mid-write, is skipped and
 the rest of the session is restored. A file whose first line is not a header, or
 whose version is newer than this build, is an error naming the path: falling
 through to an older session would restore a history the user did not choose.
+
+### Project trust
+
+A project decides what clanker loads from it at boot. A directory that holds
+`.mcp.json`, `.clanker/skills` or `.agents/skills` needs a trust decision
+before those resources load: `.mcp.json` spawns servers as subprocesses and
+the skills directories inject instructions into the system prompt.
+
+The decision lives in `trust.json` beside the config file, in the user's
+config directory, so a project can never grant itself trust. The decision
+saved for a directory or the closest of its ancestors wins. `chat` asks when
+nothing is saved: `trust` loads and saves, `trust parent` saves at the parent
+directory, `trust session` and `no session` save nothing, `no` skips and
+saves. `--trust` and `--no-trust` decide a run without asking. `prompt` has
+no terminal to ask in: an undecided project runs untrusted unless a flag or
+a saved decision says otherwise.
+
+Trust is startup resource control, not a sandbox. `AGENTS.md` loads
+regardless, tools keep the operating-system permissions of the clanker
+process, and command approval (`--yolo`) and the web-taint flag are separate
+runtime layers.
 
 ### Environment
 
@@ -178,15 +200,18 @@ A skill is a directory with a `SKILL.md` (YAML frontmatter: `name`, `description
 
 Only the name, the description and the location are advertised in the system prompt, never the full instructions. The model loads a skill by reading its `SKILL.md` with `read_file` when a task matches its description, or the user invokes it with `/skill:name args`, which injects the instructions inline. A skill without a description is not loaded and is reported in the scan warnings; `/skills` shows the warnings and the scope of every loaded skill.
 
-Project-scoped skills are untrusted instructions from the repository you are in: a session that loads them prints an untrusted-sources line at startup. clanker v1 offers visibility, not a trust gate; `bash` still asks for every command.
+Project-scoped skills load only when the project is trusted (see Project
+trust); an untrusted project keeps them out and prints a note at startup. The
+instructions themselves remain untrusted content: `bash` still asks for every
+command.
 
 The arguments of a tool call are checked against the schema the tool advertised, before the tool runs. A missing property, a typo in a name, a number in the wrong place gets an answer naming the property path and the shape to resend, and the tool does not run. `--tool-strict` sends the schemas in the shape grammar-constrained decoding asks for: every property required, the optional ones written as nullable, `strict: true` on the tool. A server that builds a grammar from such a schema generates calls that fit it. Turn it on only for a server you measured against it: the check above is the net for the rest.
 
 ### MCP servers
 
-clanker reads an MCP config at boot — `--mcp PATH` / `CLANKER_MCP_CONFIG`, else `mcp = "path"` in `config.toml`, else `mcp.json` beside it — and layers `.mcp.json` from the working directory over it: a project entry replaces the same-named global entry, matched by the exact name. Every enabled server connects in the cross-agent `mcpServers` shape: a `command` entry is a stdio server, a `url` entry a streamable-HTTP server. The deprecated HTTP+SSE transport (other agents' `"type": "sse"`) is not supported: such a server fails the connect with a diagnostic naming it, so point the config at the server's streamable-HTTP endpoint.
+clanker reads an MCP config at boot — `--mcp PATH` / `CLANKER_MCP_CONFIG`, else `mcp = "path"` in `config.toml`, else `mcp.json` beside it — and layers `.mcp.json` from the working directory over it, for a trusted project only (see Project trust): a project entry replaces the same-named global entry, matched by the exact name. Every enabled server connects in the cross-agent `mcpServers` shape: a `command` entry is a stdio server, a `url` entry a streamable-HTTP server. The deprecated HTTP+SSE transport (other agents' `"type": "sse"`) is not supported: such a server fails the connect with a diagnostic naming it, so point the config at the server's streamable-HTTP endpoint.
 
-Configured MCP servers are trusted operator configuration. `read-only` and `offline` filter advertised and dispatched tools; they do not sandbox a stdio server's process, filesystem, network, or credentials. Use an independently confined server when its configuration or output is untrusted.
+Global MCP config is trusted operator configuration; a trusted project's `.mcp.json` is repository configuration. `read-only` and `offline` filter advertised and dispatched tools; they do not sandbox a stdio server's process, filesystem, network, or credentials. Use an independently confined server when its configuration or output is untrusted.
 
 ```json
 {

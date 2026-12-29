@@ -16,6 +16,11 @@ use reqwest::Url;
 // `require_equals` a bare `--flag` before a subcommand would swallow the
 // subcommand as its value. `None` means neither the flag nor its env variable
 // was given, so the config file can fill it.
+//
+// `trust` and `no_trust` are the exception: mutually exclusive presence
+// toggles with no config-file counterpart. The caller maps their absence to
+// `None`, and `SetTrue` takes no value, so a bare flag cannot swallow the
+// subcommand.
 #[derive(Debug, clap::Args, Clone)]
 pub struct CliOptions {
     /// Base URL of the OpenAI-compatible inference server.
@@ -122,6 +127,17 @@ pub struct CliOptions {
         env = "CLANKER_NO_SKILLS"
     )]
     pub no_skills: Option<bool>,
+
+    /// Trust the project-local resources of the working directory for this
+    /// run: `.mcp.json` and the project skills directories load without the
+    /// startup question. Nothing is saved.
+    #[arg(long, action = clap::ArgAction::SetTrue, conflicts_with = "no_trust")]
+    pub trust: bool,
+
+    /// Ignore the project-local resources of the working directory for this
+    /// run, without the startup question.
+    #[arg(long, action = clap::ArgAction::SetTrue, conflicts_with = "trust")]
+    pub no_trust: bool,
 
     /// Path of the MCP server config (mcp.json by default).
     #[arg(long, value_name = "PATH", env = "CLANKER_MCP_CONFIG")]
