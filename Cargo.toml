@@ -3,6 +3,7 @@ name = "clanker"
 version = "0.1.0"
 edition = "2024"
 description = "A self-bootstrapping coding harness with local AI only, inspired by Pi"
+license = "MIT"
 
 [dependencies]
 anyhow = { version = "1.0.104", features = ["backtrace"] }
