@@ -35,8 +35,8 @@ x-strata: &strata
   stop_grace_period: 2m
 
 x-env: &env
-  # The discrete card; ROCm also enumerates the Granite Ridge iGPU.
-  ROCR_VISIBLE_DEVICES: ${STRATA_GPU:-GPU-2fb62e343c32f604}
+  # A ROCm device index or a GPU-<unique_id>. ROCm also enumerates an AMD iGPU.
+  ROCR_VISIBLE_DEVICES: ${CLANKER_GPU:-0}
   CONTEXT: 128k
   VISION: "off"
   PARALLEL: "1"

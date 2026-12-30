@@ -263,6 +263,8 @@ Context size is measured from the server-reported prompt size. When it passes `c
 
 `engines/` holds a compose file per inference engine: llama.cpp (Vulkan), radiance (ROCm), Strata (ROCm). The `just` recipes download model weights with SHA-256 verification and serve them on port 8100. `engines/bench/` is the fixed test battery that produces the numbers in `engines/BENCHMARKS.md`: `ENGINE=<engine>-<model> engines/bench/run.sh`.
 
+The recipes are tuned for one AMD card with 16 GB of VRAM. radiance and Strata use ROCm device `0`; on a machine where that is not the discrete card, set `CLANKER_GPU` to another index or to a `GPU-<unique_id>` from `rocminfo`. `CLANKER_STORAGE` (default `/data/clanker`) is the directory for the model weights.
+
 ## Development
 
 ### Bootstrap

@@ -10,15 +10,15 @@ x-radiance: &radiance
   init: true
   # The config files bind the server to 127.0.0.1:8100.
   network_mode: host
-  # Rootless: map the host user into the container, so the server runs as paris8.
+  # Rootless: map the host user into the container, so the server runs as that user.
   userns_mode: keep-id
   # /dev/kfd and /dev/dri/renderD* are mode 0666 on the host, so no group_add.
   devices:
     - /dev/kfd
     - /dev/dri
   environment:
-    # The discrete card; ROCm also enumerates the Granite Ridge iGPU.
-    ROCR_VISIBLE_DEVICES: ${RADIANCE_GPU:-GPU-2fb62e343c32f604}
+    # A ROCm device index or a GPU-<unique_id>. ROCm also enumerates an AMD iGPU.
+    ROCR_VISIBLE_DEVICES: ${CLANKER_GPU:-0}
   # The default seccomp profile blocks io_uring and the NUMA calls of the ROCm runtime.
   security_opt:
     - seccomp=unconfined
